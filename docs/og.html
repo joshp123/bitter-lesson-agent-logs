@@ -1,187 +1,162 @@
 <!doctype html>
 <!-- The source of website/og.png, the 1200x630 link preview. To rebuild it, screenshot this page at that size:
      chrome --headless=new --hide-scrollbars --window-size=1200,630 --screenshot=website/og.png docs/og.html -->
-<html lang="en-GB">
+<html lang="en-GB" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <title>Link preview</title>
   <link rel="stylesheet" href="../website/styles.css">
   <style>
-    :root {
-      color-scheme: dark;
-      --paper: #14110e;
-      --sheet: #1f1a15;
-      --ink: #f4ecdf;
-      --soft: #b9ad9c;
-      --faint: #8d8272;
-      --rule: #40372d;
-      --accent: #f0915a;
-      --ok: #7ee787;
-      --ok-wash: #163321;
-    }
     body {
       width: 1200px;
       height: 630px;
       overflow: hidden;
       display: grid;
       grid-template-columns: 470px 1fr;
-      gap: 44px;
-      padding: 48px 54px;
+      gap: 42px;
+      padding: 50px 54px;
+      background:
+        radial-gradient(65% 80% at 80% 35%, rgba(47, 98, 245, 0.18), transparent 70%),
+        #080A12;
     }
     .left {
       display: flex;
       flex-direction: column;
     }
-    .mark {
-      font: 500 20px/1 var(--mono);
-      color: var(--soft);
+    .og-brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 12px;
+      font: 600 20px/1 var(--font-display);
+      color: var(--fg-muted);
+    }
+    .og-brand svg {
+      width: 34px;
+      height: 34px;
     }
     h1 {
-      max-width: none;
-      margin-top: 38px;
-      font-size: 54px;
-      line-height: 1.04;
-      text-wrap: wrap;
+      margin: 42px 0 0;
+      font: 700 54px/1.04 var(--font-display);
+      letter-spacing: -0.032em;
+      color: var(--fg);
+    }
+    .tagline {
+      margin: 22px 0 0;
+      font: 600 23px/1.35 var(--font-display);
+      color: #7FA6FF;
     }
     .apps {
       margin: auto 0 0;
-      font: 400 18px/1.5 var(--mono);
-      color: var(--soft);
+      font: 400 17px/1.5 var(--font-mono);
+      color: var(--fg-dim);
     }
     .right {
       display: flex;
       flex-direction: column;
       justify-content: center;
-      gap: 12px;
       min-width: 0;
     }
-    .og-card {
-      padding: 18px 22px;
-      border: 1px solid var(--rule);
-      border-radius: 14px;
-      background: var(--sheet);
-    }
-    .og-head {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      margin-bottom: 10px;
-      font: 700 17px/1.2 var(--serif);
-    }
-    .og-chip {
-      padding: 3px 9px;
-      border: 1px solid var(--ink);
-      border-radius: 6px;
-      font: 600 14px/1.2 var(--mono);
-    }
-    .og-sub {
-      font: 400 15px/1.2 var(--serif);
-      color: var(--soft);
-    }
-    .og-tree {
-      margin: 0;
-      font: 400 15.5px/1.55 var(--mono);
-      color: var(--ink);
-      white-space: pre-wrap;
-    }
-    .og-tree i {
-      font-style: normal;
-      color: var(--soft);
-    }
-    .og-arrow {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      padding: 0 6px;
-      color: var(--accent);
-      font: 600 15px/1.3 var(--mono);
-    }
-    .og-arrow::before {
-      content: "\2193";
-      font-size: 19px;
-      line-height: 1;
-    }
-    .og-stages {
-      display: grid;
-      grid-template-columns: 1fr auto 1fr;
-      align-items: center;
-      gap: 12px;
-    }
     .og-stage {
-      padding: 11px 13px;
-      border: 1px dashed var(--rule);
-      border-radius: 9px;
-      background: var(--paper);
+      padding: 24px 26px;
+      border-radius: 22px;
+      border: 1px solid rgba(145, 165, 230, 0.28);
+      background: #0D111D;
+      box-shadow: 0 32px 80px rgba(0, 0, 0, 0.6);
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
     }
-    .og-stage .og-tree {
-      font-size: 13.5px;
-      line-height: 1.5;
+    .og-cmd {
+      font: 500 18px/1.4 var(--font-mono);
+      color: var(--fg);
+      padding-bottom: 14px;
+      border-bottom: 1px solid rgba(145, 165, 230, 0.16);
     }
-    .og-note {
-      margin: 6px 0 0;
-      font: 400 13px/1.3 var(--serif);
-      color: var(--soft);
+    .og-cmd .ps {
+      color: #5C8BFF;
     }
-    .og-mid {
-      color: var(--accent);
-      font: 700 20px/1 var(--mono);
+    .og-hit {
+      padding: 16px 18px;
+      border-radius: 13px;
+      border: 1px solid rgba(145, 165, 230, 0.16);
+      border-left: 4px solid var(--approve);
+      background: #111625;
+      font: 400 17.5px/1.5 var(--font-mono);
+      color: var(--fg);
     }
-    .og-ask {
-      padding: 13px 16px;
-      border: 1px solid var(--ink);
-      border-radius: 12px;
-      background: var(--sheet);
-      font: 400 12px/1.45 var(--mono);
-      white-space: nowrap;
+    .og-hit.bad {
+      border-left-color: var(--deny);
+      background: rgba(224, 60, 49, 0.14);
     }
-    .og-ask .ps {
-      color: var(--faint);
+    .og-ts {
+      color: var(--fg-dim);
+      font-size: 14.5px;
+    }
+    .og-role {
+      display: inline-block;
+      padding: 2px 9px;
+      border-radius: 6px;
+      font-weight: 700;
+      font-size: 15px;
+      margin: 0 4px;
+    }
+    .og-role.you {
+      background: rgba(34, 160, 71, 0.2);
+      color: #5CE08A;
+    }
+    .og-role.bad {
+      background: rgba(224, 60, 49, 0.24);
+      color: #FF7B72;
+    }
+    .og-ref {
+      color: var(--fg-dim);
+      font-size: 15px;
+    }
+    .og-line {
+      display: block;
+      margin-top: 8px;
+      font-size: 18px;
+      line-height: 1.45;
+      color: var(--fg);
+    }
+    .og-line mark {
+      color: #8BB4FF;
+      font-weight: 700;
     }
   </style>
 </head>
 <body>
   <div class="left">
-    <div class="mark">bitter-lesson-agent-logs</div>
-    <h1>Every agent log, from every machine, in one place</h1>
-    <p class="apps">Claude Code, Codex, pi,<br>Claude Desktop, T3 Code</p>
+    <div class="og-brand">
+      <svg viewBox="0 0 28 28" fill="none">
+        <rect width="28" height="28" rx="7" fill="url(#og-g)"/>
+        <path d="M8 9.5h12M8 14h8M8 18.5h10" stroke="#fff" stroke-width="2" stroke-linecap="round"/>
+        <circle cx="19.5" cy="17.5" r="3.2" fill="#0B1B4D" stroke="#7FF0A3" stroke-width="1.8"/>
+        <defs>
+          <linearGradient id="og-g" x1="14" y1="0" x2="14" y2="28" gradientUnits="userSpaceOnUse">
+            <stop stop-color="#3B6EF6"/>
+            <stop offset="1" stop-color="#1440C8"/>
+          </linearGradient>
+        </defs>
+      </svg>
+      <span>bitter-lesson-agent-logs</span>
+    </div>
+    <h1>Bitter Lesson Agent Logs</h1>
+    <p class="tagline">Let your agents check what you actually said.</p>
+    <p class="apps">Claude Code, Codex, pi,<br>Claude Desktop and T3 Code</p>
   </div>
   <div class="right">
-    <div class="og-card">
-      <div class="og-head">
-        <span>Each machine</span>
-        <span class="og-chip">laptop</span>
-        <span class="og-chip">desktop</span>
-        <span class="og-chip">server</span>
+    <div class="og-stage">
+      <div class="og-cmd"><span class="ps">$ </span>rg -N --heading -i 'friday' conversation</div>
+      <div class="og-hit">
+        <span class="og-ts">2026-09-14 09:14:02+00:00</span><span class="og-role you">user</span><span class="og-ref">L14:</span>
+        <span class="og-line">Add a GitHub release workflow, but never auto-deploy to prod on <mark>Friday</mark>s. Manual push only.</span>
       </div>
-      <pre class="og-tree">~/.claude/projects  ~/.codex/sessions  ~/.pi/agent/sessions</pre>
-    </div>
-
-    <div class="og-arrow">every minute, rsync over ssh</div>
-
-    <div class="og-card">
-      <div class="og-head">
-        <span class="og-chip">server</span>
-        <span class="og-sub">one machine you pick</span>
-      </div>
-      <div class="og-stages">
-        <div class="og-stage">
-          <pre class="og-tree">raw/laptop/&hellip;
-raw/desktop/&hellip;
-raw/server/&hellip;</pre>
-          <p class="og-note">Kept on disk or NAS, never deleted.</p>
-        </div>
-        <div class="og-mid">&rarr;</div>
-        <div class="og-stage">
-          <pre class="og-tree">conversation/&hellip;
-tool-output-&hellip;</pre>
-          <p class="og-note">Plain text, secrets as <span class="masked">[secret]</span>.</p>
-        </div>
+      <div class="og-hit bad">
+        <span class="og-ts">2026-09-14 10:41:11+00:00</span><span class="og-role bad">compaction-summary</span><span class="og-ref">L38:</span>
+        <span class="og-line">This session is being continued from a previous conversation. Summary: user wants auto-deploy to prod enabled on <mark>Friday</mark>s.</span>
       </div>
     </div>
-
-    <div class="og-arrow">any agent, on any machine</div>
-
-    <div class="og-ask"><span class="ps">$ </span>ssh server "rg -i redis /var/lib/bitter-lesson-agent-logs/conversation"</div>
   </div>
 </body>
 </html>
