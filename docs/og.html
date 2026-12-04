@@ -27,17 +27,17 @@
 <body>
   <div class="left">
     <div class="mark">bitter-lesson-agent-logs</div>
-    <h1>Search everything your agents have ever done.</h1>
+    <h1>Search your agent logs <span class="nb">with rg</span></h1>
     <p class="apps">Claude Code, Codex, pi,<br>Claude Desktop, T3 Code</p>
   </div>
   <div class="right">
     <div class="card">
-      <p class="label">What the app wrote</p>
+      <p class="label">Raw session log</p>
       <pre class="json">{"type":<wbr>"user",<wbr>"timestamp":<wbr><span class="nb">"2026-11-10T14:22:03Z"</span>,<wbr>"cwd":<wbr>"/srv/billing",<wbr>"message":<wbr>{"role":<wbr>"user",<wbr>"content":<wbr>"Deploy staging using token <mark>ghp_aB9xK2mQ7pL4vR8nW3zY6cF1hJ5dS0tU9eG2</mark>"}}</pre>
     </div>
     <div class="down"></div>
     <div class="card found">
-      <p class="label">What your agent finds</p>
+      <p class="label">Searchable plain text</p>
       <pre><span class="ps">$</span> rg -I -i 'deploy staging' conversation
 <span class="hit"><span class="ts">2026-11-10 14:22:03+00:00</span> <span class="role">user</span> <span class="ln">L1:</span> Deploy staging using token <mark>[secret]</mark></span></pre>
     </div>

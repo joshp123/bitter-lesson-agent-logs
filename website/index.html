@@ -3,21 +3,21 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Bitter Lesson Agent Logs: search everything your agents have ever done</title>
-  <meta name="description" content="Every session from Claude Code, Codex, pi, Claude Desktop and T3 Code, on every machine, kept for good as plain text with the secrets masked. Your agents search it with rg.">
-  <meta property="og:title" content="Search everything your agents have ever done">
-  <meta property="og:description" content="Every agent session, from every app and machine, kept as plain text. Your agents search it with rg.">
+  <title>Bitter Lesson Agent Logs: search your agent logs with rg</title>
+  <meta name="description" content="Back up sessions from Claude Code, Codex, pi, Claude Desktop and T3 Code across all your machines, convert them to plain text with secrets masked, and let your agents search them with rg.">
+  <meta property="og:title" content="Search your agent logs with rg">
+  <meta property="og:description" content="Back up sessions from Claude Code, Codex, pi, Claude Desktop and T3 Code as plain text with secrets masked, so your agents can grep past work.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://bitter-lesson-agent-logs.jjpcodes.com/">
   <meta property="og:site_name" content="Bitter Lesson Agent Logs">
   <meta property="og:image" content="https://bitter-lesson-agent-logs.jjpcodes.com/og.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Search everything your agents have ever done. A raw log line with a token in it becomes a masked line of text that an rg search finds.">
+  <meta property="og:image:alt" content="Search your agent logs with rg. A raw JSONL session entry containing a GitHub token converts into a masked plain-text line matched by rg.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:creator" content="@jjpcodes">
-  <meta name="twitter:title" content="Search everything your agents have ever done">
-  <meta name="twitter:description" content="Every agent session, from every app and machine, kept as plain text. Your agents search it with rg.">
+  <meta name="twitter:title" content="Search your agent logs with rg">
+  <meta name="twitter:description" content="Back up sessions from Claude Code, Codex, pi, Claude Desktop and T3 Code as plain text with secrets masked, so your agents can grep past work.">
   <meta name="twitter:image" content="https://bitter-lesson-agent-logs.jjpcodes.com/og.png">
   <link rel="canonical" href="https://bitter-lesson-agent-logs.jjpcodes.com/">
   <meta name="color-scheme" content="light dark">
@@ -35,17 +35,17 @@
 
   <main>
     <section class="hero wrap">
-      <h1>Search everything your agents have ever done.</h1>
-      <p class="lede">Every session from Claude Code, Codex, pi, Claude Desktop and T3 Code, on every machine you use, kept for good as plain text with the secrets masked. Your agents search it with <code>rg</code>, the way they search the web.</p>
+      <h1>Search your agent logs with rg</h1>
+      <p class="lede">Bitter Lesson Agent Logs backs up sessions from Claude Code, Codex, pi, Claude Desktop and T3 Code across all your machines. It converts the raw JSON into plain text with secrets masked and includes a skill so your agents can look up past work.</p>
       <p class="actions">
-        <button class="btn" type="button" data-copy="prompt">Copy the setup prompt</button>
+        <button class="btn" type="button" data-copy="prompt">Copy setup prompt</button>
         <a href="https://github.com/joshp123/bitter-lesson-agent-logs">Source on GitHub (MIT)</a>
       </p>
     </section>
 
     <figure class="scene wrap">
       <div class="panel">
-        <figcaption class="panel-bar"><b>Three weeks later, in a different app on a different machine.</b> Claude Code on the laptop</figcaption>
+        <figcaption class="panel-bar"><b>Claude Code</b> searching a Codex session from October</figcaption>
 
         <div class="turn">
           <span class="who">you</span>
@@ -56,7 +56,7 @@
           <span class="who">agent</span>
           <pre class="term"><span class="ps">$</span> rg <span class="nb">-l</span> <span class="nb">-i</span> 'redis' conversation | <span class="nb">wc -l</span>
 7</pre>
-          <p class="note">It counts before it reads. Seven files, so it starts with the app, machine and month you named.</p>
+          <p class="note">Counts matching files first, then narrows to the machine, app and month you mentioned.</p>
         </div>
 
         <div class="turn">
@@ -65,7 +65,7 @@
 <span class="path">conversation/<wbr>desktop/<wbr><span class="nb">codex-sessions</span>/<wbr>2026/<wbr>10/<wbr>21/<wbr><span class="nb">rollout-2026-10-21T15-52-07-0199f3a2.txt</span></span>
 <span class="hit"><span class="ts">2026-10-21 16:03:11+01:00</span> <span class="role">user</span> <span class="ln">L88:</span> take the redis cache out of invoice lookups. a stale invoice after a refund costs us more than the 40ms it saves</span>
 <span class="ts">2026-10-21 16:03:40+01:00</span> <span class="role">assistant</span> <span class="ln">L90:</span> Removing the cache from invoice lookups. Reads go straight to Postgres; p95 goes from 80 ms to 120 ms.</pre>
-          <p class="note">Your words as you typed them, in another app, on another machine. Not a model's summary of them.</p>
+          <p class="note">Finds your message and the reply in the text copy of the desktop's Codex session, with the time and the raw log's line number.</p>
         </div>
 
         <div class="turn">
@@ -77,18 +77,18 @@
 
     <section class="wrap prose">
       <h2>How it works</h2>
-      <p>It keeps what your apps write and turns it into text an agent can search.</p>
+      <p>A shipper script backs up raw session files, a Go binary converts them into plain text, and a skill shows your agents how to search them.</p>
     </section>
 
     <figure class="compare wrap">
       <div class="side">
-        <figcaption>What the app wrote</figcaption>
+        <figcaption>Raw session log</figcaption>
         <pre class="raw">{"type":<wbr>"user",<wbr>"timestamp":<wbr><span class="nb">"2026-11-10T14:22:03Z"</span>,<wbr>"cwd":<wbr>"/srv/billing",<wbr>"message":<wbr>{"role":<wbr>"user",<wbr>"content":<wbr>"Deploy staging using token <mark>ghp_aB9xK2mQ7pL4vR8nW3zY6cF1hJ5dS0tU9eG2</mark>"}}
 {"type":<wbr>"assistant",<wbr>"timestamp":<wbr><span class="nb">"2026-11-10T14:22:08Z"</span>,<wbr>"message":<wbr>{"role":<wbr>"assistant",<wbr>"content":<wbr>[{"type":<wbr>"text",<wbr>"text":<wbr>"Running the staging migration first."},<wbr>{"type":<wbr>"tool_use",<wbr>"name":<wbr>"Bash",<wbr>"input":<wbr>{"command":<wbr>"./scripts/migrate.sh <span class="nb">--env</span> staging"}}]}}
 {"type":<wbr>"user",<wbr>"timestamp":<wbr><span class="nb">"2026-11-10T14:22:11Z"</span>,<wbr>"message":<wbr>{"role":<wbr>"user",<wbr>"content":<wbr>[{"type":<wbr>"tool_result",<wbr>"content":<wbr>"Applied 20261110_add_invoice_idx.sql in 42ms"}]}}</pre>
       </div>
       <div class="side">
-        <figcaption>What your agent searches</figcaption>
+        <figcaption>Searchable plain text</figcaption>
         <p class="file">conversation/&hellip;/session-42.txt</p>
         <pre class="term"><span class="ts">2026-11-10 14:22:03+00:00</span> <span class="role">working-folder</span> <span class="ln">L1:</span> /srv/billing
 <span class="ts">2026-11-10 14:22:03+00:00</span> <span class="role">user</span> <span class="ln">L1:</span> Deploy staging using token <mark>[secret]</mark>
@@ -101,54 +101,54 @@
     </figure>
 
     <section class="wrap prose">
-      <p><b>It keeps everything.</b> A small script copies each app's session folder, byte for byte, to a folder you choose, once a minute. It never deletes, so a session the app prunes later is still there. Claude Code, for one, deletes old sessions by default. Claude Desktop's sessions are copied on a Mac only. T3 Code keeps a database, not a folder: if you turn that on, its threads are copied once an hour.</p>
-      <p><b>It makes the logs readable.</b> One program turns the raw JSON into plain text: a line for each thing said or done, with the time, who said it and a pointer back to the raw record. Secrets are masked and images dropped. What was said goes in one folder and what the tools printed in another, so an ordinary search skips most of the bytes.</p>
-      <p><b>It tells agents how to search.</b> A skill, one page your agents load when they need it, says where things are, how to follow a line back to its whole record, and the ways <code>rg</code> comes back empty without an error.</p>
+      <p>Every minute, the shipper runs rsync without <code>--delete</code> to copy each app's session folder to a local folder or remote host. Archived files are never removed, so sessions survive when an app prunes old history, as Claude Code does by default. Claude Desktop logs are copied on macOS. If you enable T3 Code support, the shipper also merges threads and messages from T3's SQLite database hourly (or every five minutes with the NixOS module).</p>
+      <p>The converter reads the raw logs and appends new entries to plain-text files. Each line carries a local timestamp, a role label, and the raw line number (<code>L1</code>, <code>L2</code>) so an agent can trace a hit back to the full record. gitleaks replaces recognised secrets with <code>[secret]</code>, and embedded images become <code>[image]</code>. Messages, reasoning and tool calls go in <code>conversation/</code>, while tool output and text the apps inject (system reminders, AGENTS.md, skill text) go in <code>tool-output-and-context/</code>, so an ordinary search skips most of the text.</p>
+      <p>A single skill file tells your agents where the folders live and how to match a line number back to its full record across both folders. It also lists the <code>rg</code> mistakes that look like &ldquo;not found&rdquo;, such as <code>rg -h</code>, which prints help, and <code>rg</code> with no path over SSH, which reads empty input.</p>
     </section>
 
     <section class="figures wrap" aria-label="Results">
       <div class="fig">
         <p class="num">3&times; <small>faster</small></p>
-        <p>12 real questions about past work, put to fresh agents with only <code>rg</code>. They answered 11 from the original record either way: in 10 minutes in total on this text, against 31 on the apps' raw logs.</p>
+        <p>I gave new agents 12 real questions about my past work and only <code>rg</code>. They answered the same 11 either way: in 10 minutes on the plain text, 31 on the raw JSON. The twelfth answer was not in the logs.</p>
       </div>
       <div class="fig">
-        <p class="num">71<small>%</small></p>
-        <p>of the 1,193 searches agents ran in the first week were cut short with <code>head</code>. That caused most of the wrong &ldquo;not found&rdquo; answers, so the skill makes agents count first.</p>
+        <p class="num">71<small>% truncated</small></p>
+        <p>In the first week, agents cut 71% of their 1,193 searches short by piping <code>rg</code> into <code>head</code>, which caused most of the wrong &ldquo;not found&rdquo; answers. The skill tells agents to count matches before reading.</p>
       </div>
-      <p class="src">Both measured on the author's own logs.</p>
+      <p class="src">Measured on my own logs.</p>
     </section>
 
     <section class="wrap prose">
-      <h2>Why raw logs and not a memory feature</h2>
-      <p>Memory features, compaction summaries and wikis are a model's notes on what happened. Notes drop detail, go stale, and now and then say the opposite of what you asked for. Later sessions trust them anyway. The transcript is what happened.</p>
-      <p>There is no model in this tool: no embeddings, no index and no summaries, only text and <code>rg</code>, which every coding agent already knows. So it gets better each time the models do. That is <a href="http://www.incompleteideas.net/IncIdeas/BitterLesson.html">the bitter lesson</a>.</p>
-      <p>If you want a summary or a wiki, have an agent write one from the logs with pointers back to them, and throw it away when a better model arrives.</p>
+      <h2>Why raw logs</h2>
+      <p>Built-in agent memory, compaction summaries and generated wikis all rely on a model summarising earlier sessions. A summary drops detail, goes out of date and sometimes says the opposite of what you asked for, and later sessions still treat it as fact. With the raw transcripts, an agent can check what you wrote.</p>
+      <p>Search is <code>rg</code> over plain text. The tool has no model, embeddings or index of its own, so it finds more as the agents searching it get better. That is Rich Sutton's <a href="http://www.incompleteideas.net/IncIdeas/BitterLesson.html">Bitter Lesson</a>.</p>
+      <p>If you still want a wiki or project summary, generate one from the logs with links back to the raw lines and regenerate it whenever a better model comes out.</p>
     </section>
 
     <section class="wrap prose" id="setup">
       <h2>Set it up</h2>
-      <p>Paste this into Claude Code, Codex or pi. Your agent reads the instructions, tells you what it is going to do, and asks before it changes anything.</p>
+      <p>Paste this prompt into Claude Code, Codex or pi. Your agent reads the install guide, explains its plan, and asks before making changes.</p>
       <div class="prompt">
         <p id="prompt">Install Bitter Lesson Agent Logs using https://bitter-lesson-agent-logs.jjpcodes.com/llms.txt. Tell me what you plan to do and ask before changing anything.</p>
         <button class="btn" type="button" data-copy="prompt">Copy</button>
       </div>
       <ol>
-        <li>It installs two small programs in <code>~/.local/bin</code>.</li>
-        <li>It schedules them to run once a minute, with launchd on a Mac or systemd on Linux.</li>
-        <li>It links the skill into the agents you use.</li>
+        <li>Downloads <code>bitter-lesson-agent-logs</code> and <code>bitter-lesson-agent-logs-ship</code> into <code>~/.local/bin</code>.</li>
+        <li>Schedules both to run every minute via launchd on macOS or systemd on Linux.</li>
+        <li>Links the search skill into your installed agents.</li>
       </ol>
-      <p>Everything stays on your machine. With several machines, each one sends its logs to a server of yours and your agents search that over ssh. There is a Nix flake too, with nix-darwin and NixOS modules. Both are in the <a href="https://github.com/joshp123/bitter-lesson-agent-logs#readme">README</a>.</p>
+      <p>For a single machine, everything stays local. Across multiple machines, each one ships raw logs over SSH to one server or NAS, and agents search there over SSH. The repository also includes a Nix flake with nix-darwin and NixOS modules; see the <a href="https://github.com/joshp123/bitter-lesson-agent-logs#readme">README</a> for both.</p>
     </section>
 
     <section class="wrap prose">
-      <h2>Your secrets</h2>
-      <p>The raw copy is exactly what the apps wrote, secrets included. You and your group can read it, and nobody else. On a Mac that group is usually <code>staff</code>, which every account on the machine belongs to, so on a shared Mac run <code>chmod 700</code> on the folder. In the text your agents search, everything <a href="https://github.com/gitleaks/gitleaks">gitleaks</a> recognises is replaced with <code>[secret]</code>. That is best effort and not a guarantee, so treat both folders as you treat the rest of your home directory.</p>
+      <h2>Secrets</h2>
+      <p>The raw archive holds exact copies of what your apps wrote, including any credentials in those logs. Folders are 0750 and files 0640 at most, so only you and your group can read them. On macOS, your default group is usually <code>staff</code>, which includes every local account, so run <code>chmod 700</code> on the archive folder on a shared Mac. In the searchable text copy, <a href="https://github.com/gitleaks/gitleaks">gitleaks</a> masks recognised secrets with <code>[secret]</code>. Because masking is best-effort, treat both folders like the rest of your home directory.</p>
     </section>
   </main>
 
   <footer class="wrap">
-    <p>Free and open source, MIT licence. macOS and Linux. Made by <a href="https://x.com/jjpcodes">@jjpcodes</a>.</p>
-    <p><a href="https://github.com/opentrawl/opentrawl">OpenTrawl</a> searches what you said to people. This searches what you and your agents said and did.</p>
+    <p>Open source (MIT) for macOS and Linux. Made by <a href="https://x.com/jjpcodes">@jjpcodes</a>.</p>
+    <p>Built alongside <a href="https://github.com/opentrawl/opentrawl">OpenTrawl</a>, which does local search over your messages, emails and notes.</p>
     <p><a href="https://github.com/joshp123/bitter-lesson-agent-logs">GitHub</a> <a href="llms.txt">llms.txt</a></p>
   </footer>
 
