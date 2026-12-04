@@ -389,23 +389,23 @@ func TestFixtureProjection(t *testing.T) {
 	}
 	read(context, "claude-code-projects/-work-demo/s1/tool-results/toolu_02.json")
 
-	expect(conversation, "t3/thread-parent-1.txt", ` human R\d+: Ship the release notes today\.$`)
-	expect(conversation, "t3/thread-review-4.txt", ` thread-title R0: Review the list$`)
-	expect(conversation, "t3/thread-review-4.txt", ` parent-thread-id R0: thread-sub-3$`)
-	expect(conversation, "t3/thread-review-4.txt", ` relationship-to-parent R0: subagent$`)
-	expect(conversation, "t3/thread-review-4.txt", ` root-thread-id R0: thread-parent-1$`)
-	expect(conversation, "t3/thread-review-4.txt", ` environment-id R0: 00000000-0000-4000-8000-00000000000a$`)
-	expect(conversation, "t3/thread-review-4.txt", ` R\d+: Complete\.$`)
-	expect(conversation, "t3/thread-child-2.txt", ` delegated-from R0: thread-remote-9$`)
-	expect(conversation, "t3/thread-child-2.txt", ` delegated-from-environment-id R0: 00000000-0000-4000-8000-00000000000b$`)
-	expect(conversation, "t3/thread-child-2.txt", `^not-a-time \S+ R\d+: Changelog written\.$`)
-	if strings.Contains(read(conversation, "t3/thread-child-2.txt"), "parent-thread-id") {
+	expect(conversation, "t3/shop/thread-parent-1.txt", ` human R\d+: Ship the release notes today\.$`)
+	expect(conversation, "t3/shop/thread-review-4.txt", ` thread-title R0: Review the list$`)
+	expect(conversation, "t3/shop/thread-review-4.txt", ` parent-thread-id R0: thread-sub-3$`)
+	expect(conversation, "t3/shop/thread-review-4.txt", ` relationship-to-parent R0: subagent$`)
+	expect(conversation, "t3/shop/thread-review-4.txt", ` root-thread-id R0: thread-parent-1$`)
+	expect(conversation, "t3/shop/thread-review-4.txt", ` environment-id R0: 00000000-0000-4000-8000-00000000000a$`)
+	expect(conversation, "t3/shop/thread-review-4.txt", ` R\d+: Complete\.$`)
+	expect(conversation, "t3/release-docs/thread-child-2.txt", ` delegated-from R0: thread-remote-9$`)
+	expect(conversation, "t3/release-docs/thread-child-2.txt", ` delegated-from-environment-id R0: 00000000-0000-4000-8000-00000000000b$`)
+	expect(conversation, "t3/release-docs/thread-child-2.txt", `^not-a-time \S+ R\d+: Changelog written\.$`)
+	if strings.Contains(read(conversation, "t3/release-docs/thread-child-2.txt"), "parent-thread-id") {
 		t.Error("a delegated thread with no T3 parent has a parent-thread-id line")
 	}
-	expect(conversation, "t3/thread-fork-5.txt", ` parent-thread-id R0: thread-parent-1$`)
-	expect(conversation, "t3/thread-fork-5.txt", ` relationship-to-parent R0: fork$`)
-	expect(conversation, "t3/thread-fork-5.txt", ` human R\d+: Make it shorter\.$`)
-	read(conversation, "t3/thread-sub-3.txt")
+	expect(conversation, "t3/shop/thread-fork-5.txt", ` parent-thread-id R0: thread-parent-1$`)
+	expect(conversation, "t3/shop/thread-fork-5.txt", ` relationship-to-parent R0: fork$`)
+	expect(conversation, "t3/shop/thread-fork-5.txt", ` human R\d+: Make it shorter\.$`)
+	read(conversation, "t3/shop/thread-sub-3.txt")
 }
 
 func TestWhichToolOutputFilesAreCopied(t *testing.T) {

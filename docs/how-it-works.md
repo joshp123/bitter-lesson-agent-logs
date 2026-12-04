@@ -19,7 +19,7 @@ By default both are under `~/.local/share/bitter-lesson-agent-logs` (`raw` and `
 2026-11-10 14:22:08+00:00 assistant L2: Running the staging migration first.
 ```
 
-The time is local with its UTC offset, then the role, then `L<n>`, the line of the record in the raw log. One record can put lines in both folders under the same number. T3 Code files use `R<n>`, the row in T3's database, and open with `R0:` lines naming the thread, its parent and root, and the thread and machine it was delegated from.
+The time is local with its UTC offset, then the role, then `L<n>`, the line of the record in the raw log. One record can put lines in both folders under the same number. T3 Code files are in `conversation/<machine>/t3/<project>/`, named after the project's folder; a project that moves takes its files along. They use `R<n>`, the row in T3's database, and open with `R0:` lines naming the thread, its project's name and folder, its parent and root, and the thread and machine it was delegated from.
 
 | Role | Folder | What it is |
 | --- | --- | --- |

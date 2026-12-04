@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -129,7 +130,7 @@ func TestShippedT3HistoryOnlyGrows(t *testing.T) {
 	archived := filepath.Join(rawRoot, "host-a", t3DatabaseFileName)
 	folders := projectionFolders{projectionRoot: projectionRoot}
 	threadFile := func(threadID string) string {
-		content, err := os.ReadFile(filepath.Join(projectionRoot, conversationFolderName, "host-a", "t3", threadID+".txt"))
+		content, err := os.ReadFile(filepath.Join(projectionRoot, conversationFolderName, "host-a", "t3", "shop", threadID+".txt"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -183,6 +184,87 @@ func TestShippedT3HistoryOnlyGrows(t *testing.T) {
 
 	nothingReadableByOthers(t, filepath.Dir(copyPath))
 	nothingReadableByOthers(t, filepath.Join(rawRoot, "host-a"))
+}
+
+// T3 threads sit in their project's folder, named after the project's
+// workspace folder. A project that moves takes its threads along, and the
+// flat thread files of earlier versions move into project folders.
+func TestT3ThreadsFollowTheirProject(t *testing.T) {
+	masker := testMasker(t)
+	source := newT3Source(t)
+	rawRoot, projectionRoot := t.TempDir(), t.TempDir()
+	copyPath := filepath.Join(t.TempDir(), "t3-copy.sqlite")
+	archived := filepath.Join(rawRoot, "host-a", t3DatabaseFileName)
+	folders := projectionFolders{projectionRoot: projectionRoot}
+	t3Folder := filepath.Join(projectionRoot, conversationFolderName, "host-a", "t3")
+	files := func() []string {
+		t.Helper()
+		var found []string
+		filepath.WalkDir(t3Folder, func(path string, entry fs.DirEntry, err error) error {
+			if err == nil && !entry.IsDir() {
+				relative, _ := filepath.Rel(t3Folder, path)
+				found = append(found, relative)
+			}
+			return err
+		})
+		return found
+	}
+	project := func() {
+		t.Helper()
+		if _, err := projectT3IfChanged(folders, "host-a", archived, masker); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expectFiles := func(want ...string) {
+		t.Helper()
+		if got := files(); !slices.Equal(got, want) {
+			t.Errorf("thread files %v, want %v", got, want)
+		}
+	}
+
+	// An earlier version's flat files: one for a thread T3 still has, one
+	// for a thread it has deleted.
+	for _, name := range []string{"thread-parent-1.txt", "thread-gone-9.txt"} {
+		if err := os.MkdirAll(t3Folder, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(t3Folder, name), []byte("flat\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	shipT3(t, source, rawRoot, copyPath)
+	project()
+	expectFiles("release-docs/thread-child-2.txt", "shop/thread-fork-5.txt", "shop/thread-parent-1.txt",
+		"shop/thread-review-4.txt", "shop/thread-sub-3.txt", "unknown-project/thread-gone-9.txt")
+	parent, _ := os.ReadFile(filepath.Join(t3Folder, "shop", "thread-parent-1.txt"))
+	for _, header := range []string{" project R0: Shop\n", " project-folder R0: /work/shop\n", " human R1: Ship the release notes today.\n"} {
+		if !strings.Contains(string(parent), header) {
+			t.Errorf("no %q in:\n%s", header, parent)
+		}
+	}
+
+	// Renamed in T3: the header changes, the folder does not.
+	execSQL(t, source, `update projection_projects set title = 'Storefront' where project_id = 'project-shop'`)
+	shipT3(t, source, rawRoot, copyPath)
+	project()
+	parent, _ = os.ReadFile(filepath.Join(t3Folder, "shop", "thread-parent-1.txt"))
+	if !strings.Contains(string(parent), " project R0: Storefront\n") {
+		t.Errorf("renamed project's header:\n%s", parent)
+	}
+
+	// Moved to another folder: its threads move, and nothing is left behind.
+	execSQL(t, source, `update projection_projects set workspace_root = '/work/storefront' where project_id = 'project-shop'`)
+	shipT3(t, source, rawRoot, copyPath)
+	project()
+	expectFiles("release-docs/thread-child-2.txt", "storefront/thread-fork-5.txt", "storefront/thread-parent-1.txt",
+		"storefront/thread-review-4.txt", "storefront/thread-sub-3.txt", "unknown-project/thread-gone-9.txt")
+
+	// A copy from an older shipper, without projects, moves nothing.
+	execSQL(t, archived, `drop table projection_projects`)
+	folders.reproject = true
+	project()
+	expectFiles("release-docs/thread-child-2.txt", "storefront/thread-fork-5.txt", "storefront/thread-parent-1.txt",
+		"storefront/thread-review-4.txt", "storefront/thread-sub-3.txt", "unknown-project/thread-gone-9.txt")
 }
 
 // newHomeWithASession makes a home folder holding one Codex session, with

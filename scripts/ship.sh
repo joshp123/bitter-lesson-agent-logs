@@ -79,7 +79,8 @@ ship_sessions() {
   fi
 }
 
-# T3's statev2 orchestration_v2_projection_* tables, as a small SQLite copy.
+# T3's statev2 orchestration_v2_projection_* tables, and its projects' names
+# and folders (projection_projects), as a small SQLite copy.
 # The copy is kept on this machine and merged into on every run: rows T3 adds
 # or changes are written into it, and rows T3 deletes stay, so the archive
 # only ever gains threads and messages. The umask creates it 0640, so the
@@ -128,6 +129,14 @@ select count(*) from pragma_table_info('orchestration_v2_projection_messages') w
     environment_id="$(tr -d '[:space:]' < "$environment_id_file")"
   fi
   local escaped_environment_id="${environment_id//\'/\'\'}"
+  # Projects, when this T3 has them, so thread files can sit in project folders.
+  local projects_sql=""
+  if [ "$(sqlite3 "$t3_database" "select count(*) from sqlite_master where type='table' and name='projection_projects'")" = 1 ]; then
+    projects_sql="insert into projection_projects (project_id, title, workspace_root)
+  select project_id, title, workspace_root from t3.projection_projects where true
+  on conflict (project_id) do update set title = excluded.title, workspace_root = excluded.workspace_root
+  where title is not excluded.title or workspace_root is not excluded.workspace_root;"
+  fi
   # Rows are written only when they are new or changed, so a run with nothing
   # new leaves the copy's bytes alone.
   sqlite3 "$copy" <<SQL
@@ -140,6 +149,8 @@ create table if not exists orchestration_v2_projection_messages (
   message_id text primary key, message_rowid_in_t3_database integer,
   thread_id text, role text, created_at text, payload_json text);
 create table if not exists t3_environment (environment_id text);
+create table if not exists projection_projects (
+  project_id text primary key, title text, workspace_root text);
 insert into orchestration_v2_projection_threads (thread_id, payload_json)
   select thread_id, payload_json from t3.orchestration_v2_projection_threads where true
   on conflict (thread_id) do update set payload_json = excluded.payload_json
@@ -155,6 +166,7 @@ insert into orchestration_v2_projection_messages
   where message_rowid_in_t3_database is not excluded.message_rowid_in_t3_database
     or thread_id is not excluded.thread_id or role is not excluded.role
     or created_at is not excluded.created_at or payload_json is not excluded.payload_json;
+$projects_sql
 delete from t3_environment where '$escaped_environment_id' != '' and environment_id != '$escaped_environment_id';
 insert into t3_environment select '$escaped_environment_id'
   where '$escaped_environment_id' != '' and not exists (select 1 from t3_environment);

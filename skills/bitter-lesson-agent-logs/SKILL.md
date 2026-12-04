@@ -69,7 +69,10 @@ a message another agent sent into the session is still `user`, because the
 app recorded it that way, and files written by an older version keep their
 old labels until someone runs `bitter-lesson-agent-logs -reproject`.
 
-T3 Code tells all of these apart. In `conversation/<machine>/t3/`, the user's
+T3 Code tells all of these apart. Its threads are in
+`conversation/<machine>/t3/<project>/`, where `<project>` is the name of the
+project's folder, so `conversation/*/t3/personal/` searches one project on
+every machine. The user's
 own messages are `@HUMAN_LABEL@`, text they quoted from an assistant is
 `quoted-by-@HUMAN_LABEL@`, and messages other agents sent as the user are
 `agent-as-user`. For what the user said, start there:
@@ -78,9 +81,9 @@ own messages are `@HUMAN_LABEL@`, text they quoted from an assistant is
 @T3_SEARCH_EXAMPLE@
 ```
 
-Each T3 file opens with `R0:` lines naming the thread and its relations
-(`thread-id`, `parent-thread-id`, `root-thread-id`, `delegated-from` and
-others). To walk a tree of sub-agents, search for a thread's id in those
+Each T3 file opens with `R0:` lines naming the thread, its project
+(`project`, `project-folder`) and its relations (`thread-id`,
+`parent-thread-id`, `root-thread-id`, `delegated-from` and others). To walk a tree of sub-agents, search for a thread's id in those
 lines.
 
 ## What returns nothing without an error
@@ -89,8 +92,8 @@ Each of these reads as "not found" when it is a mistake in the command:
 
 - `rg -h` prints help. `-I` hides file names.
 - `rg` with no path reads an empty input over ssh. Always give a path.
-- `--glob '*/t3/*'` with an absolute path matches nothing. Give the folder as
-  the path.
+- `--glob '*/t3/*'` matches nothing: in a glob, `*` stops at `/`. Give the
+  folder as the path, or use `--glob '**/t3/**'`.
 - Over ssh the remote shell reads the command again. Quote patterns and globs.
 - Your own session is in the logs, so your question matches itself.
 @RAW_LOGS_SECTION@@EXTRA_NOTES@
