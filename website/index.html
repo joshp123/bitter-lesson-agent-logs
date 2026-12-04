@@ -3,21 +3,21 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Bitter Lesson Agent Logs</title>
-  <meta name="description" content="ensure all your agent logs are stored somewhere in raw form (this takes a lot of storage), never deleted. let agents use rg to search.">
-  <meta property="og:title" content="Bitter Lesson Agent Logs">
-  <meta property="og:description" content="ensure all your agent logs are stored somewhere in raw form (this takes a lot of storage), never deleted. let agents use rg to search.">
+  <title>Bitter Lesson Agent Logs: every agent log, from every machine, in one place</title>
+  <meta name="description" content="Copies your Claude Code, Codex, pi, Claude Desktop and T3 Code sessions from every machine to one folder, never deletes them, and turns them into plain text your agents search with rg.">
+  <meta property="og:title" content="Every agent log, from every machine, in one place">
+  <meta property="og:description" content="Copies your Claude Code, Codex, pi, Claude Desktop and T3 Code sessions from every machine to one folder, never deletes them, and turns them into plain text for rg.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://bitter-lesson-agent-logs.jjpcodes.com/">
   <meta property="og:site_name" content="Bitter Lesson Agent Logs">
   <meta property="og:image" content="https://bitter-lesson-agent-logs.jjpcodes.com/og.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Bitter Lesson Agent Logs. 238 GB of raw logs on the NAS compressed to 5.5 GB of conversation text on a server, with secrets masked as [secret].">
+  <meta property="og:image:alt" content="Every agent log, from every machine, in one place. Diagram showing laptop, desktop and server sending agent logs via rsync over ssh to one server, where raw logs become plain text searched with ssh server rg.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:creator" content="@jjpcodes">
-  <meta name="twitter:title" content="Bitter Lesson Agent Logs">
-  <meta name="twitter:description" content="ensure all your agent logs are stored somewhere in raw form (this takes a lot of storage), never deleted. let agents use rg to search.">
+  <meta name="twitter:title" content="Every agent log, from every machine, in one place">
+  <meta name="twitter:description" content="Copies your Claude Code, Codex, pi, Claude Desktop and T3 Code sessions from every machine to one folder, never deletes them, and turns them into plain text for rg.">
   <meta name="twitter:image" content="https://bitter-lesson-agent-logs.jjpcodes.com/og.png">
   <link rel="canonical" href="https://bitter-lesson-agent-logs.jjpcodes.com/">
   <meta name="color-scheme" content="light dark">
@@ -35,165 +35,135 @@
 
   <main>
     <section class="hero wrap">
-      <h1>Bitter Lesson Agent Logs</h1>
-
-      <article class="bitter-card" aria-label="What the Bitter Lesson means">
-        <header class="tweet-head">
-          <div class="tweet-author">
-            <span class="avatar" aria-hidden="true">J</span>
-            <span class="author-name">@jjpcodes</span>
-          </div>
-          <a class="tweet-link" href="https://x.com/jjpcodes/status/2081701256708427926">27 Jul 2026 &#8599;</a>
-        </header>
-        <p class="replying-to">Replying to @jackfriks</p>
-        <p class="bitter-body">bitter lesson brother. build tools that get better with better models. it's hard</p>
-        <p class="sutton-ref">Rich Sutton, <a href="http://www.incompleteideas.net/IncIdeas/BitterLesson.html">The Bitter Lesson (2019)</a></p>
-      </article>
-
-      <p class="apps-line">For Claude Code, Codex, pi, Claude Desktop and T3 Code.</p>
+      <h1>Every agent log, from every machine, in one place</h1>
+      <p class="lede">Bitter Lesson Agent Logs copies your Claude Code, Codex, pi, Claude Desktop and T3 Code sessions to one folder, never deletes them, and turns them into plain text your agents search with rg.</p>
       <p class="actions">
         <button class="btn" type="button" data-copy="prompt">Copy setup prompt</button>
         <a href="https://github.com/joshp123/bitter-lesson-agent-logs">Source on GitHub (MIT)</a>
       </p>
     </section>
 
-    <section class="wrap block" aria-label="Why this exists">
-      <article class="tweet-card spine">
-        <header class="tweet-head">
-          <div class="tweet-author">
-            <span class="avatar" aria-hidden="true">J</span>
-            <span class="author-name">@jjpcodes</span>
+    <section class="wrap block" aria-labelledby="how-heading">
+      <h2 id="how-heading">How it works</h2>
+      <div class="flow">
+        <div class="box">
+          <div class="box-head">
+            <h3>Each machine</h3>
           </div>
-          <a class="tweet-link" href="https://x.com/jjpcodes/status/2128187715921613170">2 Dec 2026 &#8599;</a>
-        </header>
-
-        <a class="quoted-post" href="https://x.com/arjunkmrm/status/2128150195246661867">
-          <span class="quoted-who">Quoting @arjunkmrm</span>
-          <span class="quoted-text">&ldquo;I wrote about the bitter lesson for agent memory.&rdquo;</span>
-        </a>
-
-        <div class="tweet-body">
-          <p>been saying this.</p>
-          <p>memory (and also compaction!) rely on agentic summarization, which is very flawed/harmful</p>
-          <p>the best thing to do today is:<br>
-          - ensure all your agent logs are stored somewhere in raw form (this takes a lot of storage), never deleted<br>
-          - let agents use rg to search</p>
-          <p>any other memory solution will slowly fall to the Bitter Lesson.</p>
-          <p>personally i have:</p>
+          <div class="machines"><span class="chip">laptop</span><span class="chip">desktop</span><span class="chip">server</span></div>
+          <pre class="tree">~/.claude/projects
+~/.codex/sessions
+~/.pi/agent/sessions
+<i>Claude Desktop</i></pre>
         </div>
 
-        <div class="steps-grid">
-          <div class="step-card">
-            <p class="step-quote">- a job that ships raw agent logs from all my machines to my NAS</p>
-            <div class="step-vis vis-ship">
-              <div class="machines">
-                <span class="chip">laptop</span>
-                <span class="chip">desktop</span>
-                <span class="chip">server</span>
-              </div>
-              <span class="vis-arrow">rsync</span>
-              <div class="nas-box">
-                <span class="chip chip-nas">nas</span>
-                <span class="vis-note">never deletes</span>
-              </div>
-            </div>
-          </div>
+        <div class="arrow">every minute, each one sends its new logs with rsync over ssh</div>
 
-          <div class="step-card">
-            <p class="step-quote">- a projection layer that compresses this a bit by stripping out repeated tool calls, masking secrets, and fixing some JSON bullshit</p>
-            <div class="step-vis vis-shrink">
-              <div class="bar-row">
-                <div class="bar-meta"><strong>238 GB</strong> <span>raw logs on the NAS</span></div>
-                <div class="bar-track"><span class="bar-fill bar-raw"></span></div>
-              </div>
-              <div class="bar-row">
-                <div class="bar-meta"><strong>5.5 GB</strong> <span>conversation text on a server</span> <span class="masked">[secret]</span></div>
-                <div class="bar-track"><span class="bar-fill bar-text"></span></div>
-              </div>
-              <p class="bar-foot">My own archive from 3 machines on 4 Dec 2026. Tool output is kept beside it, another 47 GB.</p>
-            </div>
+        <div class="box">
+          <div class="box-head">
+            <span class="chip">server</span>
+            <span class="box-sub">one machine you pick</span>
           </div>
-
-          <div class="step-card">
-            <p class="step-quote">- a simple instruction to tell my agents to SSH to this machine and run ripgrep if they need any details</p>
-            <div class="step-vis vis-ssh">
-              <p class="mini-cmd"><span class="ps">$ </span>ssh server "rg -i redis /var/lib/bitter-lesson-agent-logs/conversation"</p>
+          <div class="inner-flow">
+            <div class="stage">
+              <pre class="tree">raw/laptop/claude-code-projects/&hellip;
+raw/desktop/codex-sessions/&hellip;
+raw/server/pi-sessions/&hellip;</pre>
+              <p class="stage-note">Kept on its disk or a mounted NAS, and never deleted.</p>
+            </div>
+            <div class="inner-arrow">every minute, new logs become text</div>
+            <div class="stage">
+              <pre class="tree">conversation/laptop/&hellip;
+conversation/desktop/&hellip;
+conversation/server/&hellip;
+tool-output-and-context/&hellip;</pre>
+              <p class="stage-note">Plain text with secrets masked.</p>
             </div>
           </div>
         </div>
 
-        <div class="tweet-body">
-          <p>that's it! super simple. no model involved at all.</p>
-          <p>the same thing is true for personal agents which is why i built <a href="https://github.com/opentrawl/opentrawl">@OpenTrawl</a> - google for your agents over all your messages/texts/emails etc.</p>
-          <p>all you need is the raw material, a small cleanup step, and a fast way to search the data with pointers to original sources.</p>
-        </div>
-      </article>
+        <div class="arrow up ask-row">any agent, on any machine</div>
+        <div class="box ask-box ask-row"><span class="ps">$ </span>ssh server "rg -i redis /var/lib/bitter-lesson-agent-logs/conversation"</div>
+      </div>
+      <p class="meta">With one machine, it all stays on that machine.</p>
+    </section>
+
+    <section class="wrap block" aria-labelledby="why-heading">
+      <h2 id="why-heading">Why not rg the apps' own folders?</h2>
+      <table class="compare-table">
+        <thead>
+          <tr>
+            <th></th>
+            <th>rg on the apps' folders</th>
+            <th class="us">rg on this</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th>Machines</th>
+            <td class="them">the one you are on</td>
+            <td class="us">all of them</td>
+          </tr>
+          <tr>
+            <th>Old sessions</th>
+            <td class="them">Claude Code deletes them after 30 days</td>
+            <td class="us">kept</td>
+          </tr>
+          <tr>
+            <th>A hit</th>
+            <td class="them">a whole JSON record, tool output inline</td>
+            <td class="us">one line: time, role, text</td>
+          </tr>
+          <tr>
+            <th>What you typed</th>
+            <td class="them"><code>user</code> also holds what the app injected</td>
+            <td class="us">what the app injected is split out as <code>injected</code></td>
+          </tr>
+          <tr>
+            <th>Tokens</th>
+            <td class="them">in the clear</td>
+            <td class="us"><span class="masked">[secret]</span> where <a href="https://github.com/gitleaks/gitleaks">gitleaks</a> matches</td>
+          </tr>
+          <tr>
+            <th>12 questions on the author's own logs</th>
+            <td class="them">31 minutes</td>
+            <td class="us">10 minutes, same answers</td>
+          </tr>
+        </tbody>
+      </table>
+      <p class="meta"><a href="https://github.com/joshp123/bitter-lesson-agent-logs#your-secrets">What happens to your secrets</a></p>
     </section>
 
     <section class="wrap block" aria-labelledby="examples-heading">
       <h2 id="examples-heading">Examples</h2>
-
-      <div class="line-key" aria-label="How to read a search hit">
-        <div class="key-part">
-          <code class="ts">2026-09-14 09:14:02+00:00</code>
-          <span>time</span>
-        </div>
-        <div class="key-part">
-          <code class="key-role">user</code>
-          <span>who said it</span>
-        </div>
-        <div class="key-part">
-          <code class="ln">L14:</code>
-          <span>original line or row</span>
-        </div>
-        <div class="key-part">
-          <code class="key-msg">never auto-deploy on Fridays.</code>
-          <span>what was said</span>
-        </div>
-      </div>
-
       <div class="scenes">
-        <div class="scene-group">
-          <article class="tweet-card compact">
-            <header class="tweet-head">
-              <div class="tweet-author">
-                <span class="avatar" aria-hidden="true">J</span>
-                <span class="author-name">@jjpcodes</span>
-              </div>
-              <a class="tweet-link" href="https://x.com/jjpcodes/status/2128076817219137736">2 Dec 2026 &#8599;</a>
-            </header>
-            <div class="tweet-body">
-              <p>&hellip;you see things like: you ask to not do XYZ. compaction summary will say "user wants to do XYZ", ie the exact opposite.</p>
+        <figure class="scene">
+          <div class="panel">
+            <figcaption class="scene-q">
+              <p>&ldquo;Why did our September session turn on Friday auto-deploys? Check what I originally said.&rdquo;</p>
+              <span class="app">one machine</span>
+            </figcaption>
+            <div class="term-body">
+              <p class="cmd"><span class="ps">$ </span>rg <span class="nb">-N</span> <span class="nb">--heading</span> <span class="nb">-i</span> 'friday' conversation</p>
+              <p class="path">conversation/laptop/claude-code-projects/-srv-billing/3f9c2a71-6b1e-4d0a-9c55-0d2e8a417b10.txt</p>
+              <div class="hit you"><span class="ts">2026-09-14 09:14:02+00:00</span> <span class="role">user</span> <span class="ln">L14:</span> Add a GitHub release workflow, but never auto-deploy to prod on <mark>Friday</mark>s. Manual push only.</div>
+              <div class="hit bad"><span class="ts">2026-09-14 10:41:11+00:00</span> <span class="role">compaction-summary</span> <span class="ln">L38:</span> This session is being continued from a previous conversation. Summary: user wants auto-deploy to prod enabled on <mark>Friday</mark>s.</div>
+              <div class="hit agent"><span class="ts">2026-09-14 10:41:48+00:00</span> <span class="role">assistant</span> <span class="ln">L39:</span> Enabling <mark>Friday</mark> auto-deploy in release.yml.</div>
             </div>
-          </article>
-
-          <figure class="scene">
-            <div class="panel">
-              <figcaption class="scene-q">
-                <p>&ldquo;Why did our September session turn on Friday auto-deploys?&rdquo;</p>
-              </figcaption>
-              <div class="term-body">
-                <p class="cmd"><span class="ps">$ </span>rg <span class="nb">-N</span> <span class="nb">--heading</span> <span class="nb">-i</span> 'friday' conversation</p>
-                <p class="path">conversation/laptop/claude-code-projects/-srv-billing/3f9c2a71-6b1e-4d0a-9c55-0d2e8a417b10.txt</p>
-                <div class="hit you"><span class="ts">2026-09-14 09:14:02+00:00</span> <span class="role">user</span> <span class="ln">L14:</span> Add a GitHub release workflow, but never auto-deploy to prod on <mark>Friday</mark>s. Manual push only.</div>
-                <div class="hit bad"><span class="ts">2026-09-14 10:41:11+00:00</span> <span class="role">compaction-summary</span> <span class="ln">L38:</span> This session is being continued from a previous conversation. Summary: user wants auto-deploy to prod enabled on <mark>Friday</mark>s.</div>
-                <div class="hit agent"><span class="ts">2026-09-14 10:41:48+00:00</span> <span class="role">assistant</span> <span class="ln">L39:</span> Enabling <mark>Friday</mark> auto-deploy in release.yml.</div>
-              </div>
-            </div>
-          </figure>
-        </div>
+          </div>
+        </figure>
 
         <figure class="scene">
           <div class="panel">
             <figcaption class="scene-q">
-              <p>&ldquo;What did I decide about Stripe webhooks in the billing project?&rdquo;</p>
+              <p>&ldquo;Why did we take the Redis cache out of invoice lookups? We decided in Codex on the desktop in October.&rdquo;</p>
+              <span class="app">from another machine</span>
             </figcaption>
             <div class="term-body">
-              <p class="cmd"><span class="ps">$ </span>rg <span class="nb">-N</span> <span class="nb">--heading</span> <span class="nb">--sort</span> path <span class="nb">-i</span> 'webhook' conversation/*/t3/billing/</p>
-              <p class="path">conversation/desktop/t3/billing/d319b7e2-5104-4c6a-8f33-9b2a0e7c1d44.txt</p>
-              <div class="hit you"><span class="ts">2026-11-26 16:41:09+00:00</span> <span class="role">human</span> <span class="ln">R218:</span> Reject any Stripe <mark>webhook</mark> with a timestamp older than 5 minutes.</div>
-              <p class="path">conversation/laptop/t3/billing/8a4c2f10-3e71-4b8d-9a12-4c8f1d0e5b21.txt</p>
-              <div class="hit you"><span class="ts">2026-11-18 09:14:22+00:00</span> <span class="role">human</span> <span class="ln">R142:</span> Keep <mark>webhook</mark> handlers idempotent on event_id; Stripe retries for 72 hours.</div>
+              <p class="cmd"><span class="ps">$ </span>ssh server "rg <span class="nb">-N</span> <span class="nb">--heading</span> <span class="nb">-i</span> <span class="nb">-A1</span> 'redis' /var/lib/bitter-lesson-agent-logs/conversation/desktop/codex-sessions/2026/10"</p>
+              <p class="path">/var/lib/bitter-lesson-agent-logs/conversation/desktop/codex-sessions/2026/10/21/rollout-2026-10-21T14-52-07-0199f3a2.txt</p>
+              <div class="hit you"><span class="ts">2026-10-21 15:03:11+00:00</span> <span class="role">user</span> <span class="ln">L88:</span> take the <mark>redis</mark> cache out of invoice lookups. a stale invoice after a refund costs us more than the 40ms it saves</div>
+              <div class="hit agent"><span class="ts">2026-10-21 15:03:40+00:00</span> <span class="role">assistant</span> <span class="ln">L89:</span> Removing the cache from invoice lookups. Reads go straight to Postgres; p95 goes from 80 ms to 120 ms.</div>
             </div>
           </div>
         </figure>
@@ -206,12 +176,12 @@
         <p id="prompt">Install Bitter Lesson Agent Logs using https://bitter-lesson-agent-logs.jjpcodes.com/llms.txt. Tell me what you plan to do and ask before changing anything.</p>
         <button class="btn" type="button" data-copy="prompt">Copy</button>
       </div>
-      <p class="meta">Paste into Claude Code, Codex or pi, on macOS or Linux. See the <a href="https://github.com/joshp123/bitter-lesson-agent-logs#readme">README</a> for the Nix flake, multi-machine setup and <a href="https://github.com/joshp123/bitter-lesson-agent-logs#your-secrets">how secrets are handled</a>.</p>
+      <p class="meta">Paste into Claude Code, Codex or pi, on macOS or Linux. The <a href="https://github.com/joshp123/bitter-lesson-agent-logs#readme">README</a> has the Nix flake and the setup for several machines.</p>
     </section>
   </main>
 
   <footer class="wrap">
-    <p>MIT licence. Made by <a href="https://x.com/jjpcodes">@jjpcodes</a>.</p>
+    <p>MIT licence. Made by <a href="https://x.com/jjpcodes">@jjpcodes</a>, alongside <a href="https://github.com/opentrawl/opentrawl">OpenTrawl</a>.</p>
   </footer>
 
   <script>
