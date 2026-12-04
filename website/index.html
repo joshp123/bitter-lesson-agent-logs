@@ -3,21 +3,21 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Bitter Lesson Agent Logs: search your agent logs with rg</title>
-  <meta name="description" content="Back up sessions from Claude Code, Codex, pi, Claude Desktop and T3 Code across all your machines, convert them to plain text with secrets masked, and let your agents search them with rg.">
-  <meta property="og:title" content="Search your agent logs with rg">
-  <meta property="og:description" content="Back up sessions from Claude Code, Codex, pi, Claude Desktop and T3 Code as plain text with secrets masked, so your agents can grep past work.">
+  <title>Bitter Lesson Agent Logs: every agent log, from every machine, in one place</title>
+  <meta name="description" content="Copies your Claude Code, Codex, pi, Claude Desktop and T3 Code sessions from every machine to one folder, never deletes them, and turns them into plain text your agents search with rg.">
+  <meta property="og:title" content="Every agent log, from every machine, in one place">
+  <meta property="og:description" content="Copies your Claude Code, Codex, pi, Claude Desktop and T3 Code sessions from every machine to one folder, never deletes them, and turns them into plain text for rg.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://bitter-lesson-agent-logs.jjpcodes.com/">
   <meta property="og:site_name" content="Bitter Lesson Agent Logs">
   <meta property="og:image" content="https://bitter-lesson-agent-logs.jjpcodes.com/og.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Search your agent logs with rg. A raw JSONL session entry containing a GitHub token converts into a masked plain-text line matched by rg.">
+  <meta property="og:image:alt" content="Every agent log, from every machine, in one place. Diagram showing laptop, desktop and server sending agent logs via rsync over ssh to one server, where raw logs become plain text searched with ssh server rg.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:creator" content="@jjpcodes">
-  <meta name="twitter:title" content="Search your agent logs with rg">
-  <meta name="twitter:description" content="Back up sessions from Claude Code, Codex, pi, Claude Desktop and T3 Code as plain text with secrets masked, so your agents can grep past work.">
+  <meta name="twitter:title" content="Every agent log, from every machine, in one place">
+  <meta name="twitter:description" content="Copies your Claude Code, Codex, pi, Claude Desktop and T3 Code sessions from every machine to one folder, never deletes them, and turns them into plain text for rg.">
   <meta name="twitter:image" content="https://bitter-lesson-agent-logs.jjpcodes.com/og.png">
   <link rel="canonical" href="https://bitter-lesson-agent-logs.jjpcodes.com/">
   <meta name="color-scheme" content="light dark">
@@ -35,81 +35,139 @@
 
   <main>
     <section class="hero wrap">
-      <h1>Search your agent logs with rg</h1>
-      <p class="lede">Bitter Lesson Agent Logs keeps every Claude Code, Codex, pi, Claude Desktop and T3 Code session from all your machines as plain text.</p>
+      <h1>Every agent log, from every machine, in one place</h1>
+      <p class="lede">Bitter Lesson Agent Logs copies your Claude Code, Codex, pi, Claude Desktop and T3 Code sessions to one folder, never deletes them, and turns them into plain text your agents search with rg.</p>
       <p class="actions">
         <button class="btn" type="button" data-copy="prompt">Copy setup prompt</button>
         <a href="https://github.com/joshp123/bitter-lesson-agent-logs">Source on GitHub (MIT)</a>
       </p>
     </section>
 
-    <section class="scenes wrap" aria-label="Examples">
-      <figure class="scene">
-        <div class="panel">
-          <figcaption class="scene-q">
-            <p>&ldquo;Why are you turning on Friday auto-deploys? Check what I originally said.&rdquo;</p>
-            <span class="app">Claude Code on laptop</span>
-          </figcaption>
-          <div class="term-body">
-            <p class="cmd"><span class="ps">$ </span>rg <span class="nb">-N</span> <span class="nb">--heading</span> <span class="nb">-i</span> 'friday' conversation</p>
-            <p class="path">conversation/laptop/claude-code-projects/-srv-billing/3f9c2a71-6b1e-4d0a-9c55-0d2e8a417b10.txt</p>
-            <div class="hit you"><span class="ts">2026-12-02 09:14:02+00:00</span> <span class="role">user</span> <span class="ln">L14:</span> Add a GitHub release workflow, but never auto-deploy to prod on <mark>Friday</mark>s. Manual push only.</div>
-            <div class="hit bad"><span class="ts">2026-12-02 10:41:11+00:00</span> <span class="role">compaction-summary</span> <span class="ln">L38:</span> This session is being continued from a previous conversation. Summary: user wants auto-deploy to prod enabled on <mark>Friday</mark>s.</div>
-            <div class="hit agent"><span class="ts">2026-12-02 10:41:48+00:00</span> <span class="role">assistant</span> <span class="ln">L39:</span> Enabling <mark>Friday</mark> auto-deploy in release.yml.</div>
+    <section class="wrap block" aria-labelledby="how-heading">
+      <h2 id="how-heading">How it works</h2>
+      <div class="flow">
+        <div class="box">
+          <div class="box-head">
+            <h3>Each machine</h3>
           </div>
+          <div class="machines"><span class="chip">laptop</span><span class="chip">desktop</span><span class="chip">server</span></div>
+          <pre class="tree">~/.claude/projects
+~/.codex/sessions
+~/.pi/agent/sessions
+<i>Claude Desktop</i></pre>
         </div>
-      </figure>
 
-      <figure class="scene">
-        <div class="panel">
-          <figcaption class="scene-q">
-            <p>&ldquo;Pull the sessions where I swore at an agent.&rdquo;</p>
-            <span class="app">Codex on laptop</span>
-          </figcaption>
-          <div class="term-body">
-            <p class="cmd"><span class="ps">$ </span>rg <span class="nb">-N</span> <span class="nb">--heading</span> <span class="nb">-i</span> ' user L[0-9]+: .*(wtf|fuck|shit)' conversation</p>
-            <p class="path">conversation/laptop/claude-code-projects/-srv-billing/8b41e90c-2d1a-4f7c-b811-9a6e0c31f422.txt</p>
-            <div class="hit you"><span class="ts">2026-11-28 17:12:04+00:00</span> <span class="role">user</span> <span class="ln">L41:</span> <mark>wtf</mark> why did you run terraform apply on prod instead of staging</div>
-            <p class="path">conversation/laptop/pi-sessions/--srv-billing--/2026-12-02T20-31-00-412Z_c4d91a08.txt</p>
-            <div class="hit you"><span class="ts">2026-12-02 20:40:02+00:00</span> <span class="role">user</span> <span class="ln">L19:</span> holy <mark>shit</mark> you deleted the migration file instead of reverting it</div>
-            <p class="path">conversation/laptop/codex-sessions/2026/12/01/rollout-2026-12-01T10-04-19-01a1e04b.txt</p>
-            <div class="hit you"><span class="ts">2026-12-01 10:04:19+00:00</span> <span class="role">user</span> <span class="ln">L27:</span> this is <mark>fuck</mark>ing broken, stop pasting token <span class="masked">[secret]</span> into curl and use .netrc</div>
-          </div>
-        </div>
-      </figure>
+        <div class="arrow">every minute, each one sends its new logs with rsync over ssh</div>
 
-      <figure class="scene">
-        <div class="panel">
-          <figcaption class="scene-q">
-            <p>&ldquo;Why did we take the Redis cache out of invoice lookups? We decided in Codex on the desktop in October.&rdquo;</p>
-            <span class="app">Claude Code on laptop</span>
-          </figcaption>
-          <div class="term-body">
-            <p class="cmd"><span class="ps">$ </span>rg <span class="nb">-l</span> <span class="nb">-i</span> 'redis' conversation | <span class="nb">wc -l</span></p>
-            <p class="cmd-out">7</p>
-            <p class="cmd"><span class="ps">$ </span>rg <span class="nb">-N</span> <span class="nb">--heading</span> <span class="nb">-i</span> <span class="nb">-A1</span> 'redis' conversation/desktop/codex-sessions/2026/10</p>
-            <p class="path">conversation/desktop/codex-sessions/2026/10/21/rollout-2026-10-21T15-52-07-0199f3a2.txt</p>
-            <div class="hit you"><span class="ts">2026-10-21 15:03:11+00:00</span> <span class="role">user</span> <span class="ln">L88:</span> take the <mark>redis</mark> cache out of invoice lookups. a stale invoice after a refund costs us more than the 40ms it saves</div>
-            <div class="hit agent"><span class="ts">2026-10-21 15:03:40+00:00</span> <span class="role">assistant</span> <span class="ln">L89:</span> Removing the cache from invoice lookups. Reads go straight to Postgres; p95 goes from 80 ms to 120 ms.</div>
+        <div class="box">
+          <div class="box-head">
+            <span class="chip">server</span>
+            <span class="box-sub">one machine you pick</span>
+          </div>
+          <div class="inner-flow">
+            <div class="stage">
+              <pre class="tree">raw/laptop/claude-code-projects/&hellip;
+raw/desktop/codex-sessions/&hellip;
+raw/server/pi-sessions/&hellip;</pre>
+              <p class="stage-note">Kept on its disk or a mounted NAS, and never deleted.</p>
+            </div>
+            <div class="inner-arrow">every minute, new logs become text</div>
+            <div class="stage">
+              <pre class="tree">conversation/laptop/&hellip;
+conversation/desktop/&hellip;
+conversation/server/&hellip;
+tool-output-and-context/&hellip;</pre>
+              <p class="stage-note">Plain text with secrets masked.</p>
+            </div>
           </div>
         </div>
-      </figure>
+
+        <div class="arrow up ask-row">any agent, on any machine</div>
+        <div class="box ask-box ask-row"><span class="ps">$ </span>ssh server "rg -i redis /var/lib/bitter-lesson-agent-logs/conversation"</div>
+      </div>
+      <p class="meta">With one machine, it all stays on that machine.</p>
     </section>
 
-    <section class="wrap block">
-      <h2>Secrets</h2>
-      <figure class="compare">
-        <div class="side">
-          <div class="side-bar">Raw log, as the app wrote it</div>
-          <pre class="raw">{"type":"user","timestamp":"2026-11-10T14:22:03Z","cwd":"/srv/billing","message":{"role":"user","content":"Deploy staging using token <span class="secret">ghp_aB9xK2mQ7pL4vR8nW3zY6cF1hJ5dS0tU9eG2</span>"}}</pre>
-        </div>
-        <div class="side">
-          <div class="side-bar">The text your agents search</div>
-          <pre><span class="ts">2026-11-10 14:22:03+00:00</span> <span class="ln">working-folder L1:</span> /srv/billing
-<span class="ts">2026-11-10 14:22:03+00:00</span> <span class="role ok">user</span> <span class="ln">L1:</span> Deploy staging using token <span class="masked">[secret]</span></pre>
-        </div>
-      </figure>
-      <p class="meta">Masking uses <a href="https://github.com/gitleaks/gitleaks">gitleaks</a> rules and can miss a secret. Raw logs stay on your own machines. <a href="https://github.com/joshp123/bitter-lesson-agent-logs#your-secrets">Details in the README</a>.</p>
+    <section class="wrap block" aria-labelledby="why-heading">
+      <h2 id="why-heading">Why not rg the apps' own folders?</h2>
+      <table class="compare-table">
+        <thead>
+          <tr>
+            <th></th>
+            <th>rg on the apps' folders</th>
+            <th class="us">rg on this</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th>Machines</th>
+            <td class="them">the one you are on</td>
+            <td class="us">all of them</td>
+          </tr>
+          <tr>
+            <th>Old sessions</th>
+            <td class="them">Claude Code deletes them after 30 days</td>
+            <td class="us">kept</td>
+          </tr>
+          <tr>
+            <th>A hit</th>
+            <td class="them">a whole JSON record, tool output inline</td>
+            <td class="us">one line: time, role, text</td>
+          </tr>
+          <tr>
+            <th>What you typed</th>
+            <td class="them"><code>user</code> also holds what the app injected</td>
+            <td class="us">what the app injected is split out as <code>injected</code></td>
+          </tr>
+          <tr>
+            <th>Tokens</th>
+            <td class="them">in the clear</td>
+            <td class="us"><span class="masked">[secret]</span> where <a href="https://github.com/gitleaks/gitleaks">gitleaks</a> matches</td>
+          </tr>
+          <tr>
+            <th>12 questions on the author's own logs</th>
+            <td class="them">31 minutes</td>
+            <td class="us">10 minutes, same answers</td>
+          </tr>
+        </tbody>
+      </table>
+      <p class="meta"><a href="https://github.com/joshp123/bitter-lesson-agent-logs#your-secrets">What happens to your secrets</a></p>
+    </section>
+
+    <section class="wrap block" aria-labelledby="examples-heading">
+      <h2 id="examples-heading">Examples</h2>
+      <div class="scenes">
+        <figure class="scene">
+          <div class="panel">
+            <figcaption class="scene-q">
+              <p>&ldquo;Why did our September session turn on Friday auto-deploys? Check what I originally said.&rdquo;</p>
+              <span class="app">one machine</span>
+            </figcaption>
+            <div class="term-body">
+              <p class="cmd"><span class="ps">$ </span>rg <span class="nb">-N</span> <span class="nb">--heading</span> <span class="nb">-i</span> 'friday' conversation</p>
+              <p class="path">conversation/laptop/claude-code-projects/-srv-billing/3f9c2a71-6b1e-4d0a-9c55-0d2e8a417b10.txt</p>
+              <div class="hit you"><span class="ts">2026-09-14 09:14:02+00:00</span> <span class="role">user</span> <span class="ln">L14:</span> Add a GitHub release workflow, but never auto-deploy to prod on <mark>Friday</mark>s. Manual push only.</div>
+              <div class="hit bad"><span class="ts">2026-09-14 10:41:11+00:00</span> <span class="role">compaction-summary</span> <span class="ln">L38:</span> This session is being continued from a previous conversation. Summary: user wants auto-deploy to prod enabled on <mark>Friday</mark>s.</div>
+              <div class="hit agent"><span class="ts">2026-09-14 10:41:48+00:00</span> <span class="role">assistant</span> <span class="ln">L39:</span> Enabling <mark>Friday</mark> auto-deploy in release.yml.</div>
+            </div>
+          </div>
+        </figure>
+
+        <figure class="scene">
+          <div class="panel">
+            <figcaption class="scene-q">
+              <p>&ldquo;Why did we take the Redis cache out of invoice lookups? We decided in Codex on the desktop in October.&rdquo;</p>
+              <span class="app">from another machine</span>
+            </figcaption>
+            <div class="term-body">
+              <p class="cmd"><span class="ps">$ </span>ssh server "rg <span class="nb">-N</span> <span class="nb">--heading</span> <span class="nb">-i</span> <span class="nb">-A1</span> 'redis' /var/lib/bitter-lesson-agent-logs/conversation/desktop/codex-sessions/2026/10"</p>
+              <p class="path">/var/lib/bitter-lesson-agent-logs/conversation/desktop/codex-sessions/2026/10/21/rollout-2026-10-21T14-52-07-0199f3a2.txt</p>
+              <div class="hit you"><span class="ts">2026-10-21 15:03:11+00:00</span> <span class="role">user</span> <span class="ln">L88:</span> take the <mark>redis</mark> cache out of invoice lookups. a stale invoice after a refund costs us more than the 40ms it saves</div>
+              <div class="hit agent"><span class="ts">2026-10-21 15:03:40+00:00</span> <span class="role">assistant</span> <span class="ln">L89:</span> Removing the cache from invoice lookups. Reads go straight to Postgres; p95 goes from 80 ms to 120 ms.</div>
+            </div>
+          </div>
+        </figure>
+      </div>
     </section>
 
     <section class="wrap block" id="setup">
