@@ -1,0 +1,39 @@
+// The shape of the projection. Every line of a session or T3 projection file
+// is one ProjectedLine, and renders to that line byte for byte:
+//
+//   session log:  "<time> <role> L<raw_line>: <text>"
+//   T3 thread:    "<time> <role> R<t3_message_row>: <text>"
+//
+// Copied tool-output files are copied as they are, not as ProjectedLines.
+syntax = "proto3";
+
+package bitter_lesson_agent_logs.v1;
+
+option go_package = "github.com/joshp123/bitter-lesson-agent-logs/gen/bitter_lesson_agent_logs/v1;logsv1";
+
+message ProjectedLine {
+  // Local time as written, "2006-01-02 15:04:05-07:00". Empty for lines
+  // before a session's first timestamp.
+  string time = 1;
+  // Who wrote the text, as written. An open set, because it comes from the
+  // apps' own record types: user, assistant, reasoning, tool-call,
+  // tool-output, working-folder, queue-operation, compaction,
+  // compaction-summary, injected, system, ... "user" is text a person typed
+  // into the app; text the app or another agent added as a user message is
+  // "injected", and a compaction's summary is "compaction-summary".
+  // In T3 threads: assistant, agent-as-user, the human label, and the header
+  // roles thread-title, thread-id, worktree, branch, environment-id,
+  // parent-thread-id, relationship-to-parent, root-thread-id, delegated-from
+  // and delegated-from-environment-id.
+  // "quoted-by-<role>" is text a person quoted from an earlier message.
+  string role = 2;
+  // Where the line sits in its source, so a reader can open the whole record.
+  oneof position {
+    // L<n>: 1-based line number in the raw JSONL session file.
+    uint32 raw_line = 3;
+    // R<n>: rowid of the T3 message. R0 is a thread header line.
+    uint32 t3_message_row = 4;
+  }
+  // One line of text, secrets masked, without its newline.
+  string text = 5;
+}

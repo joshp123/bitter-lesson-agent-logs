@@ -1,0 +1,10 @@
+# gitleaks' own rules, less the one synthetic token the README and website use
+# to show masking. Allowed by its value, not by file and line, so it stays
+# allowed when lines move and in every commit of the history.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic example GitHub token in the README and website"
+regexTarget = "match"
+regexes = ['''^ghp_aB9xK2mQ7pL4vR8nW3zY6cF1hJ5dS0tU9eG2$''']

@@ -1,0 +1,195 @@
+# Bitter Lesson Agent Logs
+
+> Keeps every AI coding agent session, from every app and machine, as plain text with the secrets masked, for agents to search with `rg`. It copies each app's session folder to a folder the user chooses and never deletes from it, turns the raw JSON into readable lines, and comes with a skill that tells agents how to search them. No model, no embeddings, no index, no account. Everything stays on the user's own machines.
+
+- Apps: Claude Code, Codex, pi, Claude Desktop, T3 Code
+- Runs on: macOS and Linux
+- Licence: MIT
+- Made by: @jjpcodes (https://x.com/jjpcodes)
+- Website: https://bitter-lesson-agent-logs.jjpcodes.com/
+- Source code: https://github.com/joshp123/bitter-lesson-agent-logs
+- Releases: https://github.com/joshp123/bitter-lesson-agent-logs/releases/latest
+- Commands: `bitter-lesson-agent-logs` (raw logs to text) and `bitter-lesson-agent-logs-ship` (copies the logs)
+
+## Install playbook (read this first when asked to install or set up Bitter Lesson Agent Logs)
+
+Follow the steps in order. **Cardinal rule:** say what you plan to do and get a yes before you download anything, write a file outside a temporary folder, or schedule a job.
+
+### Step 1: Look, then propose
+
+Find out, without changing anything:
+
+- Which of these folders exist: `~/.claude/projects`, `~/.codex/sessions`, `~/.pi/agent/sessions`, and on a Mac `~/Library/Application Support/Claude`. Those are the apps whose sessions will be kept.
+- Whether `~/.t3/userdata/statev2.sqlite` exists. If so, offer to keep T3 Code threads too.
+- Whether `rg` is on the path (`command -v rg`). Searching needs it. If it is missing, offer to install ripgrep with the user's package manager.
+- Whether the user manages this machine with Nix. If so, stop here and use the flake's nix-darwin or NixOS module, described in the README, in place of steps 2 to 4.
+
+Then ask one question: is this the only machine, or should several machines send their logs to one server of the user's? This playbook sets up one machine. For several, do steps 2 and 3 on each, with the changes in "Several machines" below.
+
+Tell the user the plan: two programs in `~/.local/bin`, one job that runs once a minute, a skill linked into their agents, and two folders under `~/.local/share/bitter-lesson-agent-logs` (`raw`, an exact copy of the apps' logs with any secrets in them, and `projection`, the masked text agents search). Go on when they agree.
+
+### Step 2: Install the two programs and the skill
+
+```sh
+repo=https://github.com/joshp123/bitter-lesson-agent-logs
+version=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$repo/releases/latest" | sed 's|.*/||')
+os=$(uname -s | tr '[:upper:]' '[:lower:]')
+arch=$(uname -m); case "$arch" in x86_64) arch=amd64 ;; aarch64) arch=arm64 ;; esac
+name="bitter-lesson-agent-logs_${version}_${os}_${arch}"
+tmp=$(mktemp -d)
+curl -fsSL -o "$tmp/$name.tar.gz" "$repo/releases/download/$version/$name.tar.gz"
+curl -fsSL -o "$tmp/SHA256SUMS" "$repo/releases/download/$version/SHA256SUMS"
+
+# Check the download before unpacking it. On Linux use sha256sum in place of shasum -a 256.
+(cd "$tmp" && grep "/$name.tar.gz\$" SHA256SUMS | shasum -a 256 -c -)
+
+tar -xzf "$tmp/$name.tar.gz" -C "$tmp"
+mkdir -p ~/.local/bin ~/.local/share/bitter-lesson-agent-logs/skills
+install -m 0755 "$tmp/$name/bitter-lesson-agent-logs" "$tmp/$name/bitter-lesson-agent-logs-ship" ~/.local/bin/
+cp -R "$tmp/$name/skills/bitter-lesson-agent-logs" ~/.local/share/bitter-lesson-agent-logs/skills/
+rm -r "$tmp"
+```
+
+If the checksum does not match, stop and tell the user. If there is no release for this machine, build from source instead: clone the repository and run `./scripts/install.sh`, which needs Go, then copy `skills/bitter-lesson-agent-logs` from the clone and fill in its `@...@` placeholders by hand.
+
+### Step 3: Run it once, then schedule it
+
+Run both programs once by hand, so that a mistake shows up now and not in a log file:
+
+```sh
+export BITTER_LESSON_AGENT_LOGS_DEST="$HOME/.local/share/bitter-lesson-agent-logs/raw"
+~/.local/bin/bitter-lesson-agent-logs-ship
+~/.local/bin/bitter-lesson-agent-logs "$BITTER_LESSON_AGENT_LOGS_DEST" "$HOME/.local/share/bitter-lesson-agent-logs/projection"
+cat "$HOME/.local/share/bitter-lesson-agent-logs/projection/status.txt"
+```
+
+The first run reads every session the machine has, so with years of logs it can take a while. `status.txt` says when it has finished and lists anything that failed.
+
+Then schedule the same two commands once a minute. Each run only does the work that is new.
+
+**On a Mac**, write `~/Library/LaunchAgents/com.bitter-lesson-agent-logs.plist`, with the user's real home folder in place of `/Users/you`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.bitter-lesson-agent-logs</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>"$HOME/.local/bin/bitter-lesson-agent-logs-ship" &amp;&amp; exec "$HOME/.local/bin/bitter-lesson-agent-logs" "$BITTER_LESSON_AGENT_LOGS_DEST" "$HOME/.local/share/bitter-lesson-agent-logs/projection"</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>BITTER_LESSON_AGENT_LOGS_DEST</key><string>/Users/you/.local/share/bitter-lesson-agent-logs/raw</string>
+    <key>PATH</key><string>/usr/bin:/bin</string>
+  </dict>
+  <key>StartInterval</key><integer>60</integer>
+  <key>RunAtLoad</key><true/>
+  <key>ProcessType</key><string>Background</string>
+  <key>LowPriorityIO</key><true/>
+  <key>StandardOutPath</key><string>/Users/you/Library/Logs/bitter-lesson-agent-logs.log</string>
+  <key>StandardErrorPath</key><string>/Users/you/Library/Logs/bitter-lesson-agent-logs.log</string>
+</dict>
+</plist>
+```
+
+```sh
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.bitter-lesson-agent-logs.plist
+```
+
+**On Linux**, write two files in `~/.config/systemd/user/`:
+
+```ini
+# bitter-lesson-agent-logs.service
+[Unit]
+Description=Keep AI agent logs and make them searchable
+
+[Service]
+Type=oneshot
+Environment=BITTER_LESSON_AGENT_LOGS_DEST=%h/.local/share/bitter-lesson-agent-logs/raw
+ExecStart=%h/.local/bin/bitter-lesson-agent-logs-ship
+ExecStart=%h/.local/bin/bitter-lesson-agent-logs %h/.local/share/bitter-lesson-agent-logs/raw %h/.local/share/bitter-lesson-agent-logs/projection
+Nice=19
+IOSchedulingClass=idle
+```
+
+```ini
+# bitter-lesson-agent-logs.timer
+[Unit]
+Description=Keep AI agent logs, once a minute
+
+[Timer]
+OnStartupSec=2min
+OnUnitInactiveSec=1min
+
+[Install]
+WantedBy=timers.target
+```
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now bitter-lesson-agent-logs.timer
+```
+
+On a server the user is not always logged in to, `loginctl enable-linger "$USER"` keeps the timer running.
+
+**T3 Code**, if the user wants it: `bitter-lesson-agent-logs-ship t3` copies T3's threads and messages (it needs `sqlite3`). Schedule it the same way as a second job, once an hour, with the same `BITTER_LESSON_AGENT_LOGS_DEST`. It keeps threads that T3 later deletes.
+
+### Step 4: Give your agents the skill
+
+Link the skill into each agent the user runs. Claude Code loads skills from `~/.claude/skills`; Codex and pi load them from `~/.agents/skills`.
+
+```sh
+skill="$HOME/.local/share/bitter-lesson-agent-logs/skills/bitter-lesson-agent-logs"
+mkdir -p ~/.claude/skills ~/.agents/skills
+ln -sfn "$skill" ~/.claude/skills/bitter-lesson-agent-logs
+ln -sfn "$skill" ~/.agents/skills/bitter-lesson-agent-logs
+```
+
+If a skill of that name is already there and is not this one, ask before replacing it.
+
+### Step 5: Check it works, and tell the user
+
+- Wait two minutes, then read `status.txt` again: the time of the last run should have moved.
+- Read the skill you installed and run its first example with a word from this conversation. This session is in the logs, so it should find itself.
+- Tell the user where the two folders are, that `raw` holds unmasked secrets, how to search (ask any agent about earlier work; new sessions load the skill by themselves), and how to remove it all.
+
+## Several machines
+
+One machine, the server, holds the raw copy and builds the text. The others only send.
+
+- On each sending machine, install as above but set `BITTER_LESSON_AGENT_LOGS_DEST` to `user@server:/path/to/raw`, and schedule only `bitter-lesson-agent-logs-ship`. It needs `rsync` on both ends and an ssh key that works without a prompt (`ssh -o BatchMode=yes user@server true`). Each machine writes to its own folder, named after its host name; set `BITTER_LESSON_AGENT_LOGS_MACHINE` to choose the name.
+- On the server, schedule `bitter-lesson-agent-logs /path/to/raw /path/to/projection`, and the shipper too if agents run there.
+- Agents on the other machines search over ssh: in each machine's copy of the skill, change the example to `ssh server "rg -i 'deploy' /path/to/projection/conversation"`.
+
+The README has the same setup as nix-darwin and NixOS modules.
+
+## Removing it
+
+Stop the job (`launchctl bootout "gui/$(id -u)/com.bitter-lesson-agent-logs"` and delete the plist, or `systemctl --user disable --now bitter-lesson-agent-logs.timer` and delete the two unit files), then delete the two programs in `~/.local/bin` and the two skill links. `~/.local/share/bitter-lesson-agent-logs` holds the logs themselves. Ask the user before deleting it: it may be the only copy of sessions the apps have since pruned.
+
+## Settings
+
+`bitter-lesson-agent-logs [-human-label human] [-timezone IANA] [-reproject] <raw folder> <projection folder>`
+
+- `-timezone` (or `BITTER_LESSON_AGENT_LOGS_TIMEZONE`): the time zone for the times on each line. The default is the machine's.
+- `-human-label` (or `BITTER_LESSON_AGENT_LOGS_HUMAN_LABEL`): the role given to what the user typed in T3 Code. The default is `human`.
+- `-reproject`: rebuild every file from its raw log. Ordinary runs never rewrite a finished file, so use this once after changing a setting or upgrading.
+
+`bitter-lesson-agent-logs-ship [t3]` reads its settings from the environment:
+
+- `BITTER_LESSON_AGENT_LOGS_DEST` (required): a local folder, or `user@host:/path`.
+- `BITTER_LESSON_AGENT_LOGS_MACHINE`: this machine's folder name in the archive. The default is its host name.
+- `BITTER_LESSON_AGENT_LOGS_EXTRA_SOURCES`: more folders to keep, one `name=/path` per line.
+- `BITTER_LESSON_AGENT_LOGS_SSH_RSH`: the ssh command rsync uses.
+- `BITTER_LESSON_AGENT_LOGS_T3_DB`: T3's database, if it is not at `~/.t3/userdata/statev2.sqlite`.
+
+## How it works
+
+- `bitter-lesson-agent-logs-ship` copies each app's session folder to `<raw>/<machine>/<app>/` with rsync, byte for byte, and never deletes.
+- `bitter-lesson-agent-logs` turns each raw log into text at `<projection>/<folder>/<machine>/<app>/<the app's own path>.txt`. `conversation/` holds what was said and done; `tool-output-and-context/` holds what tools printed and what the apps injected. Each line carries the time, the role and `L<n>`, the line of the raw record it came from, so a record can be read whole across both folders.
+- Secrets that gitleaks' rules recognise are replaced with `[secret]`, and images with `[image]`. Masking is best effort.
+- The skill, `skills/bitter-lesson-agent-logs/SKILL.md`, tells agents where to look, to count hits before reading them, and which `rg` mistakes return nothing without an error.

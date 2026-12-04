@@ -1,0 +1,46 @@
+<!doctype html>
+<!-- The source of website/og.png, the 1200x630 link preview. To rebuild it, screenshot this page at that size:
+     chrome --headless=new --hide-scrollbars --window-size=1200,630 --screenshot=website/og.png docs/og.html -->
+<html lang="en-GB">
+<head>
+  <meta charset="utf-8">
+  <title>Link preview</title>
+  <link rel="stylesheet" href="../website/styles.css">
+  <style>
+    :root { color-scheme: dark; --paper: #14110e; --sheet: #1f1a15; --ink: #f4ecdf; --soft: #b9ad9c; --faint: #8d8272; --rule: #40372d; --accent: #f0915a; --wash: #5a2a14; }
+    body { width: 1200px; height: 630px; overflow: hidden; display: grid; grid-template-columns: 452px 1fr; gap: 44px; padding: 52px 56px; }
+    .left { display: flex; flex-direction: column; }
+    .mark { font: 500 21px/1 var(--mono); color: var(--soft); }
+    h1 { max-width: none; margin-top: 46px; font-size: 62px; line-height: 1.03; text-wrap: wrap; }
+    .apps { margin: auto 0 0; font: 400 19px/1.5 var(--mono); color: var(--soft); }
+    .right { display: flex; flex-direction: column; justify-content: center; gap: 14px; min-width: 0; }
+    .card { padding: 20px 24px 22px; border: 1px solid var(--rule); border-radius: 14px; background: var(--sheet); }
+    .label { margin: 0 0 10px; font: 600 15px/1 var(--mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--faint); }
+    pre { margin: 0; font-size: 18.5px; line-height: 1.62; white-space: pre-wrap; overflow-wrap: normal; }
+    .json { color: var(--faint); }
+    mark { padding: 0.08em 0.3em; color: var(--accent); }
+    .found mark { background: none; padding: 0; }
+    .hit { display: block; margin: 6px -10px 0; padding: 4px 10px; border-radius: 6px; background: var(--wash); color: var(--ink); }
+    .down { align-self: center; width: 0; height: 0; border: 11px solid transparent; border-top-color: var(--accent); border-bottom: 0; }
+  </style>
+</head>
+<body>
+  <div class="left">
+    <div class="mark">bitter-lesson-agent-logs</div>
+    <h1>Search everything your agents have ever done.</h1>
+    <p class="apps">Claude Code, Codex, pi,<br>Claude Desktop, T3 Code</p>
+  </div>
+  <div class="right">
+    <div class="card">
+      <p class="label">What the app wrote</p>
+      <pre class="json">{"type":<wbr>"user",<wbr>"timestamp":<wbr><span class="nb">"2026-11-10T14:22:03Z"</span>,<wbr>"cwd":<wbr>"/srv/billing",<wbr>"message":<wbr>{"role":<wbr>"user",<wbr>"content":<wbr>"Deploy staging using token <mark>ghp_aB9xK2mQ7pL4vR8nW3zY6cF1hJ5dS0tU9eG2</mark>"}}</pre>
+    </div>
+    <div class="down"></div>
+    <div class="card found">
+      <p class="label">What your agent finds</p>
+      <pre><span class="ps">$</span> rg -I -i 'deploy staging' conversation
+<span class="hit"><span class="ts">2026-11-10 14:22:03+00:00</span> <span class="role">user</span> <span class="ln">L1:</span> Deploy staging using token <mark>[secret]</mark></span></pre>
+    </div>
+  </div>
+</body>
+</html>

@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# There is no CI: every check runs here, before the commit exists.
+# `nix develop` points git at this folder (core.hooksPath).
+set -euo pipefail
+exec "$(git rev-parse --show-toplevel)/scripts/check.sh"
