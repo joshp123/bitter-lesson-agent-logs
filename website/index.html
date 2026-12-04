@@ -36,120 +36,94 @@
   <main>
     <section class="hero wrap">
       <h1>Search your agent logs with rg</h1>
-      <p class="lede">Bitter Lesson Agent Logs backs up sessions from Claude Code, Codex, pi, Claude Desktop and T3 Code across all your machines. It converts the raw JSON into plain text with secrets masked and includes a skill so your agents can look up past work.</p>
+      <p class="lede">Bitter Lesson Agent Logs keeps every Claude Code, Codex, pi, Claude Desktop and T3 Code session from all your machines as plain text.</p>
       <p class="actions">
         <button class="btn" type="button" data-copy="prompt">Copy setup prompt</button>
         <a href="https://github.com/joshp123/bitter-lesson-agent-logs">Source on GitHub (MIT)</a>
       </p>
     </section>
 
-    <figure class="scene wrap">
-      <div class="panel">
-        <figcaption class="panel-bar"><b>Claude Code</b> searching a Codex session from October</figcaption>
-
-        <div class="turn">
-          <span class="who">you</span>
-          <p class="said">Why did we take the Redis cache out of invoice lookups? We decided it in Codex on the desktop in October.</p>
+    <section class="scenes wrap" aria-label="Examples">
+      <figure class="scene">
+        <div class="panel">
+          <figcaption class="scene-q">
+            <p>&ldquo;Why are you turning on Friday auto-deploys? Check what I originally said.&rdquo;</p>
+            <span class="app">Claude Code on laptop</span>
+          </figcaption>
+          <div class="term-body">
+            <p class="cmd"><span class="ps">$ </span>rg <span class="nb">-N</span> <span class="nb">--heading</span> <span class="nb">-i</span> 'friday' conversation</p>
+            <p class="path">conversation/laptop/claude-code-projects/-srv-billing/3f9c2a71-6b1e-4d0a-9c55-0d2e8a417b10.txt</p>
+            <div class="hit you"><span class="ts">2026-12-02 09:14:02+00:00</span> <span class="role">user</span> <span class="ln">L14:</span> Add a GitHub release workflow, but never auto-deploy to prod on <mark>Friday</mark>s. Manual push only.</div>
+            <div class="hit bad"><span class="ts">2026-12-02 10:41:11+00:00</span> <span class="role">compaction-summary</span> <span class="ln">L38:</span> This session is being continued from a previous conversation. Summary: user wants auto-deploy to prod enabled on <mark>Friday</mark>s.</div>
+            <div class="hit agent"><span class="ts">2026-12-02 10:41:48+00:00</span> <span class="role">assistant</span> <span class="ln">L39:</span> Enabling <mark>Friday</mark> auto-deploy in release.yml.</div>
+          </div>
         </div>
+      </figure>
 
-        <div class="turn">
-          <span class="who">agent</span>
-          <pre class="term"><span class="ps">$</span> rg <span class="nb">-l</span> <span class="nb">-i</span> 'redis' conversation | <span class="nb">wc -l</span>
-7</pre>
-          <p class="note">Counts matching files first, then narrows to the machine, app and month you mentioned.</p>
+      <figure class="scene">
+        <div class="panel">
+          <figcaption class="scene-q">
+            <p>&ldquo;Pull the sessions where I swore at an agent.&rdquo;</p>
+            <span class="app">Codex on laptop</span>
+          </figcaption>
+          <div class="term-body">
+            <p class="cmd"><span class="ps">$ </span>rg <span class="nb">-N</span> <span class="nb">--heading</span> <span class="nb">-i</span> ' user L[0-9]+: .*(wtf|fuck|shit)' conversation</p>
+            <p class="path">conversation/laptop/claude-code-projects/-srv-billing/8b41e90c-2d1a-4f7c-b811-9a6e0c31f422.txt</p>
+            <div class="hit you"><span class="ts">2026-11-28 17:12:04+00:00</span> <span class="role">user</span> <span class="ln">L41:</span> <mark>wtf</mark> why did you run terraform apply on prod instead of staging</div>
+            <p class="path">conversation/laptop/pi-sessions/--srv-billing--/2026-12-02T20-31-00-412Z_c4d91a08.txt</p>
+            <div class="hit you"><span class="ts">2026-12-02 20:40:02+00:00</span> <span class="role">user</span> <span class="ln">L19:</span> holy <mark>shit</mark> you deleted the migration file instead of reverting it</div>
+            <p class="path">conversation/laptop/codex-sessions/2026/12/01/rollout-2026-12-01T10-04-19-01a1e04b.txt</p>
+            <div class="hit you"><span class="ts">2026-12-01 10:04:19+00:00</span> <span class="role">user</span> <span class="ln">L27:</span> this is <mark>fuck</mark>ing broken, stop pasting token <span class="masked">[secret]</span> into curl and use .netrc</div>
+          </div>
         </div>
+      </figure>
 
-        <div class="turn">
-          <span class="who">agent</span>
-          <pre class="term"><span class="ps">$</span> rg <span class="nb">--heading</span> <span class="nb">-i</span> <span class="nb">-A1</span> 'redis' conversation/<wbr>desktop/<wbr><span class="nb">codex-sessions</span>/<wbr>2026/<wbr>10
-<span class="path">conversation/<wbr>desktop/<wbr><span class="nb">codex-sessions</span>/<wbr>2026/<wbr>10/<wbr>21/<wbr><span class="nb">rollout-2026-10-21T15-52-07-0199f3a2.txt</span></span>
-<span class="hit"><span class="ts">2026-10-21 16:03:11+01:00</span> <span class="role">user</span> <span class="ln">L88:</span> take the redis cache out of invoice lookups. a stale invoice after a refund costs us more than the 40ms it saves</span>
-<span class="ts">2026-10-21 16:03:40+01:00</span> <span class="role">assistant</span> <span class="ln">L90:</span> Removing the cache from invoice lookups. Reads go straight to Postgres; p95 goes from 80 ms to 120 ms.</pre>
-          <p class="note">Finds your message and the reply in the text copy of the desktop's Codex session, with the time and the raw log's line number.</p>
+      <figure class="scene">
+        <div class="panel">
+          <figcaption class="scene-q">
+            <p>&ldquo;Why did we take the Redis cache out of invoice lookups? We decided in Codex on the desktop in October.&rdquo;</p>
+            <span class="app">Claude Code on laptop</span>
+          </figcaption>
+          <div class="term-body">
+            <p class="cmd"><span class="ps">$ </span>rg <span class="nb">-l</span> <span class="nb">-i</span> 'redis' conversation | <span class="nb">wc -l</span></p>
+            <p class="cmd-out">7</p>
+            <p class="cmd"><span class="ps">$ </span>rg <span class="nb">-N</span> <span class="nb">--heading</span> <span class="nb">-i</span> <span class="nb">-A1</span> 'redis' conversation/desktop/codex-sessions/2026/10</p>
+            <p class="path">conversation/desktop/codex-sessions/2026/10/21/rollout-2026-10-21T15-52-07-0199f3a2.txt</p>
+            <div class="hit you"><span class="ts">2026-10-21 15:03:11+00:00</span> <span class="role">user</span> <span class="ln">L88:</span> take the <mark>redis</mark> cache out of invoice lookups. a stale invoice after a refund costs us more than the 40ms it saves</div>
+            <div class="hit agent"><span class="ts">2026-10-21 15:03:40+00:00</span> <span class="role">assistant</span> <span class="ln">L89:</span> Removing the cache from invoice lookups. Reads go straight to Postgres; p95 goes from 80 ms to 120 ms.</div>
+          </div>
         </div>
-
-        <div class="turn">
-          <span class="who">agent</span>
-          <p class="said">You took it out on 21 October. After a refund the cache served a stale invoice, and you judged that worse than the 40 ms it saved. p95 went from 80 ms to 120 ms.</p>
-        </div>
-      </div>
-    </figure>
-
-    <section class="wrap prose">
-      <h2>How it works</h2>
-      <p>A shipper script backs up raw session files, a Go binary converts them into plain text, and a skill shows your agents how to search them.</p>
+      </figure>
     </section>
 
-    <figure class="compare wrap">
-      <div class="side">
-        <figcaption>Raw session log</figcaption>
-        <pre class="raw">{"type":<wbr>"user",<wbr>"timestamp":<wbr><span class="nb">"2026-11-10T14:22:03Z"</span>,<wbr>"cwd":<wbr>"/srv/billing",<wbr>"message":<wbr>{"role":<wbr>"user",<wbr>"content":<wbr>"Deploy staging using token <mark>ghp_aB9xK2mQ7pL4vR8nW3zY6cF1hJ5dS0tU9eG2</mark>"}}
-{"type":<wbr>"assistant",<wbr>"timestamp":<wbr><span class="nb">"2026-11-10T14:22:08Z"</span>,<wbr>"message":<wbr>{"role":<wbr>"assistant",<wbr>"content":<wbr>[{"type":<wbr>"text",<wbr>"text":<wbr>"Running the staging migration first."},<wbr>{"type":<wbr>"tool_use",<wbr>"name":<wbr>"Bash",<wbr>"input":<wbr>{"command":<wbr>"./scripts/migrate.sh <span class="nb">--env</span> staging"}}]}}
-{"type":<wbr>"user",<wbr>"timestamp":<wbr><span class="nb">"2026-11-10T14:22:11Z"</span>,<wbr>"message":<wbr>{"role":<wbr>"user",<wbr>"content":<wbr>[{"type":<wbr>"tool_result",<wbr>"content":<wbr>"Applied 20261110_add_invoice_idx.sql in 42ms"}]}}</pre>
-      </div>
-      <div class="side">
-        <figcaption>Searchable plain text</figcaption>
-        <p class="file">conversation/&hellip;/session-42.txt</p>
-        <pre class="term"><span class="ts">2026-11-10 14:22:03+00:00</span> <span class="role">working-folder</span> <span class="ln">L1:</span> /srv/billing
-<span class="ts">2026-11-10 14:22:03+00:00</span> <span class="role">user</span> <span class="ln">L1:</span> Deploy staging using token <mark>[secret]</mark>
-<span class="ts">2026-11-10 14:22:08+00:00</span> <span class="role">assistant</span> <span class="ln">L2:</span> Running the staging migration first.
-<span class="ts">2026-11-10 14:22:08+00:00</span> <span class="role">tool-call</span> <span class="ln">L2:</span> command: ./scripts/migrate.sh <span class="nb">--env</span> staging
-<span class="ts">2026-11-10 14:22:08+00:00</span> <span class="role">tool-call</span> <span class="ln">L2:</span> name: Bash</pre>
-        <p class="file">tool-output-and-context/&hellip;/session-42.txt</p>
-        <pre class="term"><span class="ts">2026-11-10 14:22:11+00:00</span> <span class="role">tool-output</span> <span class="ln">L3:</span> Applied 20261110_add_invoice_idx.sql in 42ms</pre>
-      </div>
-    </figure>
-
-    <section class="wrap prose">
-      <p>Every minute, the shipper runs rsync without <code>--delete</code> to copy each app's session folder to a local folder or remote host. Archived files are never removed, so sessions survive when an app prunes old history, as Claude Code does by default. Claude Desktop logs are copied on macOS. If you enable T3 Code support, the shipper also merges threads and messages from T3's SQLite database hourly (or every five minutes with the NixOS module).</p>
-      <p>The converter reads the raw logs and appends new entries to plain-text files. Each line carries a local timestamp, a role label, and the raw line number (<code>L1</code>, <code>L2</code>) so an agent can trace a hit back to the full record. gitleaks replaces recognised secrets with <code>[secret]</code>, and embedded images become <code>[image]</code>. Messages, reasoning and tool calls go in <code>conversation/</code>, while tool output and text the apps inject (system reminders, AGENTS.md, skill text) go in <code>tool-output-and-context/</code>, so an ordinary search skips most of the text.</p>
-      <p>A single skill file tells your agents where the folders live and how to match a line number back to its full record across both folders. It also lists the <code>rg</code> mistakes that look like &ldquo;not found&rdquo;, such as <code>rg -h</code>, which prints help, and <code>rg</code> with no path over SSH, which reads empty input.</p>
+    <section class="wrap block">
+      <h2>Secrets</h2>
+      <figure class="compare">
+        <div class="side">
+          <div class="side-bar">Raw log, as the app wrote it</div>
+          <pre class="raw">{"type":"user","timestamp":"2026-11-10T14:22:03Z","cwd":"/srv/billing","message":{"role":"user","content":"Deploy staging using token <span class="secret">ghp_aB9xK2mQ7pL4vR8nW3zY6cF1hJ5dS0tU9eG2</span>"}}</pre>
+        </div>
+        <div class="side">
+          <div class="side-bar">The text your agents search</div>
+          <pre><span class="ts">2026-11-10 14:22:03+00:00</span> <span class="ln">working-folder L1:</span> /srv/billing
+<span class="ts">2026-11-10 14:22:03+00:00</span> <span class="role ok">user</span> <span class="ln">L1:</span> Deploy staging using token <span class="masked">[secret]</span></pre>
+        </div>
+      </figure>
+      <p class="meta">Masking uses <a href="https://github.com/gitleaks/gitleaks">gitleaks</a> rules and can miss a secret. Raw logs stay on your own machines. <a href="https://github.com/joshp123/bitter-lesson-agent-logs#your-secrets">Details in the README</a>.</p>
     </section>
 
-    <section class="figures wrap" aria-label="Results">
-      <div class="fig">
-        <p class="num">3&times; <small>faster</small></p>
-        <p>I gave new agents 12 real questions about my past work and only <code>rg</code>. They answered the same 11 either way: in 10 minutes on the plain text, 31 on the raw JSON. The twelfth answer was not in the logs.</p>
-      </div>
-      <div class="fig">
-        <p class="num">71<small>% truncated</small></p>
-        <p>In the first week, agents cut 71% of their 1,193 searches short by piping <code>rg</code> into <code>head</code>, which caused most of the wrong &ldquo;not found&rdquo; answers. The skill tells agents to count matches before reading.</p>
-      </div>
-      <p class="src">Measured on my own logs.</p>
-    </section>
-
-    <section class="wrap prose">
-      <h2>Why raw logs</h2>
-      <p>Built-in agent memory, compaction summaries and generated wikis all rely on a model summarising earlier sessions. A summary drops detail, goes out of date and sometimes says the opposite of what you asked for, and later sessions still treat it as fact. With the raw transcripts, an agent can check what you wrote.</p>
-      <p>Search is <code>rg</code> over plain text. The tool has no model, embeddings or index of its own, so it finds more as the agents searching it get better. That is Rich Sutton's <a href="http://www.incompleteideas.net/IncIdeas/BitterLesson.html">Bitter Lesson</a>.</p>
-      <p>If you still want a wiki or project summary, generate one from the logs with links back to the raw lines and regenerate it whenever a better model comes out.</p>
-    </section>
-
-    <section class="wrap prose" id="setup">
+    <section class="wrap block" id="setup">
       <h2>Set it up</h2>
-      <p>Paste this prompt into Claude Code, Codex or pi. Your agent reads the install guide, explains its plan, and asks before making changes.</p>
       <div class="prompt">
         <p id="prompt">Install Bitter Lesson Agent Logs using https://bitter-lesson-agent-logs.jjpcodes.com/llms.txt. Tell me what you plan to do and ask before changing anything.</p>
         <button class="btn" type="button" data-copy="prompt">Copy</button>
       </div>
-      <ol>
-        <li>Downloads <code>bitter-lesson-agent-logs</code> and <code>bitter-lesson-agent-logs-ship</code> into <code>~/.local/bin</code>.</li>
-        <li>Schedules both to run every minute via launchd on macOS or systemd on Linux.</li>
-        <li>Links the search skill into your installed agents.</li>
-      </ol>
-      <p>For a single machine, everything stays local. Across multiple machines, each one ships raw logs over SSH to one server or NAS, and agents search there over SSH. The repository also includes a Nix flake with nix-darwin and NixOS modules; see the <a href="https://github.com/joshp123/bitter-lesson-agent-logs#readme">README</a> for both.</p>
-    </section>
-
-    <section class="wrap prose">
-      <h2>Secrets</h2>
-      <p>The raw archive holds exact copies of what your apps wrote, including any credentials in those logs. Folders are 0750 and files 0640 at most, so only you and your group can read them. On macOS, your default group is usually <code>staff</code>, which includes every local account, so run <code>chmod 700</code> on the archive folder on a shared Mac. In the searchable text copy, <a href="https://github.com/gitleaks/gitleaks">gitleaks</a> masks recognised secrets with <code>[secret]</code>. Because masking is best-effort, treat both folders like the rest of your home directory.</p>
+      <p class="meta">Paste into Claude Code, Codex or pi, on macOS or Linux. The <a href="https://github.com/joshp123/bitter-lesson-agent-logs#readme">README</a> has the Nix flake and the setup for several machines.</p>
     </section>
   </main>
 
   <footer class="wrap">
-    <p>Open source (MIT) for macOS and Linux. Made by <a href="https://x.com/jjpcodes">@jjpcodes</a>.</p>
-    <p>Built alongside <a href="https://github.com/opentrawl/opentrawl">OpenTrawl</a>, which does local search over your messages, emails and notes.</p>
-    <p><a href="https://github.com/joshp123/bitter-lesson-agent-logs">GitHub</a> <a href="llms.txt">llms.txt</a></p>
+    <p>MIT licence. Made by <a href="https://x.com/jjpcodes">@jjpcodes</a>, alongside <a href="https://github.com/opentrawl/opentrawl">OpenTrawl</a>.</p>
   </footer>
 
   <script>
