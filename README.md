@@ -85,3 +85,7 @@ The raw copy is exactly what the apps wrote, secrets included. Its folders are 0
 To work on it: `nix develop`, then `scripts/check.sh` runs every check. There is no CI; the pre-commit hook runs the same script. `scripts/release.sh v0.1.0` builds a release on your machine.
 
 [OpenTrawl](https://github.com/opentrawl/opentrawl) searches what you said to people. This searches what you and your agents said and did.
+
+---
+
+[For AI agents](https://jjpcodes.com/agents/bitter-lesson-agent-logs/)
