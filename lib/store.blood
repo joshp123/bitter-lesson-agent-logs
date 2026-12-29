@@ -1304,7 +1304,7 @@ priv fn stat_pack_size(repo_dir: str, pack_id: str) -> Option<u64> needs { std.s
     .Some(st.len)
 }
 
-priv fn load_or_build_required_packs(
+pub fn load_or_build_required_packs(
     repo_dir: str,
     stream_id: str,
     expected_head: StreamHead,
@@ -1377,7 +1377,7 @@ priv fn load_or_build_required_packs(
     out
 }
 
-priv fn save_required_packs(
+pub fn save_required_packs(
     repo_dir: str,
     stream_id: str,
     head: StreamHead,

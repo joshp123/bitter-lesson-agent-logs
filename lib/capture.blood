@@ -1789,19 +1789,29 @@ priv fn collect_all_referenced_packs_if_healthy(
         if chain_res is .Err(_) {
             return .None
         }
-        let rp_res = try store_collect_stream_pack_ids_streaming(
-            repo_dir,
-            sid,
-            0u64,
-            h.sequence,
-            true,
-            confirmed_pruned,
-        )
-        let .Ok(ref_list) = rp_res else {
-            return .None
-        }
-        for rp in ref_list {
-            let _ = ref_set.insert(rp.clone())
+        if confirmed_pruned.is_empty() {
+            let rp_res = try load_or_build_required_packs(repo_dir, sid, h)
+            let .Ok(req_map) = rp_res else {
+                return .None
+            }
+            req_map.for_each { rp, _sz =>
+                let _ = ref_set.insert(rp.clone())
+            }
+        } else {
+            let rp_res = try store_collect_stream_pack_ids_streaming(
+                repo_dir,
+                sid,
+                0u64,
+                h.sequence,
+                true,
+                confirmed_pruned,
+            )
+            let .Ok(ref_list) = rp_res else {
+                return .None
+            }
+            for rp in ref_list {
+                let _ = ref_set.insert(rp.clone())
+            }
         }
     }
     .Some(ref_set)
@@ -2216,20 +2226,16 @@ priv fn run_capture_inner(
 
     // Fail closed if any pack referenced by this stream's committed manifests (1..HEAD)
     // disappeared locally without ever being confirmed pruned after replication!
-    // Streams one manifest at a time in O(1) RAM instead of decoding the entire chain.
+    // Uses the HEAD-bound `required_packs.txt` cache on unpruned hubs (O(1) I/O, 0 pack reads)
+    // and streams one manifest at a time in O(1) RAM on pruned spools.
     let pre_head = read_stream_head(config.repo_dir, config.stream_id)?
     if pre_head.sequence > 0u64 {
         let confirmed_pruned = load_confirmed_pruned_packs(config.repo_dir)?
-        let committed_packs = store_collect_stream_pack_ids_streaming(
-            config.repo_dir,
-            config.stream_id,
-            0u64,
-            pre_head.sequence,
-            false,
-            confirmed_pruned,
-        )?
-        for cpid in committed_packs {
-            if !confirmed_pruned.contains(cpid) {
+        if confirmed_pruned.is_empty() {
+            let req_map = load_or_build_required_packs(config.repo_dir, config.stream_id, pre_head)?
+            let req_ids: Vec<str> = []
+            req_map.for_each { cpid, _sz => req_ids.push(cpid.clone()) }
+            for cpid in req_ids {
                 let c_ex = std.sys.Fs.exists(pack_file_path(config.repo_dir, cpid)) catch {
                     std.sys.IoError { .. } => false
                 }
@@ -2238,6 +2244,28 @@ priv fn run_capture_inner(
                         .MissingReferencedPack,
                         "local spool is missing unconfirmed pack ${cpid} referenced by stream ${config.stream_id}; refusing to build on broken history",
                     )
+                }
+            }
+        } else {
+            let committed_packs = store_collect_stream_pack_ids_streaming(
+                config.repo_dir,
+                config.stream_id,
+                0u64,
+                pre_head.sequence,
+                false,
+                confirmed_pruned,
+            )?
+            for cpid in committed_packs {
+                if !confirmed_pruned.contains(cpid) {
+                    let c_ex = std.sys.Fs.exists(pack_file_path(config.repo_dir, cpid)) catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    if !c_ex {
+                        fail error(
+                            .MissingReferencedPack,
+                            "local spool is missing unconfirmed pack ${cpid} referenced by stream ${config.stream_id}; refusing to build on broken history",
+                        )
+                    }
                 }
             }
         }
