@@ -261,7 +261,12 @@ priv fn walk_root_recursive(
     mut telemetry: TelemetryRun,
 ) needs { Native, std.sys.Fs } {
     let entries = std.sys.Fs.list(abs_dir) catch {
-        std.sys.IoError { .. } => {
+        std.sys.IoError { kind, .. } => {
+            // A transient subdirectory deleted mid-walk (never a configured top-level root)
+            // is not a capture error; real permission/IO errors still record a gap.
+            if !rel_prefix.is_empty() && (kind is .NotFound) {
+                return
+            }
             let gap_rel = if rel_prefix.is_empty() { root_name.clone() } else { rel_prefix.clone() }
             gaps.push(UnresolvedGap {
                 rel_path: gap_rel,
@@ -285,7 +290,13 @@ priv fn walk_root_recursive(
             "${rel_prefix}/${e.name}"
         }
         let st = std.sys.Fs.lstat(child_abs) catch {
-            std.sys.IoError { .. } => {
+            std.sys.IoError { kind, .. } => {
+                // Transient staging/moved files that vanish between readdir and lstat
+                // (e.g. session moved to archived_sessions or delivered queue message)
+                // are not missing data; non-NotFound errors still record a gap.
+                if kind is .NotFound {
+                    continue
+                }
                 gaps.push(UnresolvedGap {
                     rel_path: child_rel,
                     reason: "lstat_failed",
@@ -1046,6 +1057,13 @@ priv fn seal_one_sqlite_segment(
     (cref, seg_logical)
 }
 
+@derive(Copy)
+priv enum RegularCaptureOutcome {
+    Captured
+    Vanished
+    UnstableOrError
+}
+
 priv fn capture_regular_file_streaming(
     config: ArchiveConfig,
     item: WalkItem,
@@ -1068,12 +1086,17 @@ priv fn capture_regular_file_streaming(
     mut sealed_this_run: Vec<str>,
     mut sink: StreamSink,
     mut telemetry: TelemetryRun,
-) -> bool needs { Native, std.sys.Fs, std.sys.Clock } fails { Error } {
+) -> RegularCaptureOutcome needs { Native, std.sys.Fs, std.sys.Clock } fails { Error } {
     let before = std.sys.Fs.lstat(item.abs_path) catch {
-        std.sys.IoError { .. } => return false
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                return .Vanished
+            }
+            return .UnstableOrError
+        }
     }
     if !(before.kind is .File) {
-        return false
+        return .UnstableOrError
     }
     let before_ctime = file_ctime_ns(item.abs_path)
     let reg_fp = "reg-v1:${before.dev}:${before.inode}:${before.inode_hi}:${before.len}:${before.modified.ns}:${before_ctime}:${before.mode}"
@@ -1092,13 +1115,18 @@ priv fn capture_regular_file_streaming(
             {
                 entries.push(prev)
                 telemetry.files_captured += 1
-                return true
+                return .Captured
             }
         }
     }
 
     let fd = std.sys.Fs.open(item.abs_path, .ReadNonBlockNoFollow) catch {
-        std.sys.IoError { .. } => return false
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                return .Vanished
+            }
+            return .UnstableOrError
+        }
     }
     defer std.sys.Fs.close_quiet(move fd)
 
@@ -1131,7 +1159,7 @@ priv fn capture_regular_file_streaming(
             let slice = std.sys.Fs.read_exact_at(fd, file_pos, want) catch {
                 std.sys.IoError { .. } => {
                     drop_failed_entry(entry_idx, mut entries, mut pending_file_refs, mut pending_seg_refs)?
-                    return false
+                    return .UnstableOrError
                 }
             }
             full_hasher.update(slice.view_of())
@@ -1232,9 +1260,12 @@ priv fn capture_regular_file_streaming(
     }
 
     let after = std.sys.Fs.lstat(item.abs_path) catch {
-        std.sys.IoError { .. } => {
+        std.sys.IoError { kind, .. } => {
             drop_failed_entry(entry_idx, mut entries, mut pending_file_refs, mut pending_seg_refs)?
-            return false
+            if kind is .NotFound {
+                return .Vanished
+            }
+            return .UnstableOrError
         }
     }
     let after_ctime = file_ctime_ns(item.abs_path)
@@ -1259,7 +1290,7 @@ priv fn capture_regular_file_streaming(
         && logical_off == before.len
     if !stable_match && !append_only_grew {
         drop_failed_entry(entry_idx, mut entries, mut pending_file_refs, mut pending_seg_refs)?
-        return false
+        return .UnstableOrError
     }
 
     let full_digest = std.enc.hex_32(full_hasher.finish())
@@ -1277,7 +1308,7 @@ priv fn capture_regular_file_streaming(
     entries[entry_idx].parent_generation = parent_gen
     entries[entry_idx].full_blake3 = full_digest
     telemetry.files_captured += 1
-    true
+    .Captured
 }
 
 priv fn seg_ready_to_seal(pages: [SqlitePageRef]) -> bool {
@@ -1758,13 +1789,12 @@ priv fn collect_all_referenced_packs_if_healthy(
         if chain_res is .Err(_) {
             return .None
         }
-        let ms_res = try list_stream_manifests(repo_dir, sid)
-        let .Ok(all_ms) = ms_res else {
-            return .None
-        }
-        let rp_res = try store_collect_manifest_pack_ids_strict_with_pruned(
+        let rp_res = try store_collect_stream_pack_ids_streaming(
             repo_dir,
-            all_ms.view_of(),
+            sid,
+            0u64,
+            h.sequence,
+            true,
             confirmed_pruned,
         )
         let .Ok(ref_list) = rp_res else {
@@ -2186,10 +2216,18 @@ priv fn run_capture_inner(
 
     // Fail closed if any pack referenced by this stream's committed manifests (1..HEAD)
     // disappeared locally without ever being confirmed pruned after replication!
-    let existing_ms = list_stream_manifests(config.repo_dir, config.stream_id)?
-    if !existing_ms.is_empty() {
+    // Streams one manifest at a time in O(1) RAM instead of decoding the entire chain.
+    let pre_head = read_stream_head(config.repo_dir, config.stream_id)?
+    if pre_head.sequence > 0u64 {
         let confirmed_pruned = load_confirmed_pruned_packs(config.repo_dir)?
-        let committed_packs = store_collect_manifest_pack_ids(config.repo_dir, existing_ms.view_of())?
+        let committed_packs = store_collect_stream_pack_ids_streaming(
+            config.repo_dir,
+            config.stream_id,
+            0u64,
+            pre_head.sequence,
+            false,
+            confirmed_pruned,
+        )?
         for cpid in committed_packs {
             if !confirmed_pruned.contains(cpid) {
                 let c_ex = std.sys.Fs.exists(pack_file_path(config.repo_dir, cpid)) catch {
@@ -2621,9 +2659,9 @@ priv fn run_capture_inner(
                     && pending_file_refs.is_empty()
                     && pending_seg_refs.is_empty()
                     && pb.chunks.is_empty()
-                let cap_res: Result<bool, Error> = try {
-                    let ok = if is_sqlite {
-                        capture_sqlite_incremental(
+                let cap_res: Result<RegularCaptureOutcome, Error> = try {
+                    let outcome: RegularCaptureOutcome = if is_sqlite {
+                        let sql_ok = capture_sqlite_incremental(
                             config,
                             item,
                             prior_map,
@@ -2643,10 +2681,11 @@ priv fn run_capture_inner(
                             mut sink,
                             mut telemetry,
                         )?
+                        if sql_ok { .Captured } else { .UnstableOrError }
                     } else {
                         let max_attempts: u64 = if item.stat.len >= 16_777_216u64 { 1u64 } else { 3u64 }
                         for _attempt in 0u64..max_attempts {
-                            if capture_regular_file_streaming(
+                            let step_out = capture_regular_file_streaming(
                                 config,
                                 item,
                                 prior_map,
@@ -2668,14 +2707,17 @@ priv fn run_capture_inner(
                                 mut sealed_this_run,
                                 mut sink,
                                 mut telemetry,
-                            )? {
-                                break true
+                            )?
+                            match step_out {
+                                .Captured => break .Captured
+                                .Vanished => break .Vanished
+                                .UnstableOrError => {}
                             }
                         } else {
-                            false
+                            .UnstableOrError
                         }
                     }
-                    if ok && pack_budget > 0u64 && !pb.chunks.is_empty() {
+                    if (outcome is .Captured) && pack_budget > 0u64 && !pb.chunks.is_empty() {
                         if spool_bytes + pb.raw_buf.len() + 65_536u64 > pack_budget {
                             flush_pack_builder(
                                 config.repo_dir,
@@ -2700,32 +2742,42 @@ priv fn run_capture_inner(
                             pb.started_ns = std.sys.Clock.now()
                         }
                     }
-                    ok
+                    outcome
                 }
                 match cap_res {
-                    .Ok(captured) => {
-                        if !captured {
-                            gaps.push(UnresolvedGap {
-                                rel_path: item.rel_path.clone(),
-                                reason: if is_sqlite { "sqlite_snapshot_failed" } else { "unstable_concurrent_mutation_or_vanished" },
-                                observed_at_unix_ns: now_wall,
-                            })
-                            telemetry.gaps_recorded += 1
-                        } else if entries.len() > saved_entries_len {
-                            let new_e = entries[entries.len() - 1u64]
-                            let is_unchanged = if fast_delta && !(new_e.kind is .SqliteSnapshot) {
-                                match prior_stats.lookup(item.rel_path) {
-                                    .Some(ps) => prior_stat_matches_entry(ps, new_e)
-                                    .None => false
-                                }
-                            } else {
-                                match prior_map.lookup(item.rel_path) {
-                                    .Some(prev) => file_entry_unchanged(prev, new_e)
-                                    .None => false
-                                }
+                    .Ok(outcome) => {
+                        match outcome {
+                            .UnstableOrError => {
+                                gaps.push(UnresolvedGap {
+                                    rel_path: item.rel_path.clone(),
+                                    reason: if is_sqlite { "sqlite_snapshot_failed" } else { "unstable_concurrent_mutation_or_io_error" },
+                                    observed_at_unix_ns: now_wall,
+                                })
+                                telemetry.gaps_recorded += 1
                             }
-                            if !is_unchanged {
-                                captured_new_files += 1
+                            .Vanished => {
+                                // File disappeared (ENOENT) between walk and read (for example
+                                // moved to archived_sessions or delivered out of an ephemeral queue).
+                                // Do not record a permanent missing-data gap for a non-existent path.
+                            }
+                            .Captured => {
+                                if entries.len() > saved_entries_len {
+                                    let new_e = entries[entries.len() - 1u64]
+                                    let is_unchanged = if fast_delta && !(new_e.kind is .SqliteSnapshot) {
+                                        match prior_stats.lookup(item.rel_path) {
+                                            .Some(ps) => prior_stat_matches_entry(ps, new_e)
+                                            .None => false
+                                        }
+                                    } else {
+                                        match prior_map.lookup(item.rel_path) {
+                                            .Some(prev) => file_entry_unchanged(prev, new_e)
+                                            .None => false
+                                        }
+                                    }
+                                    if !is_unchanged {
+                                        captured_new_files += 1
+                                    }
+                                }
                             }
                         }
                     }

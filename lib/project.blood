@@ -2166,40 +2166,53 @@ pub fn run_project_with_options(
         stream_status_lines.push(
             "${stream_id}: last_contact ${contact_str}, last_change ${committed_str} (head seq=${head.sequence}, projected_seq=${new_last_seq}, gaps=${active_gap_cnt})",
         )
-        let full_sid = "${stream_id}-t3-full"
-        if all_stream_set.contains(full_sid) {
-            let fhead_res = try read_stream_head(repo_dir, full_sid)
-            let ffiles_res = try list_stream_manifest_files(repo_dir, full_sid)
-            match (fhead_res, ffiles_res) {
-                (.Ok(fh), .Ok(ffiles)) => {
-                    let fcommitted_ns: i64 = if ffiles.is_empty() {
-                        0i64
-                    } else {
-                        let last_f = ffiles[ffiles.len() - 1u64]
-                        match try std.sys.Fs.read(last_f.path) {
-                            .Ok(fraw) => match try decode_commit_batch_header(fraw.view_of()) {
-                                .Ok(fhdr) => fhdr.committed_at_unix_ns
-                                .Err(_) => 0i64
+        let companion_specs: [(str, str); 2] = [
+            ("${stream_id}-t3-full", "full T3 snapshot"),
+            ("${stream_id}-codex-full", "full Codex DB snapshot"),
+        ]
+        for (full_sid, full_desc) in companion_specs {
+            if all_stream_set.contains(full_sid) {
+                let fhead_res = try read_stream_head(repo_dir, full_sid)
+                let ffiles_res = try list_stream_manifest_files(repo_dir, full_sid)
+                match (fhead_res, ffiles_res) {
+                    (.Ok(fh), .Ok(ffiles)) => {
+                        let fcommitted_ns: i64 = 0i64
+                        let fgaps: u64 = 0u64
+                        if !ffiles.is_empty() {
+                            let last_f = ffiles[ffiles.len() - 1u64]
+                            if (try std.sys.Fs.read(last_f.path)).ok() is .Some(fraw) {
+                                if (try decode_commit_batch(fraw.view_of())).ok() is .Some(fbatch) {
+                                    fcommitted_ns = fbatch.committed_at_unix_ns
+                                    fgaps = fbatch.gaps.len()
+                                    for g in fbatch.gaps {
+                                        let (mgp, _) = mask_secrets(masker, g.rel_path)
+                                        let gts = if g.observed_at_unix_ns > 0i64 {
+                                            format_epoch_ns_local(g.observed_at_unix_ns)
+                                        } else {
+                                            "unknown"
+                                        }
+                                        gap_status_lines.push("Active capture gap: ${full_sid}/${mgp}: ${g.reason} (observed ${gts})")
+                                    }
+                                }
                             }
-                            .Err(_) => 0i64
                         }
+                        let fts = if fcommitted_ns <= 0i64 {
+                            "never"
+                        } else {
+                            format_epoch_ns_local(fcommitted_ns)
+                        }
+                        let fcontact_ns = match read_stream_contact_ns(repo_dir, full_sid) {
+                            .Some(ts) => ts
+                            .None => fcommitted_ns
+                        }
+                        let fcontact_str = if fcontact_ns > 0i64 { format_epoch_ns_local(fcontact_ns) } else { "never" }
+                        stream_status_lines.push("${full_sid}: last_contact ${fcontact_str}, last_snapshot ${fts} (head seq=${fh.sequence}, gaps=${fgaps})")
                     }
-                    let fts = if fcommitted_ns <= 0i64 {
-                        "never"
-                    } else {
-                        format_epoch_ns_local(fcommitted_ns)
-                    }
-                    let fcontact_ns = match read_stream_contact_ns(repo_dir, full_sid) {
-                        .Some(ts) => ts
-                        .None => fcommitted_ns
-                    }
-                    let fcontact_str = if fcontact_ns > 0i64 { format_epoch_ns_local(fcontact_ns) } else { "never" }
-                    stream_status_lines.push("${full_sid}: last_contact ${fcontact_str}, last_snapshot ${fts} (head seq=${fh.sequence})")
+                    _ => {}
                 }
-                _ => {}
+            } else if !options.stream_filters.is_empty() {
+                stream_status_lines.push("${full_sid}: MISSING (no ${full_desc} stream in repository)")
             }
-        } else if !options.stream_filters.is_empty() {
-            stream_status_lines.push("${full_sid}: MISSING (no full T3 snapshot stream in repository)")
         }
     }
     for msid in missing_requested_streams {

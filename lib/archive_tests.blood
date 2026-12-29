@@ -3823,6 +3823,7 @@ test "bounded streaming capture clears oversized incompressible files with zero 
         let obs_status = std.sys.Fs.read_text("${obs_out}/status.txt")?
         assert(obs_status.contains("mac-stream: last_contact "))
         assert(obs_status.contains("mac-stream-t3-full: MISSING"))
+        assert(obs_status.contains("mac-stream-codex-full: MISSING"))
         assert(obs_status.contains("absent-mac: MISSING"))
         assert(obs_status.contains("Missing expected stream: absent-mac"))
         assert(!obs_status.contains("Failed files: none."))
@@ -3920,5 +3921,77 @@ test "fast-delta latest_stats cache skips manifest replay and offline fallback i
         assert(sc2.sequence == 2u64)
         assert(store_packs_total_bytes(off_spool)? > 0u64)
         assert(store_packs_total_bytes(off_spool)? <= 65_536u64)
+    }
+}
+
+test "companion codex-full observability, DB snapshot gap surfacing, and unreadable file gaps" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bl-companion-obs-")?
+        defer { let _c = (try tmp.close()).is_ok() }
+        let base = tmp.path()
+
+        let repo = "${base}/repo"
+        let src = "${base}/src"
+        let out = "${base}/out"
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.Fs.write_durable("${src}/chat.jsonl", std.bytes.of_str("{\"role\":\"user\",\"text\":\"hello\"}\n").view_of(), .Stable)?
+
+        let db_t3 = "${base}/statev2.sqlite"
+        let db_codex = "${base}/thread_history_1.sqlite"
+        sqlite_exec_sql(db_t3, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 't3');")?
+        sqlite_exec_sql(db_codex, "CREATE TABLE c (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO c VALUES (1, 'codex');")?
+
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "box",
+            repo_dir: repo.clone(),
+            roots: [RootSpec { name: "r", path: src.clone() }],
+        })?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "box-t3-full",
+            repo_dir: repo.clone(),
+            roots: [RootSpec { name: "statev2", path: db_t3.clone() }],
+        })?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "box-codex-full",
+            repo_dir: repo.clone(),
+            roots: [RootSpec { name: "thread_history_1", path: db_codex.clone() }],
+        })?
+
+        // 1. All 3 streams healthy -> status.txt reports box, box-t3-full, box-codex-full with gaps=0 and Failed files: none.
+        let (_, _) = run_project_with_options(
+            repo,
+            out,
+            ProjectOptions {
+                stream_filters: ["box"],
+                human_label: "josh",
+                timezone: "UTC",
+                compress_tool_output: true,
+            },
+        )?
+        let st1 = std.sys.Fs.read_text("${out}/status.txt")?
+        assert(st1.contains("box-t3-full: last_contact "))
+        assert(st1.contains("box-codex-full: last_contact "))
+        assert(st1.contains("gaps=0)"))
+        assert(st1.contains("Failed files: none."))
+
+        // 2. Missing root in companion DB stream records a gap and surfaces in status.txt Failed files!
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "box-codex-full",
+            repo_dir: repo.clone(),
+            roots: [RootSpec { name: "thread_history_1", path: "${base}/missing.sqlite" }],
+        })?
+        let (_, _) = run_project_with_options(
+            repo,
+            out,
+            ProjectOptions {
+                stream_filters: ["box"],
+                human_label: "josh",
+                timezone: "UTC",
+                compress_tool_output: true,
+            },
+        )?
+        let st2 = std.sys.Fs.read_text("${out}/status.txt")?
+        assert(st2.contains("Active capture gap: box-codex-full/thread_history_1: configured_root_missing"))
+        assert(!st2.contains("Failed files: none."))
     }
 }
