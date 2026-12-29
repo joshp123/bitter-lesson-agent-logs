@@ -459,11 +459,17 @@ priv fn flush_masked_stream_buf(
             }
         }
         if split_pos == 0u64 {
-            // Single gigantic line exceeding 256 KiB without newlines: keep in buf until next newline/EOF.
-            let next_buf = std.bytes.Bytes.new()
-            next_buf.push_str(masked)
-            buf = next_buf
-            return (false, mc)
+            // Single gigantic line exceeding 256 KiB without newlines: split on a
+            // UTF-8 char boundary leaving `keep_overlap_bytes` (16 KiB) of trailing
+            // overlap so scanning stays strictly O(N) while secrets spanning chunk
+            // boundaries are still scanned whole before emission.
+            split_pos = masked.floor_char_boundary(target_split)
+            if split_pos == 0u64 {
+                let next_buf = std.bytes.Bytes.new()
+                next_buf.push_str(masked)
+                buf = next_buf
+                return (false, mc)
+            }
         }
         let emit_part = masked[0..split_pos]
         let keep_part = masked[split_pos..masked.len()]
