@@ -3828,3 +3828,97 @@ test "bounded streaming capture clears oversized incompressible files with zero 
         assert(!obs_status.contains("Failed files: none."))
     }
 }
+
+test "fast-delta latest_stats cache skips manifest replay and offline fallback ignores fixed metadata bloat" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bl-fast-delta-")?
+        defer { let _c = (try tmp.close()).is_ok() }
+        let base = tmp.path()
+
+        let src = "${base}/src"
+        let spool = "${base}/spool"
+        let out = "${base}/out"
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.Fs.write_durable("${src}/keep.txt", std.bytes.of_str("unchanged payload\n").view_of(), .Stable)?
+        std.sys.Fs.write_durable("${src}/drop.txt", std.bytes.of_str("will be deleted\n").view_of(), .Stable)?
+        std.sys.Fs.write_durable("${src}/chat.jsonl", std.bytes.of_str("{\"role\":\"user\",\"text\":\"turn 1\"}\n").view_of(), .Stable)?
+
+        let cfg = ArchiveConfig {
+            stream_id: "mac-fast",
+            repo_dir: spool.clone(),
+            roots: [RootSpec { name: "r", path: src.clone() }],
+            pack_policy: PackPolicy {
+                target_pack_bytes: 32_768u64,
+                max_spool_bytes: 131_072u64,
+            },
+        }
+        let (c1, _) = run_capture(cfg)?
+        assert(c1.sequence == 1u64)
+        assert(std.sys.Fs.exists("${stream_dir(spool, "mac-fast")}/latest_stats.tsv")?)
+
+        // 1. Zero-change run hits fast-delta no-op path (seq stays 1, already_committed == true).
+        let (c_noop, _) = run_capture(cfg)?
+        assert(c_noop.already_committed)
+        assert(c_noop.sequence == 1u64)
+
+        // 2. Delete a file, modify a file, add a file: fast-delta commits exact delta at seq 2.
+        std.sys.Fs.remove("${src}/drop.txt")?
+        std.sys.Fs.write_durable("${src}/chat.jsonl", std.bytes.of_str("{\"role\":\"user\",\"text\":\"turn 1\"}\n{\"role\":\"assistant\",\"text\":\"turn 2\"}\n").view_of(), .Stable)?
+        std.sys.Fs.write_durable("${src}/added.txt", std.bytes.of_str("brand new file\n").view_of(), .Stable)?
+        let (c2, _) = run_capture(cfg)?
+        assert(!c2.already_committed)
+        assert(c2.sequence == 2u64)
+        let (_, _) = verify_repository(spool, "mac-fast")?
+        let _ = read_extract_generation_with_policy(spool, "mac-fast", .None, out, ExtractPolicy { overwrite: true })?
+        assert(std.sys.Fs.exists("${out}/r/keep.txt")?)
+        assert(!std.sys.Fs.exists("${out}/r/drop.txt")?)
+        assert(std.sys.Fs.read_text("${out}/r/added.txt")? == "brand new file\n")
+        assert(std.sys.Fs.read_text("${out}/r/chat.jsonl")?.contains("turn 2"))
+
+        // 3. Offline `--fallback-spool` MUST succeed even when existing stream metadata
+        //    (`manifests/` + `streams/` index) already exceeds `max_spool_bytes` with 0 local packs!
+        let hub = "${base}/hub"
+        let off_spool = "${base}/off-spool"
+        let off_src = "${base}/off-src"
+        init_repo(hub)?
+        std.sys.Fs.make_dir_all(off_src)?
+        std.sys.Fs.write_durable("${off_src}/seed.txt", std.bytes.of_str("seed data\n").view_of(), .Stable)?
+        let (sc1, _) = run_capture_streaming(
+            ArchiveConfig {
+                stream_id: "travel-mac",
+                repo_dir: off_spool.clone(),
+                roots: [RootSpec { name: "r", path: off_src.clone() }],
+                pack_policy: PackPolicy {
+                    target_pack_bytes: 32_768u64,
+                    max_spool_bytes: 65_536u64,
+                },
+            },
+            .LocalDir { path: hub.clone() },
+            true,
+        )?
+        assert(sc1.sequence == 1u64)
+        assert(store_packs_total_bytes(off_spool)? == 0u64)
+        // Simulate 160 KiB of fixed local stream metadata (> 64 KiB max_spool_bytes!).
+        let big_meta = Vec.filled<u8>(163_840u64, 0x41u8)
+        std.sys.Fs.write_durable("${stream_dir(off_spool, "travel-mac")}/simulated-index.blob", big_meta.view_of(), .Stable)?
+        assert(store_spool_total_bytes(off_spool) > 65_536u64)
+        // Go offline (non-existent hub) with `--fallback-spool`: new small chat MUST spool cleanly!
+        std.sys.Fs.write_durable("${off_src}/offline-chat.jsonl", std.bytes.of_str("{\"role\":\"user\",\"text\":\"offline flight note\"}\n").view_of(), .Stable)?
+        let (sc2, _) = run_capture_streaming(
+            ArchiveConfig {
+                stream_id: "travel-mac",
+                repo_dir: off_spool.clone(),
+                roots: [RootSpec { name: "r", path: off_src.clone() }],
+                pack_policy: PackPolicy {
+                    target_pack_bytes: 32_768u64,
+                    max_spool_bytes: 65_536u64,
+                },
+            },
+            .LocalDir { path: "${base}/offline-unreachable-hub" },
+            true,
+        )?
+        assert(sc2.sequence == 2u64)
+        assert(store_packs_total_bytes(off_spool)? > 0u64)
+        assert(store_packs_total_bytes(off_spool)? <= 65_536u64)
+    }
+}

@@ -368,17 +368,308 @@ priv fn walk_root_recursive(
     let _ = visible_count
 }
 
+priv struct PriorStat {
+    kind_tag: u8
+    mode: u32
+    size_bytes: u64
+    mtime_ns: i64
+    source_fingerprint: str
+    full_blake3: str
+}
+
+priv fn entry_kind_tag(k: EntryKind) -> u8 {
+    match k {
+        .RegularFile => 1u8
+        .Directory => 2u8
+        .Symlink => 3u8
+        .SqliteSnapshot => 4u8
+        .Unspecified => 0u8
+    }
+}
+
+priv fn prior_stat_from_entry(e: FileEntry) -> PriorStat {
+    PriorStat {
+        kind_tag: entry_kind_tag(e.kind),
+        mode: e.mode,
+        size_bytes: e.size_bytes,
+        mtime_ns: e.mtime_unix_ns,
+        source_fingerprint: e.source_fingerprint.clone(),
+        full_blake3: e.full_blake3.clone(),
+    }
+}
+
+priv fn latest_stats_path(repo_dir: str, stream_id: str) -> str {
+    "${stream_dir(repo_dir, stream_id)}/latest_stats.tsv"
+}
+
+priv fn load_latest_stats(
+    repo_dir: str,
+    stream_id: str,
+    expected_head: StreamHead,
+) -> Option<(Map<str, PriorStat>, bool)> needs { std.sys.Fs } {
+    if expected_head.sequence == 0u64 {
+        return .None
+    }
+    let p = latest_stats_path(repo_dir, stream_id)
+    let raw_opt = (try std.sys.Fs.read_text(p)).ok()
+    let .Some(txt) = raw_opt else {
+        return .None
+    }
+    let expected_prefix = "HEAD\t${expected_head.writer_epoch}:${expected_head.sequence}:${expected_head.digest}\t"
+    let out: Map<str, PriorStat> = Map.new()
+    let had_gaps = false
+    let saw_hdr = false
+    let saw_end = false
+    let expected_cnt: u64 = 0
+    for raw_line in txt.split("\n") {
+        if raw_line.is_empty() {
+            continue
+        }
+        if !saw_hdr {
+            if !raw_line.starts_with(expected_prefix) {
+                return .None
+            }
+            let gap_str = raw_line[expected_prefix.len()..raw_line.len()]
+            if gap_str == "1" {
+                had_gaps = true
+            } else if gap_str != "0" {
+                return .None
+            }
+            saw_hdr = true
+            continue
+        }
+        if raw_line.starts_with("END\t") {
+            let cnt_opt = (try std.num.parse_u64(raw_line[4..raw_line.len()])).ok()
+            let .Some(c) = cnt_opt else {
+                return .None
+            }
+            expected_cnt = c
+            saw_end = true
+            break
+        }
+        let parts = raw_line.split("\t")
+        if parts.len() != 7u64 {
+            return .None
+        }
+        let k_opt = (try std.num.parse_u64(parts[0])).ok()
+        let m_opt = (try std.num.parse_u64(parts[1])).ok()
+        let s_opt = (try std.num.parse_u64(parts[2])).ok()
+        let t_opt = (try std.num.parse_i64(parts[3])).ok()
+        match (k_opt, m_opt, s_opt, t_opt) {
+            (.Some(kv), .Some(mv), .Some(sv), .Some(tv)) => {
+                out.insert(
+                    parts[6].clone(),
+                    PriorStat {
+                        kind_tag: kv.to_u8(),
+                        mode: mv.to_u32(),
+                        size_bytes: sv,
+                        mtime_ns: tv,
+                        source_fingerprint: parts[4].clone(),
+                        full_blake3: parts[5].clone(),
+                    },
+                )
+            }
+            _ => return .None
+        }
+    }
+    if !saw_hdr || !saw_end || out.len() != expected_cnt {
+        return .None
+    }
+    .Some((out, had_gaps))
+}
+
+priv fn save_latest_stats(
+    repo_dir: str,
+    stream_id: str,
+    head: StreamHead,
+    had_gaps: bool,
+    stats: Map<str, PriorStat>,
+) needs { Native, std.sys.Fs } {
+    if head.sequence == 0u64 {
+        return
+    }
+    let gap_flag = if had_gaps { "1" } else { "0" }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("HEAD\t${head.writer_epoch}:${head.sequence}:${head.digest}\t${gap_flag}\n")
+    let ok = true
+    let cnt: u64 = 0
+    stats.for_each { rel_path, ps =>
+        if ok {
+            if rel_path.contains("\t")
+                || rel_path.contains("\n")
+                || ps.source_fingerprint.contains("\t")
+                || ps.source_fingerprint.contains("\n")
+                || ps.full_blake3.contains("\t")
+                || ps.full_blake3.contains("\n")
+            {
+                ok = false
+            } else {
+                buf.push_str("${ps.kind_tag}\t${ps.mode}\t${ps.size_bytes}\t${ps.mtime_ns}\t${ps.source_fingerprint}\t${ps.full_blake3}\t${rel_path}\n")
+                cnt += 1
+            }
+        }
+    }
+    if !ok {
+        let _rm = (try std.sys.Fs.remove(latest_stats_path(repo_dir, stream_id))).is_ok()
+        return
+    }
+    buf.push_str("END\t${cnt}\n")
+    let _w = (try write_private_durable(latest_stats_path(repo_dir, stream_id), buf.view_of())).is_ok()
+}
+
+priv fn prior_stat_matches_walk_item(
+    prior_stats: Map<str, PriorStat>,
+    item: WalkItem,
+    now_wall: i64,
+) -> bool needs { Native, std.sys.Fs } {
+    let .Some(ps) = prior_stats.lookup(item.rel_path) else {
+        return false
+    }
+    match item.kind {
+        .Directory => ps.kind_tag == 2u8 && ps.mode == item.stat.mode.to_u32()
+        .Symlink => {
+            if ps.kind_tag != 3u8 {
+                return false
+            }
+            let target_opt = (try std.sys.Fs.read_link(item.abs_path)).ok()
+            let .Some(target) = target_opt else {
+                return false
+            }
+            blake3_hex(std.bytes.of_str(target).view_of()) == ps.full_blake3
+        }
+        .RegularFile => {
+            if ps.kind_tag != 1u8 || ps.source_fingerprint.is_empty() {
+                return false
+            }
+            let st_opt = (try std.sys.Fs.lstat(item.abs_path)).ok()
+            let .Some(before) = st_opt else {
+                return false
+            }
+            if !(before.kind is .File) {
+                return false
+            }
+            let before_ctime = file_ctime_ns(item.abs_path)
+            let settled_ok = before_ctime > 0i64
+                && (before.len > 65_536u64 || (now_wall > before_ctime && (now_wall - before_ctime) > 5_000_000_000i64))
+            if !settled_ok {
+                return false
+            }
+            let reg_fp = "reg-v1:${before.dev}:${before.inode}:${before.inode_hi}:${before.len}:${before.modified.ns}:${before_ctime}:${before.mode}"
+            ps.source_fingerprint == reg_fp
+        }
+        .SqliteSnapshot => {
+            if ps.kind_tag != 4u8 || ps.source_fingerprint.is_empty() {
+                return false
+            }
+            let db_ctime = file_ctime_ns(item.abs_path)
+            let settled_db = db_ctime > 0i64
+                && (item.stat.len > 65_536u64 || (now_wall > db_ctime && (now_wall - db_ctime) > 5_000_000_000i64))
+            if !settled_db {
+                return false
+            }
+            let (wal_mtime, wal_size) = stat_sqlite_wal(item.abs_path)
+            let fp = compute_sqlite_fingerprint(item.abs_path, item.stat, wal_mtime, wal_size)
+            ps.source_fingerprint == fp
+        }
+        .Unspecified => false
+    }
+}
+
+priv fn prior_stat_matches_entry(ps: PriorStat, cur: FileEntry) -> bool {
+    ps.kind_tag == entry_kind_tag(cur.kind)
+        && ps.size_bytes == cur.size_bytes
+        && ps.mode == cur.mode
+        && ps.full_blake3 == cur.full_blake3
+        && ps.source_fingerprint == cur.source_fingerprint
+}
+
+// Loads ONLY the latest committed `FileEntry` for `rel_path` by scanning manifests
+// backwards from HEAD (used for the 1-2 changed SQLite DBs in fast-delta mode without
+// loading 180k+ unrelated FileEntry structs into RAM).
+priv fn load_single_entry_from_history(
+    repo_dir: str,
+    stream_id: str,
+    rel_path: str,
+) -> Option<FileEntry> needs { std.sys.Fs } fails { Error } {
+    let files = list_stream_manifest_files(repo_dir, stream_id)?
+    let n = files.len()
+    let rev: u64 = 0
+    while rev < n {
+        let f = files[n - 1u64 - rev]
+        let raw = std.sys.Fs.read(f.path) catch {
+            std.sys.IoError { path, .. } => fail error(.Io, "read manifest failed: ${path}")
+        }
+        let batch = decode_commit_batch(raw.view_of()) catch {
+            proto.Error { .. } => fail error(.Protocol, "failed to decode manifest: ${f.path}")
+        }
+        for e in batch.entries {
+            if e.rel_path == rel_path {
+                return .Some(e.clone())
+            }
+        }
+        for dp in batch.deleted_paths {
+            if dp == rel_path {
+                return .None
+            }
+        }
+        if !batch.is_delta {
+            return .None
+        }
+        rev += 1
+    }
+    .None
+}
+
+// Streams manifests from the LAST non-delta checkpoint to HEAD one file at a time
+// instead of loading all historical manifests into RAM simultaneously.
 priv fn load_latest_state(
     repo_dir: str,
     stream_id: str,
 ) -> (Map<str, FileEntry>, bool) needs { std.sys.Fs } fails { Error } {
-    let manifests = list_stream_manifests(repo_dir, stream_id)?
-    let had_gaps = if manifests.is_empty() {
-        false
-    } else {
-        !manifests[manifests.len() - 1].batch.gaps.is_empty()
+    let files = list_stream_manifest_files(repo_dir, stream_id)?
+    if files.is_empty() {
+        return (Map.new(), false)
     }
-    (materialize_entries_from_manifests(manifests.view_of()), had_gaps)
+    let start_idx: u64 = 0
+    let rev: u64 = 0
+    while rev < files.len() {
+        let idx = files.len() - 1u64 - rev
+        let raw = std.sys.Fs.read(files[idx].path) catch {
+            std.sys.IoError { path, .. } => fail error(.Io, "read manifest failed: ${path}")
+        }
+        let hdr = decode_commit_batch_header(raw.view_of()) catch {
+            proto.Error { .. } => fail error(.Protocol, "failed to decode manifest header: ${files[idx].path}")
+        }
+        if !hdr.is_delta {
+            start_idx = idx
+            break
+        }
+        rev += 1
+    }
+    let state: Map<str, FileEntry> = Map.new()
+    let had_gaps = false
+    for idx in start_idx..files.len() {
+        let raw = std.sys.Fs.read(files[idx].path) catch {
+            std.sys.IoError { path, .. } => fail error(.Io, "read manifest failed: ${path}")
+        }
+        let batch = decode_commit_batch(raw.view_of()) catch {
+            proto.Error { .. } => fail error(.Protocol, "failed to decode manifest: ${files[idx].path}")
+        }
+        if !batch.is_delta {
+            state.clear()
+        } else {
+            for dp in batch.deleted_paths {
+                let _ = state.remove(dp)
+            }
+        }
+        for e in batch.entries {
+            state.insert(e.rel_path.clone(), e.clone())
+        }
+        if idx + 1u64 == files.len() {
+            had_gaps = !batch.gaps.is_empty()
+        }
+    }
+    (state, had_gaps)
 }
 
 // Safely pops a failed/unstable entry AND strips any pending pack backfill references
@@ -570,7 +861,7 @@ priv fn flush_pack_builder(
     } else {
         if policy.max_spool_bytes > 0u64 {
             let pack_budget = spool_pack_budget(policy.max_spool_bytes)
-            spool_bytes = store_spool_total_bytes(repo_dir)
+            spool_bytes = store_packs_total_bytes(repo_dir)?
             if spool_bytes + pack_bytes.len() > pack_budget {
                 fail error(
                     .Io,
@@ -947,15 +1238,26 @@ priv fn capture_regular_file_streaming(
         }
     }
     let after_ctime = file_ctime_ns(item.abs_path)
-    if before.dev != after.dev
-        || before.inode != after.inode
-        || before.inode_hi != after.inode_hi
-        || before.len != after.len
-        || before.modified.ns != after.modified.ns
-        || before_ctime != after_ctime
-        || file_pos != before.len
-        || logical_off != before.len
-    {
+    let stable_match = before.dev == after.dev
+        && before.inode == after.inode
+        && before.inode_hi == after.inode_hi
+        && before.len == after.len
+        && before.modified.ns == after.modified.ns
+        && before_ctime == after_ctime
+        && file_pos == before.len
+        && logical_off == before.len
+    // Actively growing append-only `.jsonl` agent transcripts (same dev/inode, strictly
+    // larger after read): commit the exact verified `0..before.len` prefix cleanly instead
+    // of re-reading multi-GiB sessions three times per tick and recording mutation gaps.
+    // Because `source_fingerprint` records `before.len`, the next tick captures the new tail.
+    let append_only_grew = item.rel_path.ends_with(".jsonl")
+        && before.dev == after.dev
+        && before.inode == after.inode
+        && before.inode_hi == after.inode_hi
+        && after.len > before.len
+        && file_pos == before.len
+        && logical_off == before.len
+    if !stable_match && !append_only_grew {
         drop_failed_entry(entry_idx, mut entries, mut pending_file_refs, mut pending_seg_refs)?
         return false
     }
@@ -1698,9 +2000,20 @@ priv fn check_spool_cap_backoff(
     let _ = (try std.sys.Fs.remove(bp)).is_ok()
 }
 
-priv fn capture_item_priority(item: WalkItem, prior_map: Map<str, FileEntry>) -> u64 {
+priv fn capture_item_priority_with_stats(
+    item: WalkItem,
+    prior_map: Map<str, FileEntry>,
+    prior_stats: Map<str, PriorStat>,
+    fast_delta: bool,
+) -> u64 {
     if item.rel_path == "t3-compact" || item.rel_path.starts_with("t3-compact/") {
         return 0u64
+    }
+    if fast_delta {
+        if prior_stats.contains(item.rel_path) {
+            return 1u64
+        }
+        return 2u64
     }
     if prior_map.contains(item.rel_path) {
         return 1u64
@@ -1909,7 +2222,7 @@ priv fn run_capture_inner(
         }
     }
     let spool_bytes = if !sink.active && config.pack_policy.max_spool_bytes > 0u64 {
-        let cur_spool = store_spool_total_bytes(config.repo_dir)
+        let cur_spool = store_packs_total_bytes(config.repo_dir)?
         if cur_spool >= config.pack_policy.max_spool_bytes {
             fail error(
                 .Io,
@@ -1922,7 +2235,24 @@ priv fn run_capture_inner(
     }
 
     let head = issue_writer_epoch_unlocked(config.repo_dir, config.stream_id)?
-    let (prior_map, prior_had_gaps) = load_latest_state(config.repo_dir, config.stream_id)?
+    let planned_next_seq = head.sequence + 1u64
+    let planned_emit_delta = head.sequence > 0u64 && (planned_next_seq % 512u64 != 0u64)
+    let fast_delta = false
+    let prior_stats: Map<str, PriorStat> = Map.new()
+    let prior_map: Map<str, FileEntry> = Map.new()
+    let prior_had_gaps = false
+    if planned_emit_delta {
+        if load_latest_stats(config.repo_dir, config.stream_id, head) is .Some((ps, hg)) {
+            fast_delta = true
+            prior_stats = ps
+            prior_had_gaps = hg
+        }
+    }
+    if !fast_delta {
+        let (pm, hg) = load_latest_state(config.repo_dir, config.stream_id)?
+        prior_map = pm
+        prior_had_gaps = hg
+    }
 
     let now_mono = std.sys.Clock.now()
     let now_wall = std.sys.Clock.wall().ns
@@ -2029,12 +2359,55 @@ priv fn run_capture_inner(
         check_spool_cap_backoff(config.repo_dir, config.stream_id, config.pack_policy, head.digest, tree_fp)?
     }
 
+    // In fast-delta mode (HEAD-bound `latest_stats.tsv` valid and not a full-checkpoint seq),
+    // skip all settled unchanged files without decoding historical manifests or holding 180k+
+    // FileEntry structs in RAM!
+    let walked_paths: Set<str> = Set.new()
+    for it in items {
+        let _ = walked_paths.insert(it.rel_path.clone())
+    }
+    let capture_items: Vec<WalkItem> = if fast_delta {
+        let changed_work: Vec<WalkItem> = []
+        let unchanged_cnt: u64 = 0
+        for it in items {
+            if prior_stat_matches_walk_item(prior_stats, it, now_wall) {
+                unchanged_cnt += 1
+            } else {
+                changed_work.push(it.clone())
+            }
+        }
+        telemetry.files_captured += unchanged_cnt
+        let has_deleted = false
+        prior_stats.for_each { k, _v =>
+            if !has_deleted && !walked_paths.contains(k) {
+                has_deleted = true
+            }
+        }
+        if !prior_had_gaps && changed_work.is_empty() && !has_deleted && gaps.is_empty() {
+            record_stream_contact(config.repo_dir, config.stream_id, now_wall)
+            return CommitResult {
+                already_committed: true,
+                committed_digest: head.digest,
+                sequence: head.sequence,
+            }
+        }
+        for cw in changed_work {
+            if cw.kind is .SqliteSnapshot {
+                if load_single_entry_from_history(config.repo_dir, config.stream_id, cw.rel_path)? is .Some(prev_e) {
+                    prior_map.insert(cw.rel_path.clone(), prev_e)
+                }
+            }
+        }
+        changed_work
+    } else {
+        items.clone()
+    }
+
     // Fresh-first capture priority so compact T3, active updated sessions, and newest
     // chats ship ahead of historical backlog without ever changing canonical manifest order.
-    let capture_items = items.clone()
     capture_items.sort_by { a, b =>
-        let pa = capture_item_priority(a, prior_map)
-        let pb_prio = capture_item_priority(b, prior_map)
+        let pa = capture_item_priority_with_stats(a, prior_map, prior_stats, fast_delta)
+        let pb_prio = capture_item_priority_with_stats(b, prior_map, prior_stats, fast_delta)
         if pa < pb_prio { .Less }
         else if pa > pb_prio { .Greater }
         else if pa == 2u64 && a.stat.modified.ns != b.stat.modified.ns {
@@ -2271,7 +2644,8 @@ priv fn run_capture_inner(
                             mut telemetry,
                         )?
                     } else {
-                        for _attempt in 0u64..3u64 {
+                        let max_attempts: u64 = if item.stat.len >= 16_777_216u64 { 1u64 } else { 3u64 }
+                        for _attempt in 0u64..max_attempts {
                             if capture_regular_file_streaming(
                                 config,
                                 item,
@@ -2338,9 +2712,17 @@ priv fn run_capture_inner(
                             })
                             telemetry.gaps_recorded += 1
                         } else if entries.len() > saved_entries_len {
-                            let is_unchanged = match prior_map.lookup(item.rel_path) {
-                                .Some(prev) => file_entry_unchanged(prev, entries[entries.len() - 1u64])
-                                .None => false
+                            let new_e = entries[entries.len() - 1u64]
+                            let is_unchanged = if fast_delta && !(new_e.kind is .SqliteSnapshot) {
+                                match prior_stats.lookup(item.rel_path) {
+                                    .Some(ps) => prior_stat_matches_entry(ps, new_e)
+                                    .None => false
+                                }
+                            } else {
+                                match prior_map.lookup(item.rel_path) {
+                                    .Some(prev) => file_entry_unchanged(prev, new_e)
+                                    .None => false
+                                }
                             }
                             if !is_unchanged {
                                 captured_new_files += 1
@@ -2358,7 +2740,7 @@ priv fn run_capture_inner(
                                     let _r = (try std.sys.Fs.remove(pack_file_path(config.repo_dir, orphan_pid))).is_ok()
                                 }
                             }
-                            spool_bytes = store_spool_total_bytes(config.repo_dir)
+                            spool_bytes = store_packs_total_bytes(config.repo_dir)?
                             pending_file_refs.clear()
                             pending_seg_refs.clear()
                             pb.raw_buf.clear()
@@ -2437,22 +2819,46 @@ priv fn run_capture_inner(
     verify_entries_before_commit(entries.view_of())?
 
     // Compute exact delta against prior committed state.
-    let current_paths: Set<str> = Set.new()
     let changed_entries: Vec<FileEntry> = []
-    for e in entries {
-        let _ = current_paths.insert(e.rel_path.clone())
-        let is_same = match prior_map.lookup(e.rel_path) {
-            .Some(prev) => file_entry_unchanged(prev, e)
-            .None => false
-        }
-        if !is_same {
-            changed_entries.push(e.clone())
-        }
-    }
     let deleted_paths: Vec<str> = []
-    prior_map.for_each { k, _v =>
-        if !current_paths.contains(k) {
-            deleted_paths.push(k.clone())
+    if fast_delta {
+        for e in entries {
+            let is_same = if e.kind is .SqliteSnapshot {
+                match prior_map.lookup(e.rel_path) {
+                    .Some(prev) => file_entry_unchanged(prev, e)
+                    .None => false
+                }
+            } else {
+                match prior_stats.lookup(e.rel_path) {
+                    .Some(ps) => prior_stat_matches_entry(ps, e)
+                    .None => false
+                }
+            }
+            if !is_same {
+                changed_entries.push(e.clone())
+            }
+        }
+        prior_stats.for_each { k, _v =>
+            if !walked_paths.contains(k) {
+                deleted_paths.push(k.clone())
+            }
+        }
+    } else {
+        let current_paths: Set<str> = Set.new()
+        for e in entries {
+            let _ = current_paths.insert(e.rel_path.clone())
+            let is_same = match prior_map.lookup(e.rel_path) {
+                .Some(prev) => file_entry_unchanged(prev, e)
+                .None => false
+            }
+            if !is_same {
+                changed_entries.push(e.clone())
+            }
+        }
+        prior_map.for_each { k, _v =>
+            if !current_paths.contains(k) {
+                deleted_paths.push(k.clone())
+            }
         }
     }
     deleted_paths.sort()
@@ -2468,6 +2874,13 @@ priv fn run_capture_inner(
     {
         cleanup_unreferenced_run_packs(config.repo_dir, chunk_index, sealed_this_run.view_of())?
         record_stream_contact(config.repo_dir, config.stream_id, now_wall)
+        if !fast_delta {
+            let rebuilt_stats: Map<str, PriorStat> = Map.new()
+            for e in entries {
+                rebuilt_stats.insert(e.rel_path.clone(), prior_stat_from_entry(e))
+            }
+            save_latest_stats(config.repo_dir, config.stream_id, head, false, rebuilt_stats)
+        }
         return CommitResult {
             already_committed: true,
             committed_digest: head.digest,
@@ -2475,10 +2888,10 @@ priv fn run_capture_inner(
         }
     }
 
-    let next_seq = head.sequence + 1u64
-    let emit_delta = head.sequence > 0u64 && (next_seq % 64u64 != 0u64)
-    let batch_entries = if emit_delta { changed_entries } else { entries }
-    let batch_deleted = if emit_delta { deleted_paths } else { [] }
+    let next_seq = planned_next_seq
+    let emit_delta = planned_emit_delta
+    let batch_entries = if emit_delta { changed_entries.clone() } else { entries.clone() }
+    let batch_deleted = if emit_delta { deleted_paths.clone() } else { [] }
 
     let bid_hash = std.hash.Blake3.new()
     bid_hash.update(std.bytes.of_str("${config.stream_id}:${head.writer_epoch}:${next_seq}:${head.digest}:${now_wall}").view_of())
@@ -2516,13 +2929,24 @@ priv fn run_capture_inner(
     let batch_bytes = encode_commit_batch(batch)
     let batch_digest = blake3_hex(batch_bytes.view_of())
     if !sink.active && config.pack_policy.max_spool_bytes > 0u64 {
-        let cur_spool = store_spool_total_bytes(config.repo_dir)
-        if cur_spool + batch_bytes.len() > config.pack_policy.max_spool_bytes {
+        let cur_packs = store_packs_total_bytes(config.repo_dir)?
+        if cur_packs > config.pack_policy.max_spool_bytes {
             let _gc = (try cleanup_unreferenced_run_packs(config.repo_dir, chunk_index, sealed_this_run.view_of())).is_ok()
             write_spool_cap_backoff(config.repo_dir, config.stream_id, "spool", config.pack_policy, head.digest, tree_fp)
             fail error(
                 .Io,
-                "local spool cap would be exceeded by manifest (${cur_spool}B + ${batch_bytes.len()}B > ${config.pack_policy.max_spool_bytes}B); replicate and prune spool before capturing",
+                "local spool cap exceeded (${cur_packs}B > ${config.pack_policy.max_spool_bytes}B); replicate and prune spool before capturing",
+            )
+        }
+    }
+    if !sink.active && config.pack_policy.min_free_bytes > 0u64 {
+        let avail = Native.statvfs_avail(std.bytes.of_str(config.repo_dir).view_of())
+        if avail < 0i64 || avail.to_u64() < config.pack_policy.min_free_bytes + batch_bytes.len() {
+            let _gc = (try cleanup_unreferenced_run_packs(config.repo_dir, chunk_index, sealed_this_run.view_of())).is_ok()
+            write_spool_cap_backoff(config.repo_dir, config.stream_id, "min_free", config.pack_policy, head.digest, tree_fp)
+            fail error(
+                .Io,
+                "local disk reserve would be breached by manifest (available=${avail}B, need ${config.pack_policy.min_free_bytes + batch_bytes.len()}B)",
             )
         }
     }
@@ -2569,6 +2993,26 @@ priv fn run_capture_inner(
     }
     committed_ok = true
     record_stream_contact(config.repo_dir, config.stream_id, now_wall)
+    let new_head = StreamHead {
+        writer_epoch: head.writer_epoch,
+        sequence: commit.sequence,
+        digest: commit.committed_digest.clone(),
+    }
+    if fast_delta {
+        for dp in deleted_paths {
+            let _ = prior_stats.remove(dp)
+        }
+        for ce in changed_entries {
+            prior_stats.insert(ce.rel_path.clone(), prior_stat_from_entry(ce))
+        }
+        save_latest_stats(config.repo_dir, config.stream_id, new_head, !batch.gaps.is_empty(), prior_stats)
+    } else {
+        let rebuilt_stats: Map<str, PriorStat> = Map.new()
+        for e in entries {
+            rebuilt_stats.insert(e.rel_path.clone(), prior_stat_from_entry(e))
+        }
+        save_latest_stats(config.repo_dir, config.stream_id, new_head, !batch.gaps.is_empty(), rebuilt_stats)
+    }
     let _clr_bo = (try std.sys.Fs.remove(spool_cap_blocked_path(config.repo_dir, config.stream_id))).is_ok()
     cleanup_unreferenced_run_packs(config.repo_dir, chunk_index, sealed_this_run.view_of())?
     commit
