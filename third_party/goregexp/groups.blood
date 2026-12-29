@@ -1,0 +1,76 @@
+/// Finds the capture groups of a match by trying the instructions in Go's order, never the same
+/// instruction at the same place twice.
+namespace goregexp
+
+@derive(Copy)
+priv enum Todo {
+    Try { op: u32, at: u64 },
+    /// Put a slot back when the way that changed it failed.
+    Undo { slot: u32, old: Option<u64> },
+}
+
+/// The groups of the first match in `text`, the whole match first, or nothing. Like Go's
+/// `FindStringSubmatchIndex`. `text` must be `readable`.
+pub fn Regexp.groups_in(r: Regexp, mut c: Cache, text: [u8]) -> Vec<Option<(u64, u64)>> {
+    let .Some(found) = r.find_from(mut c, text, 0) else { return [] }
+    r.groups_of(text, found)
+}
+
+/// The groups of a match that was found before.
+pub fn Regexp.groups_of(r: Regexp, text: [u8], found: (u64, u64)) -> Vec<Option<(u64, u64)>> {
+    let (start, end) = found
+    let out: Vec<Option<(u64, u64)>> = [.Some((start, end))]
+    if r.groups == 0 { return out }
+    let slots = r.slots_at(text, start)
+    for i in 1..r.groups.to_u64() + 1 {
+        let group: Option<(u64, u64)> = .None
+        if slots[2 * i] is .Some(a) { if slots[2 * i + 1] is .Some(b) { group = .Some((a, b)) } }
+        out.push(group)
+    }
+    out
+}
+
+/// The start and end of every group of the match that starts at `start`.
+priv fn Regexp.slots_at(r: Regexp, text: [u8], start: u64) -> Vec<Option<u64>> {
+    let slots: Vec<Option<u64>> = Vec.filled(2 * r.groups.to_u64() + 2, Option.None)
+    let places = text.len() - start + 1
+    let seen: Vec<u64> = Vec.filled(r.program.ops.len() * places / 64 + 1, 0u64)
+    let todo: Vec<Todo> = [.Try { op: r.program.start, at: start }]
+    while !todo.is_empty() {
+        let next = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        match next {
+            .Undo { slot, old } => slots[slot.to_u64()] = old,
+            .Try { op, at } => {
+                let key = op.to_u64() * places + at - start
+                if (seen[key >> 6] >> (key & 63)) & 1 == 1 { continue }
+                seen[key >> 6] = seen[key >> 6] | (1u64 << (key & 63))
+                match r.program.ops[op.to_u64()] {
+                    .Match => return slots,
+                    .Fork { first, second } => {
+                        todo.push(.Try { op: second, at })
+                        todo.push(.Try { op: first, at })
+                    },
+                    .Save { next, slot } => {
+                        todo.push(.Undo { slot, old: slots[slot.to_u64()] })
+                        slots[slot.to_u64()] = .Some(at)
+                        todo.push(.Try { op: next, at })
+                    },
+                    .Check { next, look } => {
+                        let before: Before = if at == 0 { .Nothing } else { before_of(text[at - 1]) }
+                        let b: Option<u8> = if at < text.len() { .Some(text[at]) } else { .None }
+                        if passes(look, before, b) { todo.push(.Try { op: next, at }) }
+                    },
+                    .Read { from, to } => {
+                        if at == text.len() { continue }
+                        for a in from..to {
+                            let arm = r.program.arms[a.to_u64()]
+                            if arm.set.has(text[at]) { todo.push(.Try { op: arm.next, at: at + 1 }) }
+                        }
+                    },
+                }
+            },
+        }
+    }
+    slots
+}

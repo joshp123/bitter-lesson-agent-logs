@@ -1,0 +1,495 @@
+/// Reads Go's regular expression syntax, with Go's error messages.
+namespace goregexp
+
+/// Why a pattern can't be used.
+pub struct BadPattern {
+    pub code: str
+    /// The part of the pattern that is wrong.
+    pub part: str
+}
+
+/// The message Go gives, such as ``error parsing regexp: missing closing ): `(a` ``.
+pub fn BadPattern.message(e: BadPattern) -> str { "error parsing regexp: ${e.code}: `${e.part}`" }
+
+@derive(Copy, Eq)
+enum Look { TextStart, TextEnd, LineStart, LineEnd, WordEdge, NotWordEdge }
+
+enum Node {
+    Empty,
+    One { set: Vec<Range> },
+    Assert { look: Look },
+    Group { index: u32, body: Node },
+    Cat { parts: Vec<Node> },
+    Alt { arms: Vec<Node> },
+    /// `max` is `ENDLESS` when there is no limit.
+    Repeat { body: Node, min: u32, max: u32, lazy: bool },
+}
+
+const ENDLESS: u32 = 0xffffffff
+
+@derive(Copy)
+priv struct Flags { fold: bool = false, one_line: bool = true, dot_all: bool = false, lazy: bool = false }
+
+/// What is inside one open parenthesis so far.
+priv struct Level {
+    /// The flags to go back to after the `)`.
+    outer: Flags
+    group: Option<u32>
+    arms: Vec<Node>
+    parts: Vec<Node>
+}
+
+priv fn Level.close(move level: Level) -> Node {
+    let Level { group, arms, parts, .. } = move level
+    let last = series(move parts)
+    let body = if arms.is_empty() { move last } else {
+        arms.push(move last)
+        Node.Alt { arms: move arms }
+    }
+    match group {
+        .Some(index) => Node.Group { index, body: move body },
+        .None => move body,
+    }
+}
+
+priv fn series(move parts: Vec<Node>) -> Node {
+    if parts.is_empty() { return .Empty }
+    if parts.len() == 1 { return parts.pop() ?? Node.Empty }
+    Node.Cat { parts: move parts }
+}
+
+struct Parsed {
+    root: Node
+    groups: u32
+    names: Vec<str>
+}
+
+priv struct Parser {
+    src: view str
+    at: u64
+    flags: Flags
+    groups: u32
+    names: Vec<str>
+    /// Where a character stands for a byte that isn't UTF-8, in order. Go only minds once it gets there.
+    broken: Vec<u64>
+}
+
+fn parse(src: str, move broken: Vec<u64>) -> Parsed fails { BadPattern } {
+    let p = Parser { src, at: 0, flags: Flags {}, groups: 0, names: [], broken }
+    let levels: Vec<Level> = [Level { outer: p.flags, group: .None, arms: [], parts: [] }]
+    // Where the repetition that was just read starts, if there was one.
+    let last_repeat: Option<u64> = .None
+    while p.at < src.len() {
+        let start = p.at
+        let repeat: Option<u64> = .None
+        let top = levels.len() - 1
+        match src.byte(start) {
+            '(' => {
+                if p.peek(1) == '?' {
+                    p.open_flags(mut levels)?
+                } else {
+                    p.at += 1
+                    p.groups += 1
+                    p.names.push("")
+                    levels.push(Level { outer: p.flags, group: .Some(p.groups), arms: [], parts: [] })
+                }
+            },
+            '|' => {
+                p.at += 1
+                let parts = std.mem.take(mut levels[top].parts)
+                levels[top].arms.push(series(move parts))
+            },
+            ')' => {
+                if top == 0 { fail BadPattern { code: "unexpected )", part: src.clone() } }
+                p.at += 1
+                let .Some(level) = (try levels.pop()).ok() else { break }
+                p.flags = level.outer
+                let node = level.close()
+                levels[top - 1].parts.push(move node)
+            },
+            '^' => {
+                p.at += 1
+                levels[top].parts.push(Node.Assert { look: if p.flags.one_line { .TextStart } else { .LineStart } })
+            },
+            '$' => {
+                p.at += 1
+                levels[top].parts.push(Node.Assert { look: if p.flags.one_line { .TextEnd } else { .LineEnd } })
+            },
+            '.' => {
+                p.at += 1
+                let newline: Vec<Range> = [Range { lo: 10, hi: 10 }]
+                levels[top].parts.push(Node.One { set: if p.flags.dot_all { [Range { lo: 0, hi: MAX_RUNE }] } else { negate(newline) } })
+            },
+            '[' => {
+                let set = p.class()?
+                levels[top].parts.push(Node.One { set: move set })
+            },
+            '*' | '+' | '?' => {
+                p.at += 1
+                let (min, max): (u32, u32) = match src.byte(start) { '*' => (0, ENDLESS), '+' => (1, ENDLESS), _ => (0, 1) }
+                p.repeat(mut levels[top].parts, min, max, start, last_repeat)?
+                repeat = .Some(start)
+            },
+            '{' => {
+                if p.counts() is .Some((min, max)) {
+                    if min > 1000 || (max != ENDLESS && (max > 1000 || min > max)) {
+                        fail BadPattern { code: "invalid repeat count", part: p.text(start, p.at) }
+                    }
+                    p.repeat(mut levels[top].parts, min, max, start, last_repeat)?
+                    repeat = .Some(start)
+                } else {
+                    p.at = start + 1
+                    levels[top].parts.push(p.literal('{'))
+                }
+            },
+            '\\' => p.escape(mut levels[top].parts)?,
+            _ => {
+                let c = p.next()?
+                levels[top].parts.push(p.literal(c))
+            },
+        }
+        last_repeat = repeat
+    }
+    if levels.len() != 1 { fail BadPattern { code: "missing closing )", part: src.clone() } }
+    let .Some(level) = (try levels.pop()).ok() else { return Parsed { root: .Empty, groups: 0, names: [] } }
+    Parsed { root: level.close(), groups: p.groups, names: move p.names }
+}
+
+priv fn Parser.peek(p: Parser, ahead: u64) -> u8 {
+    if p.at + ahead < p.src.len() { p.src.byte(p.at + ahead) } else { 0 }
+}
+
+priv fn Parser.text(p: Parser, from: u64, to: u64) -> str { p.src[from..to].clone() }
+
+/// Fail when there is a broken byte in a part of the pattern.
+priv fn Parser.check(p: Parser, from: u64, to: u64) fails { BadPattern } {
+    for at in p.broken { if at >= from && at < to { fail BadPattern { code: "invalid UTF-8", part: p.text(at, to) } } }
+}
+
+/// Take the next character. There must be one.
+priv fn Parser.next(mut p: Parser) -> u32 fails { BadPattern } {
+    if !p.broken.is_empty() && p.broken.contains(p.at) { p.check(p.at, p.src.len())? }
+    let one = std.text.decode_char(p.src, p.at)
+    p.at += one.len
+    one.c
+}
+
+priv fn Parser.literal(p: Parser, c: u32) -> Node {
+    let set: Vec<Range> = []
+    add_range(mut set, c, c, p.flags.fold)
+    Node.One { set: clean(move set) }
+}
+
+/// Repeat the last of `parts`. The operator started at `start` and ends at `p.at`.
+priv fn Parser.repeat(mut p: Parser, mut parts: Vec<Node>, min: u32, max: u32, start: u64, last: Option<u64>) fails { BadPattern } {
+    let lazy = p.flags.lazy
+    if p.peek(0) == '?' {
+        p.at += 1
+        lazy = !lazy
+    }
+    if last is .Some(from) { fail BadPattern { code: "invalid nested repetition operator", part: p.text(from, p.at) } }
+    let .Some(body) = (try parts.pop()).ok() else {
+        fail BadPattern { code: "missing argument to repetition operator", part: p.text(start, p.at) }
+    }
+    let node = Node.Repeat { body: move body, min, max, lazy }
+    if (min >= 2 || (max != ENDLESS && max >= 2)) && !repeats_fit(node, 1000) {
+        fail BadPattern { code: "invalid repeat count", part: p.text(start, p.at) }
+    }
+    parts.push(move node)
+}
+
+/// Whether nested counts such as `(a{100}){100}` stay within `budget` copies.
+priv fn repeats_fit(node: Node, budget: u32) -> bool {
+    match node {
+        .Empty | .One { .. } | .Assert { .. } => true,
+        .Group { body, .. } => repeats_fit(body, budget),
+        .Cat { parts } => {
+            for part in parts { if !repeats_fit(part, budget) { return false } }
+            true
+        },
+        .Alt { arms } => {
+            for arm in arms { if !repeats_fit(arm, budget) { return false } }
+            true
+        },
+        .Repeat { body, min, max, .. } => {
+            let counted = !((min == 0 || min == 1) && max == ENDLESS) && !(min == 0 && max == 1)
+            if !counted { return repeats_fit(body, budget) }
+            if max == 0 { return true }
+            let most = if max == ENDLESS { min } else { max }
+            if most > budget { return false }
+            repeats_fit(body, if most > 0 { budget / most } else { budget })
+        },
+    }
+}
+
+/// Read `{n}`, `{n,}` or `{n,m}`. Anything else is not a repetition.
+priv fn Parser.counts(mut p: Parser) -> Option<(u32, u32)> {
+    p.at += 1
+    let .Some(min) = p.count() else { return .None }
+    let max = min
+    if p.peek(0) == ',' {
+        p.at += 1
+        if p.peek(0) == '}' { max = ENDLESS } else {
+            let .Some(most) = p.count() else { return .None }
+            max = most
+        }
+    }
+    if p.peek(0) != '}' { return .None }
+    p.at += 1
+    .Some((min, max))
+}
+
+priv fn Parser.count(mut p: Parser) -> Option<u32> {
+    let start = p.at
+    let n: u32 = 0
+    while p.peek(0) >= '0' && p.peek(0) <= '9' {
+        if n < 100_000_000 { n = n * 10 + (p.peek(0) - '0').to_u32() }
+        p.at += 1
+    }
+    if p.at == start || (p.at - start > 1 && p.src.byte(start) == '0') { .None } else { .Some(n) }
+}
+
+/// Read `(?flags)`, `(?flags:` or a named group.
+priv fn Parser.open_flags(mut p: Parser, mut levels: Vec<Level>) fails { BadPattern } {
+    let start = p.at
+    let left = p.src.len() - start
+    let skip: u64 = if left > 4 && p.peek(2) == 'P' && p.peek(3) == '<' { 4 } else if left > 3 && p.peek(2) == '<' { 3 } else { 0 }
+    if skip > 0 {
+        let end = start + skip
+        while end < p.src.len() && p.src.byte(end) != '>' { end += 1 }
+        p.check(if end == p.src.len() { start } else { start + skip }, end)?
+        if end == p.src.len() { fail BadPattern { code: "invalid named capture", part: p.text(start, end) } }
+        let name = p.text(start + skip, end)
+        let good = !name.is_empty()
+        for i in 0..name.len() { if !is_alnum(name.byte(i)) && name.byte(i) != '_' { good = false } }
+        if !good { fail BadPattern { code: "invalid named capture", part: p.text(start, end + 1) } }
+        p.groups += 1
+        p.names.push(name.clone())
+        levels.push(Level { outer: p.flags, group: .Some(p.groups), arms: [], parts: [] })
+        p.at = end + 1
+        return
+    }
+    p.at += 2
+    let flags = p.flags
+    let on = true
+    let seen = false
+    while p.at < p.src.len() {
+        match p.next()? {
+            'i' => {
+                flags.fold = on
+                seen = true
+            },
+            'm' => {
+                flags.one_line = !on
+                seen = true
+            },
+            's' => {
+                flags.dot_all = on
+                seen = true
+            },
+            'U' => {
+                flags.lazy = on
+                seen = true
+            },
+            '-' => {
+                if !on { break }
+                on = false
+                seen = false
+            },
+            ':' => {
+                if !on && !seen { break }
+                levels.push(Level { outer: p.flags, group: .None, arms: [], parts: [] })
+                p.flags = flags
+                return
+            },
+            ')' => {
+                if !on && !seen { break }
+                p.flags = flags
+                return
+            },
+            _ => break,
+        }
+    }
+    fail BadPattern { code: "invalid or unsupported Perl syntax", part: p.text(start, p.at) }
+}
+
+priv fn is_alnum(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') }
+
+/// Read what a backslash outside a class stands for.
+priv fn Parser.escape(mut p: Parser, mut parts: Vec<Node>) fails { BadPattern } {
+    let start = p.at
+    match p.peek(1) {
+        'A' => parts.push(Node.Assert { look: .TextStart }),
+        'z' => parts.push(Node.Assert { look: .TextEnd }),
+        'b' => parts.push(Node.Assert { look: .WordEdge }),
+        'B' => parts.push(Node.Assert { look: .NotWordEdge }),
+        'C' => fail BadPattern { code: "invalid escape sequence", part: r"\C" },
+        'Q' => {
+            p.at += 2
+            let end = p.at
+            while end < p.src.len() && !(p.src.byte(end) == '\\' && end + 1 < p.src.len() && p.src.byte(end + 1) == 'E') { end += 1 }
+            p.check(p.at, end)?
+            while p.at < p.src.len() {
+                if p.peek(0) == '\\' && p.peek(1) == 'E' {
+                    p.at += 2
+                    return
+                }
+                let c = p.next()?
+                parts.push(p.literal(c))
+            }
+            return
+        },
+        _ => {
+            let set: Vec<Range> = []
+            if p.class_group(mut set)? {
+                parts.push(Node.One { set: clean(move set) })
+                return
+            }
+            let c = p.escaped_char()?
+            parts.push(p.literal(c))
+            return
+        },
+    }
+    p.at = start + 2
+}
+
+/// Add a `\d`-like or `\p`-like group at the cursor. False when there is none.
+priv fn Parser.class_group(mut p: Parser, mut out: Vec<Range>) -> bool fails { BadPattern } {
+    if p.peek(0) != '\\' { return false }
+    let start = p.at
+    let name = p.peek(1)
+    if perl_group(name) is .Some(group) {
+        p.at += 2
+        add_group(mut out, group, name < 'a', p.flags.fold)
+        return true
+    }
+    if name != 'p' && name != 'P' { return false }
+    p.at += 2
+    if p.at == p.src.len() { fail BadPattern { code: "invalid character class range", part: p.text(start, p.at) } }
+    let long = ""
+    if p.next()? == '{' {
+        let from = p.at
+        while p.at < p.src.len() && p.peek(0) != '}' { p.at += 1 }
+        p.check(if p.at == p.src.len() { start } else { from }, p.at)?
+        if p.at == p.src.len() { fail BadPattern { code: "invalid character class range", part: p.text(start, p.at) } }
+        long = p.text(from, p.at)
+        p.at += 1
+    } else {
+        long = p.text(start + 2, p.at)
+    }
+    let negated = name == 'P'
+    if long.starts_with("^") {
+        negated = !negated
+        long = long[1..long.len()].clone()
+    }
+    let .Some(group) = unicode_group(long) else {
+        fail BadPattern { code: "invalid character class range", part: p.text(start, p.at) }
+    }
+    add_group(mut out, group, negated, p.flags.fold)
+    true
+}
+
+priv fn Parser.escaped_char(mut p: Parser) -> u32 fails { BadPattern } {
+    let start = p.at
+    p.at += 1
+    if p.at == p.src.len() { fail BadPattern { code: "trailing backslash at end of expression", part: "" } }
+    let c = p.next()?
+    match c {
+        'a' => return 7,
+        'f' => return 12,
+        'n' => return 10,
+        'r' => return 13,
+        't' => return 9,
+        'v' => return 11,
+        'x' => if p.hex()? is .Some(v) { return v },
+        _ => {
+            if c < 128 && !is_alnum(c.to_u8()) { return c }
+            let more = p.peek(0) >= '0' && p.peek(0) <= '7'
+            if c == '0' || (c >= '1' && c <= '7' && more) {
+                let v = c - '0'
+                for _ in 0..2u64 {
+                    if p.peek(0) < '0' || p.peek(0) > '7' { break }
+                    v = v * 8 + (p.peek(0) - '0').to_u32()
+                    p.at += 1
+                }
+                return v
+            }
+        },
+    }
+    fail BadPattern { code: "invalid escape sequence", part: p.text(start, p.at) }
+}
+
+/// Read `41` or `{1F600}` after `\x`.
+priv fn Parser.hex(mut p: Parser) -> Option<u32> fails { BadPattern } {
+    if p.at == p.src.len() { return .None }
+    let c = p.next()?
+    if c == '{' {
+        let v: u32 = 0
+        let digits: u64 = 0
+        while p.at < p.src.len() {
+            let d = p.next()?
+            if d == '}' { return if digits > 0 { .Some(v) } else { .None } }
+            v = v * 16 + (hex_digit(d) ?? return .None)
+            if v > MAX_RUNE { return .None }
+            digits += 1
+        }
+        return .None
+    }
+    if p.at == p.src.len() { return .None }
+    let low = p.next()?
+    .Some((hex_digit(c) ?? return .None) * 16 + (hex_digit(low) ?? return .None))
+}
+
+priv fn hex_digit(c: u32) -> Option<u32> {
+    if c >= '0' && c <= '9' { .Some(c - '0') }
+    else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10) }
+    else if c >= 'A' && c <= 'F' { .Some(c - 'A' + 10) }
+    else { .None }
+}
+
+/// Read a bracketed class.
+priv fn Parser.class(mut p: Parser) -> Vec<Range> fails { BadPattern } {
+    let start = p.at
+    p.at += 1
+    let negated = p.peek(0) == '^'
+    if negated { p.at += 1 }
+    let set: Vec<Range> = []
+    let first = true
+    while first || p.peek(0) != ']' {
+        first = false
+        if p.peek(0) == '[' && p.peek(1) == ':' && p.named_group(mut set)? { continue }
+        if p.class_group(mut set)? { continue }
+        let from = p.at
+        let lo = p.class_char(start)?
+        let hi = lo
+        if p.peek(0) == '-' && p.at + 1 < p.src.len() && p.peek(1) != ']' {
+            p.at += 1
+            hi = p.class_char(start)?
+            if hi < lo { fail BadPattern { code: "invalid character class range", part: p.text(from, p.at) } }
+        }
+        add_range(mut set, lo, hi, p.flags.fold)
+    }
+    p.at += 1
+    set = clean(move set)
+    if negated { negate(set) } else { move set }
+}
+
+priv fn Parser.class_char(mut p: Parser, start: u64) -> u32 fails { BadPattern } {
+    if p.at == p.src.len() { fail BadPattern { code: "missing closing ]", part: p.text(start, p.at) } }
+    if p.peek(0) == '\\' { p.escaped_char()? } else { p.next()? }
+}
+
+/// Add `[:name:]` or `[:^name:]`. False when the `:]` is missing.
+priv fn Parser.named_group(mut p: Parser, mut out: Vec<Range>) -> bool fails { BadPattern } {
+    let rest = p.text(p.at + 2, p.src.len())
+    let len = rest.find(":]") catch { std.NotFound { .. } => return false }
+    let name = rest[0..len].clone()
+    let end = p.at + len + 4
+    let negated = name.starts_with("^")
+    let .Some(group) = posix_group(if negated { name[1..name.len()].clone() } else { name.clone() }) else {
+        fail BadPattern { code: "invalid character class range", part: p.text(p.at, end) }
+    }
+    p.at = end
+    add_group(mut out, group, negated, p.flags.fold)
+    true
+}

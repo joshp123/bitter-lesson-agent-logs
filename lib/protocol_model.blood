@@ -1,0 +1,645 @@
+namespace bitter_logs
+
+// Pure, zero-allocation deterministic state machine for `bitter-logs` commit,
+// crash recovery, epoch fencing, expected-parent CAS, idempotent `seen/` retry,
+// ENOSPC fail-closed handling, minority bit-rot repair, and dual-target spool
+// pruning (invariants I1-I7).
+//
+// Checked by `pkg/verify` in `lib/protocol_verify_tests.blood` via:
+// - exhaustive BFS (`Spec.try_explore` -> `.Proved`)
+// - `verify.breaks` mutation gates for 7 deliberate protocol bugs
+// - fault-injecting randomized DST (`verify.simulate_with` + `ReachTracker`)
+// - edge-by-edge conformance replay against the real on-disk `lib/store.blood`.
+
+@derive(Copy, Eq, Hash, Show)
+pub struct TargetModelState {
+    pub durable_packs: u8
+    pub volatile_packs: u8
+    pub corrupt_packs: u8
+    pub epoch: u8
+    pub head_seq: u8
+    pub seen_seq: u8
+    pub uncommitted_manifest: u8
+    pub acked_seq: u8
+    pub enospc: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ProtoState {
+    pub src_gen: u8
+    pub src_packs: u8
+    pub ever_committed: u8
+    pub stale_epoch: u8
+    pub t2_aliases_t1: bool
+    pub t1: TargetModelState
+    pub t2: TargetModelState
+    pub illegal_stale_accepted: bool
+    pub illegal_fork_accepted: bool
+    pub illegal_enospc_commit: bool
+    pub illegal_prune_reason: u8
+    pub lost_durable_seen: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProtoAction {
+    CaptureNext,
+    PutPackVolatile { target: u8, gen_no: u8 },
+    FsyncPacks { target: u8 },
+    WriteUncommittedManifest { target: u8, gen_no: u8, stale: bool, bad_parent: bool },
+    CommitSeenPoint { target: u8 },
+    AdvanceHead { target: u8, drop_ack: bool },
+    RetryAckFromSeen { target: u8, gen_no: u8 },
+    CrashAndRecover { target: u8 },
+    BumpEpoch { target: u8 },
+    ToggleEnospc { target: u8 },
+    InjectBitrot { target: u8, gen_no: u8 },
+    RepairPack { target: u8, gen_no: u8 },
+    PruneSpool,
+}
+
+@derive(Copy, Eq)
+pub struct ArchiveProtoModel {
+    pub max_gens: u8 = 2u8
+    pub include_alias_init: bool = true
+    pub bug_prune_on_one_target: bool = false
+    pub bug_skip_epoch_fence: bool = false
+    pub bug_skip_parent_cas: bool = false
+    pub bug_prune_aliased_targets: bool = false
+    pub bug_commit_before_pack_durable: bool = false
+    pub bug_drop_seen_on_crash: bool = false
+    pub bug_prune_on_enospc_or_corrupt: bool = false
+}
+
+priv fn gen_bit(gen_no: u8) -> u8 {
+    if gen_no == 0u8 || gen_no > 7u8 {
+        return 0u8
+    }
+    1u8 << (gen_no - 1u8)
+}
+
+priv fn prefix_mask(seq: u8) -> u8 {
+    if seq == 0u8 {
+        return 0u8
+    }
+    if seq >= 7u8 {
+        return 0x7fu8
+    }
+    (1u8 << seq) - 1u8
+}
+
+priv fn empty_target() -> TargetModelState {
+    TargetModelState {
+        durable_packs: 0u8,
+        volatile_packs: 0u8,
+        corrupt_packs: 0u8,
+        epoch: 1u8,
+        head_seq: 0u8,
+        seen_seq: 0u8,
+        uncommitted_manifest: 0u8,
+        acked_seq: 0u8,
+        enospc: false,
+    }
+}
+
+priv fn get_target(s: ProtoState, idx: u8) -> TargetModelState {
+    if idx == 0u8 { s.t1 } else { s.t2 }
+}
+
+priv fn with_target(s: ProtoState, idx: u8, t: TargetModelState) -> ProtoState {
+    let next = s
+    if idx == 0u8 {
+        next.t1 = t
+    } else {
+        next.t2 = t
+    }
+    next
+}
+
+priv fn target_ready_for_prune(t: TargetModelState, src_gen: u8, bug_allow_bad: bool) -> bool {
+    if src_gen == 0u8 {
+        return false
+    }
+    let need = prefix_mask(src_gen)
+    if bug_allow_bad {
+        return t.acked_seq == src_gen
+    }
+    !t.enospc
+        && t.acked_seq == src_gen
+        && t.head_seq == src_gen
+        && t.seen_seq == src_gen
+        && (t.durable_packs & need) == need
+        && (t.corrupt_packs & need) == 0u8
+}
+
+impl verify.Model<ProtoState, ProtoAction> for ArchiveProtoModel {
+    fn init(m: ArchiveProtoModel, mut out: Vec<ProtoState>) {
+        out.push(ProtoState {
+            src_gen: 0u8,
+            src_packs: 0u8,
+            ever_committed: 0u8,
+            stale_epoch: 0u8,
+            t2_aliases_t1: false,
+            t1: empty_target(),
+            t2: empty_target(),
+            illegal_stale_accepted: false,
+            illegal_fork_accepted: false,
+            illegal_enospc_commit: false,
+            illegal_prune_reason: 0u8,
+            lost_durable_seen: false,
+        })
+        if m.include_alias_init {
+            out.push(ProtoState {
+                src_gen: 0u8,
+                src_packs: 0u8,
+                ever_committed: 0u8,
+                stale_epoch: 0u8,
+                t2_aliases_t1: true,
+                t1: empty_target(),
+                t2: empty_target(),
+                illegal_stale_accepted: false,
+                illegal_fork_accepted: false,
+                illegal_enospc_commit: false,
+                illegal_prune_reason: 0u8,
+                lost_durable_seen: false,
+            })
+        }
+    }
+
+    fn actions(m: ArchiveProtoModel, s: ProtoState, mut out: Vec<ProtoAction>) {
+        if s.src_gen < m.max_gens {
+            out.push(.CaptureNext)
+        }
+        for ti in 0u8..2u8 {
+            let t = get_target(s, ti)
+            let next_seq = t.head_seq + 1u8
+            if next_seq <= s.src_gen {
+                let bit = gen_bit(next_seq)
+                if (s.src_packs & bit) != 0u8 && (t.durable_packs & bit) == 0u8 && (t.volatile_packs & bit) == 0u8 {
+                    out.push(.PutPackVolatile { target: ti, gen_no: next_seq })
+                }
+            }
+            if t.volatile_packs != 0u8 {
+                out.push(.FsyncPacks { target: ti })
+            }
+            if s.src_gen > 0u8 && t.uncommitted_manifest == 0u8 && t.seen_seq == t.head_seq {
+                if next_seq <= s.src_gen {
+                    out.push(.WriteUncommittedManifest { target: ti, gen_no: next_seq, stale: false, bad_parent: false })
+                    if s.stale_epoch > 0u8 && s.stale_epoch < t.epoch {
+                        out.push(.WriteUncommittedManifest { target: ti, gen_no: next_seq, stale: true, bad_parent: false })
+                    }
+                    out.push(.WriteUncommittedManifest { target: ti, gen_no: next_seq, stale: false, bad_parent: true })
+                }
+            }
+            if t.uncommitted_manifest > 0u8 && t.seen_seq < t.uncommitted_manifest {
+                out.push(.CommitSeenPoint { target: ti })
+            }
+            if t.seen_seq > t.head_seq {
+                out.push(.AdvanceHead { target: ti, drop_ack: false })
+                out.push(.AdvanceHead { target: ti, drop_ack: true })
+            }
+            if t.acked_seq < t.head_seq {
+                out.push(.RetryAckFromSeen { target: ti, gen_no: t.head_seq })
+            }
+            if t.volatile_packs != 0u8 || t.uncommitted_manifest != 0u8 || t.seen_seq > t.head_seq {
+                out.push(.CrashAndRecover { target: ti })
+            }
+            if t.epoch < 2u8 {
+                out.push(.BumpEpoch { target: ti })
+            }
+            out.push(.ToggleEnospc { target: ti })
+            for g in 1u8..=s.src_gen {
+                let b = gen_bit(g)
+                if (t.durable_packs & b) != 0u8 && (t.corrupt_packs & b) == 0u8 {
+                    // Only inject minority bit-rot if at least one other intact durable copy exists.
+                    let other = get_target(s, 1u8 - ti)
+                    let spool_has = (s.src_packs & b) != 0u8
+                    let other_intact = !s.t2_aliases_t1 && (other.durable_packs & b) != 0u8 && (other.corrupt_packs & b) == 0u8
+                    if spool_has || other_intact {
+                        out.push(.InjectBitrot { target: ti, gen_no: g })
+                    }
+                }
+                if (t.corrupt_packs & b) != 0u8 {
+                    let other = get_target(s, 1u8 - ti)
+                    let spool_has = (s.src_packs & b) != 0u8
+                    let other_intact = !s.t2_aliases_t1 && (other.durable_packs & b) != 0u8 && (other.corrupt_packs & b) == 0u8
+                    if spool_has || other_intact {
+                        out.push(.RepairPack { target: ti, gen_no: g })
+                    }
+                }
+            }
+        }
+        if s.src_packs != 0u8 {
+            out.push(.PruneSpool)
+        }
+    }
+
+    fn step(m: ArchiveProtoModel, s: ProtoState, a: ProtoAction) -> Option<ProtoState> {
+        match a {
+            .CaptureNext => {
+                if s.src_gen >= m.max_gens {
+                    return .None
+                }
+                let next = s
+                next.src_gen = s.src_gen + 1u8
+                let b = gen_bit(next.src_gen)
+                next.src_packs = s.src_packs | b
+                next.ever_committed = s.ever_committed | b
+                .Some(next)
+            }
+            .PutPackVolatile { target, gen_no } => {
+                let t = get_target(s, target)
+                let b = gen_bit(gen_no)
+                if t.enospc || (s.src_packs & b) == 0u8 {
+                    return .Some(s)
+                }
+                t.volatile_packs = t.volatile_packs | b
+                .Some(with_target(s, target, t))
+            }
+            .FsyncPacks { target } => {
+                let t = get_target(s, target)
+                if t.enospc {
+                    return .Some(s)
+                }
+                t.durable_packs = t.durable_packs | t.volatile_packs
+                t.volatile_packs = 0u8
+                .Some(with_target(s, target, t))
+            }
+            .WriteUncommittedManifest { target, gen_no, stale, bad_parent } => {
+                let t = get_target(s, target)
+                let next = s
+                if t.enospc {
+                    if !m.bug_prune_on_enospc_or_corrupt {
+                        return .Some(s)
+                    }
+                    next.illegal_enospc_commit = true
+                }
+                if stale {
+                    if !m.bug_skip_epoch_fence {
+                        return .Some(s)
+                    }
+                    next.illegal_stale_accepted = true
+                }
+                if bad_parent {
+                    if !m.bug_skip_parent_cas {
+                        return .Some(s)
+                    }
+                    next.illegal_fork_accepted = true
+                }
+                let need = prefix_mask(gen_no)
+                let have_durable = (t.durable_packs & need) == need && (t.corrupt_packs & need) == 0u8
+                let have_any = ((t.durable_packs | t.volatile_packs) & need) == need && (t.corrupt_packs & need) == 0u8
+                if !have_durable {
+                    if !(m.bug_commit_before_pack_durable && have_any) {
+                        return .Some(s)
+                    }
+                }
+                t.uncommitted_manifest = gen_no
+                .Some(with_target(next, target, t))
+            }
+            .CommitSeenPoint { target } => {
+                let t = get_target(s, target)
+                if t.uncommitted_manifest == 0u8 {
+                    return .None
+                }
+                if t.enospc {
+                    return .Some(s)
+                }
+                t.seen_seq = t.uncommitted_manifest
+                .Some(with_target(s, target, t))
+            }
+            .AdvanceHead { target, drop_ack } => {
+                let t = get_target(s, target)
+                if t.seen_seq <= t.head_seq {
+                    return .None
+                }
+                if t.enospc {
+                    return .Some(s)
+                }
+                t.head_seq = t.seen_seq
+                t.uncommitted_manifest = 0u8
+                if !drop_ack {
+                    t.acked_seq = t.head_seq
+                }
+                .Some(with_target(s, target, t))
+            }
+            .RetryAckFromSeen { target, gen_no } => {
+                let t = get_target(s, target)
+                if t.enospc || gen_no == 0u8 || gen_no > t.head_seq || gen_no > t.seen_seq {
+                    return .Some(s)
+                }
+                let need = prefix_mask(gen_no)
+                if (t.durable_packs & need) != need || (t.corrupt_packs & need) != 0u8 {
+                    return .Some(s)
+                }
+                if gen_no > t.acked_seq {
+                    t.acked_seq = gen_no
+                }
+                .Some(with_target(s, target, t))
+            }
+            .CrashAndRecover { target } => {
+                let t = get_target(s, target)
+                let next = s
+                // Power loss drops all unflushed page-cache writes immediately.
+                t.volatile_packs = 0u8
+                if t.seen_seq > t.head_seq {
+                    // ARIES redo: commit point `seen/` is durable -> roll HEAD forward.
+                    if m.bug_drop_seen_on_crash {
+                        t.seen_seq = t.head_seq
+                        t.uncommitted_manifest = 0u8
+                        next.lost_durable_seen = true
+                    } else {
+                        t.head_seq = t.seen_seq
+                        t.uncommitted_manifest = 0u8
+                    }
+                } else {
+                    // ARIES undo: `seen/` not written -> remove single uncommitted tail manifest.
+                    t.uncommitted_manifest = 0u8
+                }
+                .Some(with_target(next, target, t))
+            }
+            .BumpEpoch { target } => {
+                let t = get_target(s, target)
+                if t.epoch >= 2u8 {
+                    return .None
+                }
+                let next = s
+                next.stale_epoch = t.epoch
+                t.epoch = t.epoch + 1u8
+                .Some(with_target(next, target, t))
+            }
+            .ToggleEnospc { target } => {
+                let t = get_target(s, target)
+                t.enospc = !t.enospc
+                .Some(with_target(s, target, t))
+            }
+            .InjectBitrot { target, gen_no } => {
+                let t = get_target(s, target)
+                let b = gen_bit(gen_no)
+                t.corrupt_packs = t.corrupt_packs | b
+                .Some(with_target(s, target, t))
+            }
+            .RepairPack { target, gen_no } => {
+                let t = get_target(s, target)
+                if t.enospc {
+                    return .Some(s)
+                }
+                let b = gen_bit(gen_no)
+                t.corrupt_packs = t.corrupt_packs & (0xffu8 ^ b)
+                t.durable_packs = t.durable_packs | b
+                .Some(with_target(s, target, t))
+            }
+            .PruneSpool => {
+                if s.src_packs == 0u8 || s.src_gen == 0u8 {
+                    return .Some(s)
+                }
+                let ok1 = target_ready_for_prune(s.t1, s.src_gen, m.bug_prune_on_enospc_or_corrupt)
+                let ok2 = target_ready_for_prune(s.t2, s.src_gen, m.bug_prune_on_enospc_or_corrupt)
+                let distinct_ok = !s.t2_aliases_t1 || m.bug_prune_aliased_targets
+                let quorum_ok = if m.bug_prune_on_one_target {
+                    ok1 || ok2
+                } else {
+                    ok1 && ok2 && distinct_ok
+                }
+                if !quorum_ok {
+                    return .Some(s)
+                }
+                let next = s
+                let real_ok1 = target_ready_for_prune(s.t1, s.src_gen, false)
+                let real_ok2 = target_ready_for_prune(s.t2, s.src_gen, false)
+                if s.t2_aliases_t1 {
+                    next.illegal_prune_reason = 1u8
+                } else if !(real_ok1 && real_ok2) {
+                    next.illegal_prune_reason = 2u8
+                }
+                next.src_packs = 0u8
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(m: ArchiveProtoModel, s: ProtoState, mut broken: Vec<verify.FailureId>) {
+        let _ = m
+        // I1: Archive monotonicity & acknowledged commit durability.
+        if s.t1.head_seq > s.src_gen || s.t2.head_seq > s.src_gen
+            || s.t1.acked_seq > s.t1.head_seq || s.t2.acked_seq > s.t2.head_seq
+            || s.t1.seen_seq < s.t1.head_seq || s.t2.seen_seq < s.t2.head_seq
+        {
+            broken.push(verify.FailureId.invariant("I1_monotonicity", .Custom("archive_monotonicity_violated")))
+        }
+        // I2 & I4: Every committed manifest (`seen_seq` or `uncommitted_manifest` when committed)
+        // MUST have all referenced packs durable on stable storage (never only volatile).
+        let need1 = prefix_mask(s.t1.seen_seq)
+        if (s.t1.durable_packs & need1) != need1 {
+            broken.push(verify.FailureId.invariant("I2_durable_pack", .Custom("t1_committed_without_durable_pack")))
+        }
+        let need2 = prefix_mask(s.t2.seen_seq)
+        if (s.t2.durable_packs & need2) != need2 {
+            broken.push(verify.FailureId.invariant("I2_durable_pack", .Custom("t2_committed_without_durable_pack")))
+        }
+        // I3 / Fencing & Expected-Parent CAS.
+        if s.illegal_stale_accepted {
+            broken.push(verify.FailureId.invariant("I3_epoch_fence", .Custom("stale_writer_epoch_accepted")))
+        }
+        if s.illegal_fork_accepted {
+            broken.push(verify.FailureId.invariant("I3_parent_cas", .Custom("mismatched_parent_cas_accepted")))
+        }
+        // I5: Pruning local spool requires >= 2 genuinely independent, healthy, durable replicas.
+        if s.illegal_prune_reason == 1u8 {
+            broken.push(verify.FailureId.invariant("I5_distinct_targets", .Custom("pruned_with_aliased_targets")))
+        }
+        if s.illegal_prune_reason == 2u8 {
+            broken.push(verify.FailureId.invariant("I5_dual_quorum", .Custom("pruned_without_two_healthy_durable_replicas")))
+        }
+        // Global recoverability: every committed generation MUST retain at least 1 intact copy
+        // (either in local spool or on an intact durable replica).
+        for g in 1u8..=s.src_gen {
+            let b = gen_bit(g)
+            let in_spool = (s.src_packs & b) != 0u8
+            let in_t1 = (s.t1.durable_packs & b) != 0u8 && (s.t1.corrupt_packs & b) == 0u8
+            let in_t2 = !s.t2_aliases_t1 && (s.t2.durable_packs & b) != 0u8 && (s.t2.corrupt_packs & b) == 0u8
+            if !in_spool && !in_t1 && !in_t2 {
+                broken.push(verify.FailureId.invariant("I4_global_recoverability", .Custom("committed_generation_lost_everywhere")))
+            }
+        }
+        // I6: Crash recovery must NEVER lose a durably committed `seen/` batch when HEAD was behind.
+        if s.lost_durable_seen {
+            broken.push(verify.FailureId.invariant("I6_seen_recovery", .Custom("crash_dropped_durable_seen_commit")))
+        }
+        // I7: ENOSPC fail-closed.
+        if s.illegal_enospc_commit {
+            broken.push(verify.FailureId.invariant("I7_enospc_fail_closed", .Custom("committed_under_enospc")))
+        }
+    }
+}
+
+impl verify.Named<ProtoAction> for ArchiveProtoModel {
+    fn action_name(_m: ArchiveProtoModel, a: ProtoAction) -> str {
+        match a {
+            .CaptureNext => "CaptureNext"
+            .PutPackVolatile { target, gen_no } => "PutPackVolatile(t${target},g${gen_no})"
+            .FsyncPacks { target } => "FsyncPacks(t${target})"
+            .WriteUncommittedManifest { target, gen_no, stale, bad_parent } => "WriteManifest(t${target},g${gen_no},stale=${stale},badp=${bad_parent})"
+            .CommitSeenPoint { target } => "CommitSeen(t${target})"
+            .AdvanceHead { target, drop_ack } => "AdvanceHead(t${target},drop=${drop_ack})"
+            .RetryAckFromSeen { target, gen_no } => "RetryAck(t${target},g${gen_no})"
+            .CrashAndRecover { target } => "CrashAndRecover(t${target})"
+            .BumpEpoch { target } => "BumpEpoch(t${target})"
+            .ToggleEnospc { target } => "ToggleEnospc(t${target})"
+            .InjectBitrot { target, gen_no } => "InjectBitrot(t${target},g${gen_no})"
+            .RepairPack { target, gen_no } => "RepairPack(t${target},g${gen_no})"
+            .PruneSpool => "PruneSpool"
+        }
+    }
+}
+
+// Focused commit/crash/fencing model replayed edge-by-edge directly against the REAL
+// on-disk `lib/store.blood` (`store_commit_manifest`, `reconcile_interrupted_stream_head`,
+// `store_next_epoch`, `read_stream_head`, `verify_stream_manifest_chain`).
+@derive(Copy, Eq, Hash, Show)
+pub struct StoreCommitState {
+    pub epoch: u8
+    pub head_seq: u8
+    pub stale_epoch: u8
+    pub pending_tail_uncommitted: bool
+    pub pending_seen_ahead_of_head: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum StoreCommitAction {
+    CommitNext,
+    RetryCommit { seq: u8 },
+    BumpEpoch,
+    TryStaleEpochCommit,
+    TryBadParentCommit,
+    SimulateCrashBeforeSeen,
+    SimulateCrashAfterSeen,
+    Reconcile,
+}
+
+@derive(Copy, Eq)
+pub struct StoreCommitModel {
+    pub max_seq: u8 = 2u8
+}
+
+impl verify.Model<StoreCommitState, StoreCommitAction> for StoreCommitModel {
+    fn init(_m: StoreCommitModel, mut out: Vec<StoreCommitState>) {
+        out.push(StoreCommitState {
+            epoch: 1u8,
+            head_seq: 0u8,
+            stale_epoch: 0u8,
+            pending_tail_uncommitted: false,
+            pending_seen_ahead_of_head: false,
+        })
+    }
+
+    fn actions(m: StoreCommitModel, s: StoreCommitState, mut out: Vec<StoreCommitAction>) {
+        if s.pending_tail_uncommitted || s.pending_seen_ahead_of_head {
+            out.push(.Reconcile)
+            return
+        }
+        if s.head_seq < m.max_seq {
+            out.push(.CommitNext)
+            out.push(.TryBadParentCommit)
+            if s.stale_epoch > 0u8 && s.stale_epoch < s.epoch {
+                out.push(.TryStaleEpochCommit)
+            }
+            out.push(.SimulateCrashBeforeSeen)
+            out.push(.SimulateCrashAfterSeen)
+        }
+        if s.head_seq >= 1u8 {
+            out.push(.RetryCommit { seq: 1u8 })
+        }
+        if s.head_seq >= 2u8 {
+            out.push(.RetryCommit { seq: 2u8 })
+        }
+        if s.epoch < 2u8 {
+            out.push(.BumpEpoch)
+        }
+    }
+
+    fn step(m: StoreCommitModel, s: StoreCommitState, a: StoreCommitAction) -> Option<StoreCommitState> {
+        match a {
+            .CommitNext => {
+                if s.head_seq >= m.max_seq || s.pending_tail_uncommitted || s.pending_seen_ahead_of_head {
+                    return .None
+                }
+                let next = s
+                next.head_seq = s.head_seq + 1u8
+                .Some(next)
+            }
+            .RetryCommit { seq } => {
+                if seq == 0u8 || seq > s.head_seq || s.pending_tail_uncommitted || s.pending_seen_ahead_of_head {
+                    return .None
+                }
+                .Some(s)
+            }
+            .BumpEpoch => {
+                if s.epoch >= 2u8 || s.pending_tail_uncommitted || s.pending_seen_ahead_of_head {
+                    return .None
+                }
+                let next = s
+                next.stale_epoch = s.epoch
+                next.epoch = s.epoch + 1u8
+                .Some(next)
+            }
+            .TryStaleEpochCommit | .TryBadParentCommit => {
+                if s.pending_tail_uncommitted || s.pending_seen_ahead_of_head {
+                    return .None
+                }
+                .Some(s)
+            }
+            .SimulateCrashBeforeSeen => {
+                if s.head_seq >= m.max_seq || s.pending_tail_uncommitted || s.pending_seen_ahead_of_head {
+                    return .None
+                }
+                let next = s
+                next.pending_tail_uncommitted = true
+                .Some(next)
+            }
+            .SimulateCrashAfterSeen => {
+                if s.head_seq >= m.max_seq || s.pending_tail_uncommitted || s.pending_seen_ahead_of_head {
+                    return .None
+                }
+                let next = s
+                next.pending_seen_ahead_of_head = true
+                .Some(next)
+            }
+            .Reconcile => {
+                if !s.pending_tail_uncommitted && !s.pending_seen_ahead_of_head {
+                    return .None
+                }
+                let next = s
+                if s.pending_seen_ahead_of_head {
+                    next.head_seq = s.head_seq + 1u8
+                }
+                next.pending_tail_uncommitted = false
+                next.pending_seen_ahead_of_head = false
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(m: StoreCommitModel, s: StoreCommitState, mut broken: Vec<verify.FailureId>) {
+        if s.head_seq > m.max_seq || s.epoch == 0u8 {
+            broken.push(verify.FailureId.invariant("store_bounds", .Custom("invalid_store_state")))
+        }
+        if s.pending_tail_uncommitted && s.pending_seen_ahead_of_head {
+            broken.push(verify.FailureId.invariant("crash_mutex", .Custom("impossible_dual_crash_state")))
+        }
+    }
+}
+
+impl verify.Named<StoreCommitAction> for StoreCommitModel {
+    fn action_name(_m: StoreCommitModel, a: StoreCommitAction) -> str {
+        match a {
+            .CommitNext => "CommitNext"
+            .RetryCommit { seq } => "RetryCommit(${seq})"
+            .BumpEpoch => "BumpEpoch"
+            .TryStaleEpochCommit => "TryStaleEpochCommit"
+            .TryBadParentCommit => "TryBadParentCommit"
+            .SimulateCrashBeforeSeen => "SimulateCrashBeforeSeen"
+            .SimulateCrashAfterSeen => "SimulateCrashAfterSeen"
+            .Reconcile => "Reconcile"
+        }
+    }
+}

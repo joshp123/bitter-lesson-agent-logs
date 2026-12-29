@@ -1,0 +1,217 @@
+/// Works out where a match can be from where certain words are.
+///
+/// A word search over a whole file is far cheaper than one with a pattern. When every match has to
+/// contain one of the words, not far from its start, only the places around the words are left.
+namespace goregexp
+
+/// Where matches are, given where the words are.
+pub struct Near {
+    /// A match starts at most this many characters before the word it contains.
+    pub back: u64
+    /// Matches at the word itself whenever the whole pattern matches around it. Cheap to try first.
+    pub from_word: Option<Regexp>
+}
+
+/// One way through the pattern so far.
+priv struct Way {
+    /// The most characters there can be before `text`.
+    before: u64
+    /// The lowercase characters it certainly ends with.
+    text: str
+}
+
+priv struct Walk {
+    words: view Vec<str>
+    /// How far from the start a word was found on the ways that have one.
+    found: Vec<u64>
+}
+
+priv const MAX_WAYS: u64 = 128
+
+/// How to find matches from the places of `words`, which must be lowercase ASCII and are looked for
+/// in any case. Nothing when a match may lack them or have them anywhere.
+///
+/// The Kelvin sign and the long s equal `k` and `s` in some patterns. Text with one of them has to
+/// be searched the slow way.
+pub fn Regexp.near(r: Regexp, words: Vec<str>) -> Option<Near> {
+    let offsets = word_offsets(r.root, words) ?? return .None
+    let back: u64 = 0
+    for o in offsets { back = std.num.max(back, o) }
+    let from_word: Option<Regexp> = .None
+    if back > 0 {
+        let rest = without_lead(r.root)
+        let direct = false
+        if word_offsets(rest, words) is .Some(offsets) {
+            direct = true
+            for o in offsets { if o != 0 { direct = false } }
+        }
+        if direct { from_word = (try Regexp.of(move rest, r.source, r.groups)).ok() }
+    }
+    .Some(Near { back, from_word })
+}
+
+/// How far from the start of a match each way through `node` has one of `words`, or nothing when
+/// some way has none or has no limit before it.
+priv fn word_offsets(node: Node, words: Vec<str>) -> Option<Vec<u64>> {
+    let w = Walk { words, found: [] }
+    let left = w.follow(node, [Way { before: 0, text: "" }]) ?? return .None
+    if left.is_empty() { .Some(w.found.clone()) } else { .None }
+}
+
+/// `node` without what it may skip at its start.
+priv fn without_lead(node: Node) -> Node {
+    match node {
+        .Cat { parts } => {
+            let at: u64 = 0
+            while at < parts.len() {
+                if parts[at] is .Repeat { min, .. } && min == 0 { at += 1 } else { break }
+            }
+            let rest: Vec<Node> = []
+            for i in at..parts.len() { rest.push(if i == at { without_lead(parts[i]) } else { parts[i].clone() }) }
+            Node.Cat { parts: move rest }
+        },
+        .Alt { arms } => {
+            let rest: Vec<Node> = []
+            for arm in arms { rest.push(without_lead(arm)) }
+            Node.Alt { arms: move rest }
+        },
+        .Group { index, body } => Node.Group { index, body: without_lead(body) },
+        _ => node.clone(),
+    }
+}
+
+/// Extend every way by `node`. Ways that got to a word are dropped. Nothing when a way has no limit.
+priv fn Walk.follow(mut w: Walk, node: Node, move ways: Vec<Way>) -> Option<Vec<Way>> {
+    if ways.is_empty() { return .Some([]) }
+    match node {
+        .Empty | .Assert { .. } => .Some(move ways),
+        .One { set } => {
+            let some = letters(set)
+            if some.is_empty() || ways.len() * some.len() > MAX_WAYS { return .Some(blur(ways, 1)) }
+            let out: Vec<Way> = []
+            for way in ways { for c in some { w.extend(way, c, mut out) } }
+            .Some(move out)
+        },
+        .Group { body, .. } => w.follow(body, move ways),
+        .Cat { parts } => {
+            let at = move ways
+            for part in parts { at = w.follow(part, move at) ?? return .None }
+            .Some(move at)
+        },
+        .Alt { arms } => {
+            let out: Vec<Way> = []
+            for arm in arms { join(mut out, w.follow(arm, ways.clone()) ?? return .None) }
+            .Some(move out)
+        },
+        .Repeat { body, min, max, .. } => {
+            let at = move ways
+            for _ in 0..min { at = w.follow(body, move at) ?? return .None }
+            if at.is_empty() || max == min { return .Some(move at) }
+            if max == ENDLESS { return .None }
+            let out = at.clone()
+            if max == min + 1 { join(mut out, w.follow(body, move at) ?? return .None) } else {
+                let one = most_chars(body) ?? return .None
+                join(mut out, blur(at, one * (max - min).to_u64()))
+            }
+            .Some(move out)
+        },
+    }
+}
+
+priv fn Walk.extend(mut w: Walk, way: Way, c: u8, mut out: Vec<Way>) {
+    let text = way.text.clone()
+    text.push_byte(c)
+    let hit: Option<u64> = .None
+    for i in 0..w.words.len() {
+        let word = w.words[i]
+        if text.ends_with(word) { hit = .Some(std.num.max(hit ?? 0, way.before + text.len() - word.len())) }
+    }
+    if hit is .Some(at) { w.found.push(at) } else { out.push(Way { before: way.before, text: move text }) }
+}
+
+/// The ways after `count` more characters that could be anything.
+priv fn blur(ways: Vec<Way>, count: u64) -> Vec<Way> {
+    let before: u64 = 0
+    for way in ways { before = std.num.max(before, way.before + way.text.len() + count) }
+    [Way { before, text: "" }]
+}
+
+priv fn join(mut out: Vec<Way>, move more: Vec<Way>) {
+    for way in move more {
+        let known = false
+        for i in 0..out.len() {
+            if out[i].text == way.text {
+                out[i].before = std.num.max(out[i].before, way.before)
+                known = true
+            }
+        }
+        if !known { out.push(move way) }
+    }
+    if out.len() > MAX_WAYS { out = blur(out, 0) }
+}
+
+/// The lowercase ASCII characters a small set stands for, or none when it holds more than a few.
+priv fn letters(set: Vec<Range>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for r in set {
+        if r.lo == r.hi && (r.lo == 0x212a || r.lo == 0x17f) { continue }
+        if r.hi > 127 || r.hi - r.lo > 8 { return [] }
+        for c in r.lo..r.hi + 1 {
+            let low = if c >= 'A' && c <= 'Z' { (c + 32).to_u8() } else { c.to_u8() }
+            if !out.contains(low) { out.push(low) }
+        }
+    }
+    if out.len() > 4 { [] } else { move out }
+}
+
+/// The most characters `node` can match, or nothing when there is no limit.
+priv fn most_chars(node: Node) -> Option<u64> {
+    match node {
+        .Empty | .Assert { .. } => .Some(0),
+        .One { .. } => .Some(1),
+        .Group { body, .. } => most_chars(body),
+        .Cat { parts } => {
+            let sum: u64 = 0
+            for part in parts { sum += most_chars(part) ?? return .None }
+            .Some(sum)
+        },
+        .Alt { arms } => {
+            let most: u64 = 0
+            for arm in arms { most = std.num.max(most, most_chars(arm) ?? return .None) }
+            .Some(most)
+        },
+        .Repeat { body, max, .. } => {
+            if max == ENDLESS { return .None }
+            .Some((most_chars(body) ?? return .None) * max.to_u64())
+        },
+    }
+}
+
+/// Every match of a pattern near its words, like `find_all`. `places` are where the words start, in
+/// order. `rest` holds a cache for `near.from_word`, if there is one.
+pub fn Regexp.find_near(
+    r: Regexp, near: Near, mut c: Cache, mut rest: Vec<Cache>, text: [u8], places: [u32],
+) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    for p in places {
+        let place = p.to_u64()
+        if place < from { continue }
+        if near.from_word is .Some(tail) && !tail.matches_at(mut rest[0], text, place) { continue }
+        while place >= from {
+            let low = place
+            let left = near.back
+            while left > 0 && low > from {
+                low -= 1
+                while low > from && text[low] >= 0x80 && text[low] < 0xc0 { low -= 1 }
+                left -= 1
+            }
+            let .Some(found) = r.find_in(mut c, text, low, place) else {
+                from = place + 1
+                break
+            }
+            from = push_match(mut out, text, from, found)
+        }
+    }
+    out
+}

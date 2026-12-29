@@ -1,0 +1,39 @@
+namespace bitter_logs
+
+// Canonical package error model following Blood style conventions:
+// flat @derive(Copy, Eq, Show) kind enum + structured Error with message.
+
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    InvalidConfig,
+    UnsupportedRequiredFeatures,
+    Io,
+    Protocol,
+    Remote,
+    FencedEpoch,
+    ParentMismatch,
+    SequenceMismatch,
+    MissingReferencedPack,
+    CorruptHead,
+    CorruptPack,
+    BadChecksum,
+    ChunkMismatch,
+    FileDigestMismatch,
+    BrokenManifestChain,
+    UnsafeRelativePath,
+    NotFound,
+    Compress,
+    Decompress,
+    Sqlite,
+    Projection,
+}
+
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: ErrorKind
+    pub message: str
+}
+
+pub fn error(kind: ErrorKind, message: str) -> Error {
+    Error { kind: kind, message: message.clone() }
+}

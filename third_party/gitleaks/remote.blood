@@ -1,0 +1,213 @@
+/// Links to findings on the site that hosts a repository.
+namespace gitleaks
+
+@derive(Copy, Eq)
+pub enum Platform { Unknown, None, GitHub, GitLab, AzureDevOps, Gitea, Bitbucket }
+
+pub struct Remote {
+    pub platform: Platform
+    pub url: str
+}
+
+pub fn Platform.parse(name: str) -> Option<Platform> {
+    match std.text.lower(name) {
+        "" | "unknown" => .Some(.Unknown),
+        "none" => .Some(.None),
+        "github" => .Some(.GitHub),
+        "gitlab" => .Some(.GitLab),
+        "azuredevops" => .Some(.AzureDevOps),
+        "gitea" => .Some(.Gitea),
+        "bitbucket" => .Some(.Bitbucket),
+        _ => .None,
+    }
+}
+
+priv fn Platform.name(p: Platform) -> str {
+    match p {
+        .Unknown => "unknown",
+        .None => "none",
+        .GitHub => "github",
+        .GitLab => "gitlab",
+        .AzureDevOps => "azuredevops",
+        .Gitea => "gitea",
+        .Bitbucket => "bitbucket",
+    }
+}
+
+/// Where the repository at `source` comes from.
+pub fn find_remote(source: [u8], wanted: Platform, mut logs: Logs) -> Remote needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if wanted == .None { return Remote { platform: .None, url: "" } }
+    let out = std.bytes.Bytes.new()
+    let run = run_git(["ls-remote", "--quiet", "--get-url"], goregexp.lossy(source), 0, mut out)
+    let problem = run.problem.clone()
+    if problem.is_empty() && run.code != 0 { problem = "command failed (${run.code}): exit status ${run.code}, stderr: ${run.errors.trim()}" }
+    let site = Site { url: "", host: "" }
+    if problem.is_empty() {
+        let url = std.text.from_utf8_lossy(trim_space(out.view_of()))
+        if ssh_url(url) is .Some(better) { url = better }
+        if url.ends_with(".git") { url = url[0..url.len() - 4].clone() }
+        try { site = parse_url(url)? } catch {
+            BadUrl { message } => problem = "unable to parse remote URL: parse ${quoted(std.bytes.of_str(url))}: $message",
+        }
+    }
+    if problem.contains("No remote configured") {
+        logs.say(.Debug, "skipping finding links: repository has no configured remote.", [])
+        return Remote { platform: .None, url: "" }
+    }
+    if !problem.is_empty() {
+        logs.say(.Error, "skipping finding links: unable to parse remote URL", [("error", Field.Text { text: problem })])
+        return Remote { platform: wanted, url: "" }
+    }
+    if wanted != .Unknown { return Remote { platform: wanted, url: site.url } }
+    let platform: Platform = match std.text.lower(site.host) {
+        "github.com" => .GitHub,
+        "gitlab.com" => .GitLab,
+        "dev.azure.com" | "visualstudio.com" => .AzureDevOps,
+        "gitea.com" | "code.forgejo.org" | "codeberg.org" => .Gitea,
+        "bitbucket.org" => .Bitbucket,
+        _ => .Unknown,
+    }
+    let host = ("host", Field.Text { text: site.host.clone() })
+    if platform == .Unknown { logs.say(.Info, "Unknown SCM platform. Use --platform to include links in findings.", [host]) } else {
+        logs.say(.Debug, "SCM platform parsed from host", [host, ("platform", Field.Text { text: platform.name() })])
+    }
+    Remote { platform, url: site.url }
+}
+
+/// The web address for the likes of `git@github.com:owner/name.git`.
+priv fn ssh_url(url: str) -> Option<str> {
+    let regex = try { compile(r#"^git@([a-zA-Z0-9.-]+):(?:\d{1,5}/)?([\w/.-]+?)(?:\.git)?$"#)? } catch { BadConfig { .. } => return .None }
+    let cache = goregexp.Cache.new(regex)
+    let text = std.bytes.of_str(url)
+    let groups = regex.groups_in(mut cache, text)
+    if groups.len() < 3 { return .None }
+    let (a, b) = groups[1] ?? return .None
+    let (c, e) = groups[2] ?? return .None
+    .Some("https://${url[a..b]}/${url[c..e]}")
+}
+
+priv struct Site { url: str, host: str }
+
+priv struct BadUrl { message: str }
+
+/// Check the `%41` at `at`. A host may only have some of them.
+priv fn check_escape(text: [u8], at: u64, host: bool) fails { BadUrl } {
+    let ok = at + 2 < text.len() && digit_of(text[at + 1]) < 16 && digit_of(text[at + 2]) < 16
+    if ok && host && text[at + 1] < '8' && text[at..at + 3] != b"%25" { ok = false }
+    if !ok { fail BadUrl { message: "invalid URL escape ${quoted(text[at..std.num.min(at + 3, text.len())])}" } }
+}
+
+/// The parts of Go's `url.Parse` that matter here. The result has no user in it.
+priv fn parse_url(url: str) -> Site fails { BadUrl } {
+    let b = std.bytes.of_str(url)
+    for c in b { if c < 32 || c == 127 { fail BadUrl { message: "net/url: invalid control character in URL" } } }
+    let scheme = ""
+    let rest: [u8] = b
+    let colon: u64 = 0
+    while colon < b.len() && (is_word(b[colon]) || (colon > 0 && (b[colon] == '+' || b[colon] == '-' || b[colon] == '.'))) { colon += 1 }
+    if colon < b.len() && b[colon] == ':' && (colon == 0 || b[0] > '9') {
+        if colon == 0 { fail BadUrl { message: "missing protocol scheme" } }
+        scheme = std.text.lower(url[0..colon])
+        rest = b[colon + 1..b.len()]
+    }
+    let end = std.num.min(std.bytes.find_byte(rest, 0, rest.len(), '#'), std.bytes.find_byte(rest, 0, rest.len(), '?'))
+    let tail = goregexp.lossy(rest[end..rest.len()])
+    rest = rest[0..end]
+    if rest.is_empty() || rest[0] != '/' {
+        if !scheme.is_empty() { return Site { url: "$scheme:${goregexp.lossy(rest)}$tail", host: "" } }
+        let slash = std.bytes.find_byte(rest, 0, rest.len(), '/')
+        if std.bytes.find_byte(rest, 0, slash, ':') < slash { fail BadUrl { message: "first path segment in URL cannot contain colon" } }
+    }
+    let start = if scheme.is_empty() { "" } else { "$scheme:" }
+    let host = ""
+    if rest.len() >= 2 && rest[0] == '/' && rest[1] == '/' {
+        let slash = std.bytes.find_byte(rest, 2, rest.len(), '/')
+        let from: u64 = 2
+        for i in 2..slash { if rest[i] == '@' { from = i + 1 } }
+        let name: [u8] = rest[from..slash]
+        host = goregexp.lossy(name)
+        for i in 0..name.len() {
+            if name[i] == '%' { check_escape(name, i, true)? } else if name[i] < 128 && !is_word(name[i]) && !std.bytes.of_str("-_.~!$&'()*+,;=:[]<>\"").contains(name[i]) {
+                fail BadUrl { message: "invalid character ${quoted(name[i..i + 1])} in host name" }
+            }
+        }
+        rest = rest[slash..rest.len()]
+        start = "$start//$host"
+        let mark = std.bytes.of_str(host)
+        let port = mark.len()
+        while port > 0 && mark[port - 1] >= '0' && mark[port - 1] <= '9' { port -= 1 }
+        if port > 0 && mark[port - 1] == ':' { host = host[0..port - 1].clone() } else if mark.contains(':') && !host.contains("[") {
+            let at = std.bytes.find_byte(mark, 0, mark.len(), ':')
+            fail BadUrl { message: "invalid port ${quoted(mark[at..mark.len()])} after host" }
+        }
+        if host.starts_with("[") && host.ends_with("]") { host = host[1..host.len() - 1].clone() }
+    }
+    // A path with odd characters is written anew.
+    let odd = false
+    let plain: Vec<u8> = []
+    let i: u64 = 0
+    while i < rest.len() {
+        if rest[i] == '%' {
+            check_escape(rest, i, false)?
+            plain.push((digit_of(rest[i + 1]) << 4) | digit_of(rest[i + 2]))
+            i += 3
+            continue
+        }
+        if !is_word(rest[i]) && !std.bytes.of_str("-_.~/:@&=+$,;!'()*[]").contains(rest[i]) { odd = true }
+        plain.push(rest[i])
+        i += 1
+    }
+    let path = std.bytes.Bytes.new()
+    if odd {
+        for c in plain {
+            if is_word(c) || std.bytes.of_str("-_.~/:@&=+$,;").contains(c) { path.push_byte(c) } else {
+                path.push_byte('%')
+                for d in [c >> 4, c & 15] { path.push_byte(if d < 10 { '0' + d } else { 'A' + d - 10 }) }
+            }
+        }
+    } else { path.push_bytes(rest) }
+    Site { url: "$start${std.text.from_utf8_lossy(path.view_of())}$tail", host }
+}
+
+fn is_word(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') }
+
+/// The link to a finding, or nothing when there is none.
+fn Remote.link(r: Remote, f: Finding) -> Vec<u8> {
+    if r.platform == .Unknown || r.platform == .None || f.commit.is_empty() { return [] }
+    let cut = std.bytes.find_byte(f.file, 0, f.file.len(), '!')
+    let path: Vec<u8> = []
+    for b in f.file[0..cut] { if b == ' ' { path.push_str("%20") } else if b == '%' { path.push_str("%25") } else { path.push(b) } }
+    let out = std.bytes.of_str(match r.platform {
+        .GitHub | .GitLab => "${r.url}/blob/${f.commit}/",
+        .AzureDevOps => "${r.url}/commit/${f.commit}?path=/",
+        .Gitea => "${r.url}/src/commit/${f.commit}/",
+        _ => "${r.url}/src/${f.commit}/",
+    })
+    out.push_bytes(path)
+    // What is in an archive has no lines to link to.
+    if cut < f.file.len() { return out }
+    let low = lower_bytes(path)
+    let rendered = ends(low, b".ipynb") || ends(low, b".md")
+    let from = f.start_line
+    let to = f.end_line
+    let (mark, dash) = match r.platform {
+        .GitHub => {
+            if rendered { out.push_str("?plain=1") }
+            ("#L", "-L")
+        },
+        .Gitea => {
+            if rendered { out.push_str("?display=source") }
+            ("#L", "-L")
+        },
+        .GitLab => ("#L", "-"),
+        .AzureDevOps => ("&line=", "&lineEnd="),
+        _ => ("#lines-", ":"),
+    }
+    if from != 0 { out.push_str("$mark$from") }
+    if to != from { out.push_str("$dash$to") }
+    if r.platform == .AzureDevOps { out.push_str("&lineStartColumn=1&lineEndColumn=10000000&type=2&lineStyle=plain&_a=files") }
+    out
+}
+
+/// Whether the last extension in `path` is this one.
+priv fn ends(path: [u8], extension: [u8]) -> bool { path.len() >= extension.len() && path[path.len() - extension.len()..path.len()] == extension }

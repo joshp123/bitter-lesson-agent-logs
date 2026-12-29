@@ -1,0 +1,739 @@
+/// The certificates of report templates: what Sprig's `genCA` and its relatives make, and the reader of Go's `crypto/x509`.
+namespace gitleaks
+
+/// A certificate and its key, as text.
+struct GoCertificate { cert: Vec<u8>, key: Vec<u8> }
+
+priv fn bad_cert(move message: str) -> BadTemplate { BadTemplate { message } }
+
+// What `cryptobyte` does: a reader that only knows whether something went well.
+
+/// What is left of some DER.
+@derive(Copy)
+priv struct DerPart { at: u64, end: u64 }
+
+priv struct DerItem { tag: u8, whole: DerPart, body: DerPart }
+
+priv fn DerPart.is_empty(p: DerPart) -> bool { p.at == p.end }
+
+priv fn DerPart.bytes(p: DerPart, b: [u8]) -> [u8] from { b } { b[p.at..p.end] }
+
+priv fn DerPart.has(p: DerPart, b: [u8], tag: u8) -> bool { p.at < p.end && b[p.at] == tag }
+
+/// Read whatever comes next.
+priv fn DerPart.any(mut p: DerPart, b: [u8]) -> Option<DerItem> {
+    if p.end - p.at < 2 { return .None }
+    let (tag, len, head) = (b[p.at], b[p.at + 1].to_u64(), 2u64)
+    if tag & 0x1f == 0x1f { return .None }
+    if len >= 0x80 {
+        let count = len & 0x7f
+        if count == 0 || count > 4 || p.end - p.at < 2 + count { return .None }
+        len = 0
+        for i in 0..count { len = len << 8 | b[p.at + 2 + i].to_u64() }
+        if len < 0x80 || len >> ((count - 1) * 8).to_u32() == 0 { return .None }
+        head = 2 + count
+        if head + len > 0xffff_ffff { return .None }
+    }
+    if p.end - p.at < head + len { return .None }
+    let start = p.at
+    p.at = start + head + len
+    .Some(DerItem { tag, whole: DerPart { at: start, end: p.at }, body: DerPart { at: start + head, end: p.at } })
+}
+
+/// Read something that must have a tag, and give what is in it.
+priv fn DerPart.take(mut p: DerPart, b: [u8], tag: u8) -> Option<DerPart> { if p.any(b) is .Some(item) && item.tag == tag { .Some(item.body) } else { .None } }
+
+/// The same for something that can be missing.
+priv fn DerPart.maybe(mut p: DerPart, b: [u8], tag: u8) -> Option<Option<DerPart>> {
+    if !p.has(b, tag) { return .Some(.None) }
+    if p.take(b, tag) is .Some(body) { .Some(.Some(body)) } else { .None }
+}
+
+priv fn DerPart.integer(mut p: DerPart, b: [u8], tag: u8) -> Option<[u8]> from { b } {
+    let .Some(part) = p.take(b, tag) else { return .None }
+    let n = part.bytes(b)
+    if n.is_empty() || (n.len() > 1 && ((n[0] == 0 && n[1] < 0x80) || (n[0] == 0xff && n[1] >= 0x80))) { return .None }
+    .Some(n)
+}
+
+priv fn DerPart.small(mut p: DerPart, b: [u8], tag: u8) -> Option<i64> {
+    if p.integer(b, tag) is .Some(n) && n.len() <= 8 { .Some(signed_int(n)) } else { .None }
+}
+
+priv fn DerPart.yes_no(mut p: DerPart, b: [u8]) -> Option<bool> {
+    let .Some(part) = p.take(b, 1) else { return .None }
+    if part.end - part.at != 1 { return .None }
+    match b[part.at] { 0 => .Some(false), 0xff => .Some(true), _ => .None }
+}
+
+priv fn DerPart.oid(mut p: DerPart, b: [u8]) -> Option<[u8]> from { b } {
+    let .Some(part) = p.take(b, 6) else { return .None }
+    let id = part.bytes(b)
+    if id.is_empty() || id[id.len() - 1] >= 0x80 { return .None }
+    let (n, count): (u64, u64) = (0, 0)
+    for x in id {
+        if count == 5 || n >= 1 << 24 || (count == 0 && x == 0x80) { return .None }
+        n = n << 7 | (x & 0x7f).to_u64()
+        count += 1
+        if x < 0x80 {
+            n = 0
+            count = 0
+        }
+    }
+    .Some(id)
+}
+
+/// The bytes of a bit string and how many bits at the end don't count.
+priv fn DerPart.bits(mut p: DerPart, b: [u8]) -> Option<([u8], u8)> from { b } {
+    let .Some(part) = p.take(b, 3) else { return .None }
+    let all = part.bytes(b)
+    if all.is_empty() || all[0] > 7 { return .None }
+    if if all.len() == 1 { all[0] != 0 } else { all[all.len() - 1] & ((1u8 << all[0]) - 1) != 0 } { return .None }
+    .Some((all[1..all.len()], all[0]))
+}
+
+/// Move bits to the end, so that the ones that don't count come first.
+priv fn right_aligned(b: [u8], spare: u8) -> Vec<u8> {
+    if spare == 0 || b.is_empty() { return b.to_vec() }
+    [(if i == 0 { 0u8 } else { b[i - 1] << (8 - spare) }) | b[i] >> spare for i in 0..b.len()]
+}
+
+// The parts of a certificate.
+
+/// What signing with a certificate needs from it.
+priv struct ParentCertificate {
+    subject: Vec<u8>
+    key_id: Vec<u8>
+    /// The public key as it is written in certificates, or nothing when Go doesn't know its kind.
+    key: Option<Vec<u8>>
+}
+
+priv struct Extension { id: Vec<u8>, critical: bool, value: Vec<u8> }
+
+priv fn only_ascii(text: [u8]) -> bool {
+    for b in text { if b >= 128 { return false } }
+    true
+}
+
+priv fn is_utf8(text: [u8]) -> bool {
+    let at: u64 = 0
+    while at < text.len() {
+        let len = goregexp.valid_len(text, at)
+        if len == 0 { return false }
+        at += len
+    }
+    true
+}
+
+priv fn is_printable(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || (b >= '\'' && b <= ')') || (b >= '+' && b <= '/') || b == ' ' || b == ':' || b == '=' || b == '?'
+}
+
+/// Why a text in a name is wrong.
+priv fn string_flaw(tag: u8, text: [u8]) -> Option<str> {
+    match tag {
+        20 => .None,
+        19 => {
+            for b in text { if !is_printable(b) && b != '*' && b != '&' { return .Some("invalid PrintableString") } }
+            .None
+        },
+        12 => if is_utf8(text) { .None } else { .Some("invalid UTF-8 string") },
+        30 => if text.len() % 2 == 0 { .None } else { .Some("invalid BMPString") },
+        22 => if only_ascii(text) { .None } else { .Some("invalid IA5String") },
+        18 => {
+            for b in text { if (b < '0' || b > '9') && b != ' ' { return .Some("invalid NumericString") } }
+            .None
+        },
+        _ => .Some("unsupported string type: $tag"),
+    }
+}
+
+priv fn check_der_name(b: [u8], whole: DerPart) fails { BadTemplate } {
+    let given = whole
+    let .Some(name) = given.take(b, 0x30) else { fail bad_cert("x509: invalid RDNSequence") }
+    while !name.is_empty() {
+        let .Some(set) = name.take(b, 0x31) else { fail bad_cert("x509: invalid RDNSequence") }
+        while !set.is_empty() {
+            let .Some(pair) = set.take(b, 0x30) else { fail bad_cert("x509: invalid RDNSequence: invalid attribute") }
+            if pair.oid(b).is_none() { fail bad_cert("x509: invalid RDNSequence: invalid attribute type") }
+            let .Some(value) = pair.any(b) else { fail bad_cert("x509: invalid RDNSequence: invalid attribute value") }
+            if string_flaw(value.tag, value.body.bytes(b)) is .Some(what) { fail bad_cert("x509: invalid RDNSequence: invalid attribute value: $what") }
+        }
+    }
+}
+
+/// The name of an algorithm, and its parameters as they are written.
+priv fn read_algorithm(b: [u8], given: DerPart) -> ([u8], [u8]) from { b } fails { BadTemplate } {
+    let part = given
+    let .Some(id) = part.oid(b) else { fail bad_cert("x509: malformed OID") }
+    if part.is_empty() { return (id, b[0..0]) }
+    let .Some(params) = part.any(b) else { fail bad_cert("x509: malformed parameters") }
+    (id, params.whole.bytes(b))
+}
+
+/// Whether a time has the form of a certificate, with a year of so many digits.
+priv fn is_der_time(text: [u8], year_digits: u64, with_seconds: bool) -> bool {
+    let digits = year_digits + (if with_seconds { 10 } else { 8 })
+    if text.len() < digits + 1 { return false }
+    for i in 0..digits { if text[i] < '0' || text[i] > '9' { return false } }
+    let year: i64 = 0
+    for i in 0..year_digits { year = year * 10 + (text[i] - '0').to_i64() }
+    if year_digits == 2 { year += if year >= 69 { 1900 } else { 2000 } }
+    let two = [((text[year_digits + 2 * i] - '0') * 10 + (text[year_digits + 2 * i + 1] - '0')).to_i64() for i in 0..(digits - year_digits) / 2]
+    if two[0] < 1 || two[0] > 12 || two[1] < 1 || two[1] > days_in_month(two[0], year) || two[2] > 23 || two[3] > 59 || (with_seconds && two[4] > 59) { return false }
+    let zone = text[digits..text.len()]
+    if zone == b"Z" { return true }
+    if zone.len() != 5 || (zone[0] != '+' && zone[0] != '-') { return false }
+    for i in 1..5 { if zone[i] < '0' || zone[i] > '9' { return false } }
+    let (hours, minutes) = ((zone[1] - '0') * 10 + (zone[2] - '0'), (zone[3] - '0') * 10 + (zone[4] - '0'))
+    // Go writes the time again and compares, so that no time at all has to be a `Z`.
+    hours <= 24 && minutes < 60 && hours + minutes > 0
+}
+
+priv fn check_der_time(b: [u8], mut p: DerPart) fails { BadTemplate } {
+    if p.has(b, 23) {
+        if p.take(b, 23) is .Some(text) && (is_der_time(text.bytes(b), 2, true) || is_der_time(text.bytes(b), 2, false)) { return }
+        fail bad_cert("x509: malformed UTCTime")
+    }
+    if p.has(b, 24) {
+        if p.take(b, 24) is .Some(text) && is_der_time(text.bytes(b), 4, true) { return }
+        fail bad_cert("x509: malformed GeneralizedTime")
+    }
+    fail bad_cert("x509: unsupported time format")
+}
+
+/// How certificates write a public key.
+priv fn public_info(algorithm: [u8], bits: [u8]) -> Vec<u8> {
+    let content: Vec<u8> = [0]
+    content.push_bytes(bits)
+    der_all(0x30, [algorithm.to_vec(), der(3, content)])
+}
+
+priv fn rsa_info(n: std.bigint.BigInt, e: std.bigint.BigInt) -> (Vec<u8>, Vec<u8>) { (der_all(0x30, [der(6, OID_RSA), der(5, [])]), der_all(0x30, [der_big(n), der_big(e)])) }
+
+/// Read a public key of a known kind.
+priv fn read_public(b: [u8], id: [u8], params: [u8], bits: [u8]) -> Option<Vec<u8>> fails { BadTemplate } {
+    let all = DerPart { at: 0, end: bits.len() }
+    if id == OID_RSA {
+        if params != [5u8, 0] { fail bad_cert("x509: RSA key missing NULL parameters") }
+        let .Some(both) = all.take(bits, 0x30) else { fail bad_cert("x509: invalid RSA public key") }
+        let .Some(n) = both.integer(bits, 2) else { fail bad_cert("x509: invalid RSA modulus") }
+        let .Some(e) = both.small(bits, 2) else { fail bad_cert("x509: invalid RSA public exponent") }
+        if n[0] >= 0x80 || big_of(n).is_zero() { fail bad_cert("x509: RSA modulus is not a positive number") }
+        if e <= 0 { fail bad_cert("x509: RSA public exponent is not a positive number") }
+        let (algorithm, body) = rsa_info(big_of(n), std.bigint.BigInt.from_i64(e))
+        return .Some(public_info(algorithm, body))
+    }
+    if id == OID_EC {
+        let part = DerPart { at: 0, end: params.len() }
+        let .Some(name) = part.oid(params) else { fail bad_cert("x509: invalid ECDSA parameters") }
+        let .Some(curve) = curve_named(name) else { fail bad_cert("x509: unsupported elliptic curve") }
+        let c = go_curve(curve)
+        if bits.len() != 1 + 2 * c.size || bits[0] != 4 || !c.holds(big_of(bits[1..1 + c.size]), big_of(bits[1 + c.size..bits.len()])) { fail bad_cert("x509: failed to unmarshal elliptic curve point") }
+        return .Some(public_info(der_all(0x30, [der(6, OID_EC), der(6, name)]), bits))
+    }
+    if id == OID_ED25519 {
+        if !params.is_empty() { fail bad_cert("x509: Ed25519 key encoded with illegal parameters") }
+        if bits.len() != 32 { fail bad_cert("x509: wrong Ed25519 public key size") }
+        return .Some(public_info(der(0x30, der(6, OID_ED25519)), bits))
+    }
+    if id != OID_DSA { return .None }
+    let .Some(y) = all.integer(bits, 2) else { fail bad_cert("x509: invalid DSA public key") }
+    let given = DerPart { at: 0, end: params.len() }
+    let good = y[0] < 0x80 && !big_of(y).is_zero()
+    let .Some(three) = given.take(params, 0x30) else { fail bad_cert("x509: invalid DSA parameters") }
+    for _ in 0..3 {
+        let .Some(n) = three.integer(params, 2) else { fail bad_cert("x509: invalid DSA parameters") }
+        if n[0] >= 0x80 || big_of(n).is_zero() { good = false }
+    }
+    if !good { fail bad_cert("x509: zero or negative DSA parameter") }
+    // No key can sign for this one.
+    .Some([])
+}
+
+/// Go's `domainNameValid`.
+priv fn is_domain(text: [u8], constraint: bool) -> bool {
+    if text.is_empty() { return true }
+    if text[text.len() - 1] == '.' { return false }
+    let start: u64 = if constraint && text[0] == '.' { 1 } else { 0 }
+    for i in start..text.len() { if text[i] < 33 || text[i] > 126 || (text[i] == '.' && (i == start || text[i - 1] == '.')) { return false } }
+    true
+}
+
+/// Go's `parseRFC2821Mailbox`.
+priv fn is_mailbox(text: [u8]) -> bool {
+    if text.is_empty() { return false }
+    let at: u64 = 0
+    if text[0] == '"' {
+        at = 1
+        while true {
+            if at == text.len() { return false }
+            let c = text[at]
+            at += 1
+            if c == '"' { break }
+            if c == '\\' {
+                if at == text.len() || text[at] == 0 || text[at] == 10 || text[at] == 13 || text[at] > 127 { return false }
+                at += 1
+            } else if c == 0 || c == 9 || c == 10 || c == 13 || c == 34 || c == 92 || c > 127 { return false }
+        }
+    } else {
+        let local: Vec<u8> = []
+        while at < text.len() {
+            if text[at] == '\\' {
+                at += 1
+                if at == text.len() { return false }
+            } else if !((text[at] | 32) >= 'a' && (text[at] | 32) <= 'z') && !(text[at] >= '0' && text[at] <= '9') && !std.bytes.of_str("!#$$%&'*+-/=?^_`{|}~.").contains(text[at]) { break }
+            local.push(text[at])
+            at += 1
+        }
+        if local.is_empty() || local[0] == '.' || local[local.len() - 1] == '.' || index_of(local, b"..").is_some() { return false }
+    }
+    if at >= text.len() || text[at] != '@' { return false }
+    is_domain(text[at + 1..text.len()], false)
+}
+
+/// The bytes of an address, four of them if that is enough, like `net.ParseIP` and `To4`.
+fn read_address(text: [u8]) -> Option<Vec<u8>> {
+    let kind: u8 = 0
+    for b in text {
+        if b == '.' || b == ':' || b == '%' {
+            kind = b
+            break
+        }
+    }
+    if kind == '.' { return if four_problem(text, 0, text.len()).is_none() { .Some(four_bytes(text)) } else { .None } }
+    if kind != ':' || first_of(text, '%').is_some() || address_problem(text).is_some() { return .None }
+    let gap = index_of(text, b"::")
+    let front = address_groups(text[0..gap ?? text.len()])
+    if gap is .Some(i) {
+        let back = address_groups(text[i + 2..text.len()])
+        while front.len() + back.len() < 16 { front.push(0) }
+        front.push_bytes(back)
+    }
+    if front[0..12] == [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff] { .Some(front[12..16].to_vec()) } else { .Some(front) }
+}
+
+priv fn four_bytes(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0]
+    for b in text { if b == '.' { out.push(0) } else { out[out.len() - 1] = out[out.len() - 1] * 10 + (b - '0') } }
+    out
+}
+
+priv fn address_groups(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if text.is_empty() { return out }
+    for group in go_split(text, b":", -1) {
+        if group.contains('.') {
+            out.push_bytes(four_bytes(group))
+            continue
+        }
+        let n: u64 = 0
+        for b in group { n = n << 4 | (hex_value(b) ?? 0).to_u64() }
+        out.push((n >> 8).to_u8())
+        out.push((n & 255).to_u8())
+    }
+    out
+}
+
+priv fn not_ia5(text: [u8]) -> str { "x509: ${quoted(text)} cannot be encoded as an IA5String" }
+
+/// The names in one half of a list of allowed or forbidden names.
+priv fn check_constraints(b: [u8], given: DerPart) fails { BadTemplate } {
+    let left = given
+    while !left.is_empty() {
+        let .Some(one) = left.take(b, 0x30) else { fail bad_cert("x509: invalid NameConstraints extension") }
+        let .Some(item) = one.any(b) else { fail bad_cert("x509: invalid NameConstraints extension") }
+        let text = item.body.bytes(b)
+        if (item.tag == 0x81 || item.tag == 0x82 || item.tag == 0x86) && !only_ascii(text) { fail bad_cert("x509: invalid constraint value: ${not_ia5(text)}") }
+        match item.tag {
+            0x82 => if !is_domain(text, true) { fail bad_cert("x509: failed to parse dnsName constraint ${quoted(text)}") },
+            0x87 => {
+                if text.len() != 8 && text.len() != 32 { fail bad_cert("x509: IP constraint contained value of length ${text.len()}") }
+                let mask = text[text.len() / 2..text.len()]
+                let ended = false
+                for x in mask {
+                    // Ones first, then zeros.
+                    let zeros = 255 - x.to_u32()
+                    if (ended && x != 0) || zeros & (zeros + 1) != 0 { fail bad_cert("x509: IP constraint contained invalid mask ${std.enc.hex_str(mask)}") }
+                    if x != 0xff { ended = true }
+                }
+            },
+            0x81 => if !(if first_of(text, '@').is_some() { is_mailbox(text) } else { is_domain(text, true) }) { fail bad_cert("x509: failed to parse rfc822Name constraint ${quoted(text)}") },
+            0x86 => {
+                if read_address(text).is_some() { fail bad_cert("x509: failed to parse URI constraint ${quoted(text)}: cannot be IP address") }
+                if !is_domain(text, true) { fail bad_cert("x509: failed to parse URI constraint ${quoted(text)}") }
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn check_other_names(b: [u8]) fails { BadTemplate } {
+    let all = DerPart { at: 0, end: b.len() }
+    let .Some(names) = all.take(b, 0x30) else { fail bad_cert("x509: invalid subject alternative names") }
+    while !names.is_empty() {
+        let .Some(item) = names.any(b) else { fail bad_cert("x509: invalid subject alternative name") }
+        let text = item.body.bytes(b)
+        match item.tag {
+            0x81 => if !only_ascii(text) { fail bad_cert("x509: SAN rfc822Name is malformed") },
+            0x82 => if !only_ascii(text) { fail bad_cert("x509: SAN dNSName is malformed") },
+            0x86 => {
+                if !only_ascii(text) { fail bad_cert("x509: SAN uniformResourceIdentifier is malformed") }
+                let read: Result<GoUrl, BadTemplate> = try go_url(text)
+                match read {
+                    .Ok(u) => if !is_domain(u.host, false) { fail bad_cert("x509: cannot parse URI ${quoted(text)}: invalid domain") },
+                    .Err(e) => fail bad_cert("x509: cannot parse URI ${quoted(text)}: ${e.message}"),
+                }
+            },
+            0x87 => if text.len() != 4 && text.len() != 16 { fail bad_cert("x509: cannot parse IP address of length ${text.len()}") },
+            _ => {},
+        }
+    }
+}
+
+/// Check one extension. Gives the key id when it is in this one.
+priv fn check_extension(e: Extension) -> Option<Vec<u8>> fails { BadTemplate } {
+    let b = e.value.view_of()
+    let p = DerPart { at: 0, end: b.len() }
+    match shown_oid(e.id) {
+        "2.5.29.14" => {
+            if e.critical { fail bad_cert("x509: subject key identifier incorrectly marked critical") }
+            let .Some(id) = p.take(b, 4) else { fail bad_cert("x509: invalid subject key identifier") }
+            return .Some(id.bytes(b).to_vec())
+        },
+        "2.5.29.15" => if p.bits(b).is_none() { fail bad_cert("x509: invalid key usage") },
+        "2.5.29.17" => check_other_names(b)?,
+        "2.5.29.19" => {
+            let bad = bad_cert("x509: invalid basic constraints")
+            let .Some(both) = p.take(b, 0x30) else { fail bad }
+            if both.has(b, 1) && both.yes_no(b).is_none() { fail bad }
+            if both.has(b, 2) && both.small(b, 2).is_none() { fail bad }
+        },
+        "2.5.29.30" => {
+            let bad = bad_cert("x509: invalid NameConstraints extension")
+            let .Some(both) = p.take(b, 0x30) else { fail bad }
+            if !p.is_empty() { fail bad }
+            let .Some(allowed) = both.maybe(b, 0xa0) else { fail bad }
+            let .Some(forbidden) = both.maybe(b, 0xa1) else { fail bad }
+            if !both.is_empty() { fail bad }
+            let nothing = DerPart { at: 0, end: 0 }
+            if (allowed ?? nothing).is_empty() && (forbidden ?? nothing).is_empty() { fail bad_cert("x509: empty name constraints extension") }
+            check_constraints(b, allowed ?? nothing)?
+            check_constraints(b, forbidden ?? nothing)?
+        },
+        "2.5.29.31" => {
+            let bad = bad_cert("x509: invalid CRL distribution point")
+            let .Some(points) = p.take(b, 0x30) else { fail bad_cert("x509: invalid CRL distribution points") }
+            while !points.is_empty() {
+                let .Some(point) = points.take(b, 0x30) else { fail bad }
+                let .Some(name) = point.maybe(b, 0xa0) else { fail bad }
+                let .Some(there) = name else { continue }
+                let .Some(names) = there.take(b, 0xa0) else { fail bad }
+                while names.has(b, 0x86) { if names.take(b, 0x86).is_none() { fail bad } }
+            }
+        },
+        "2.5.29.32" => {
+            let bad = bad_cert("x509: invalid certificate policies")
+            let .Some(policies) = p.take(b, 0x30) else { fail bad }
+            let seen: Vec<Vec<u8>> = []
+            while !policies.is_empty() {
+                let .Some(policy) = policies.take(b, 0x30) else { fail bad }
+                let .Some(part) = policy.take(b, 6) else { fail bad }
+                let id = part.bytes(b).to_vec()
+                if seen.contains(id) || id.is_empty() || id[id.len() - 1] >= 0x80 { fail bad }
+                for i in 0..id.len() { if id[i] == 0x80 && (i == 0 || id[i - 1] < 0x80) { fail bad } }
+                seen.push(id)
+            }
+        },
+        "2.5.29.33" => {
+            let bad = bad_cert("x509: invalid policy mappings extension")
+            let .Some(pairs) = p.take(b, 0x30) else { fail bad }
+            while !pairs.is_empty() {
+                let .Some(pair) = pairs.take(b, 0x30) else { fail bad }
+                if pair.take(b, 6).is_none() || pair.take(b, 6).is_none() { fail bad }
+            }
+        },
+        "2.5.29.35" => {
+            if e.critical { fail bad_cert("x509: authority key identifier incorrectly marked critical") }
+            let .Some(id) = p.take(b, 0x30) else { fail bad_cert("x509: invalid authority key identifier") }
+            if id.maybe(b, 0x80).is_none() { fail bad_cert("x509: invalid authority key identifier") }
+        },
+        "2.5.29.36" => {
+            let bad = bad_cert("x509: invalid policy constraints extension")
+            let .Some(both) = p.take(b, 0x30) else { fail bad }
+            for tag in [0x80u8, 0x81] { if both.has(b, tag) && both.small(b, tag).is_none() { fail bad } }
+        },
+        "2.5.29.37" => {
+            let .Some(uses) = p.take(b, 0x30) else { fail bad_cert("x509: invalid extended key usages") }
+            while !uses.is_empty() { if uses.oid(b).is_none() { fail bad_cert("x509: invalid extended key usages") } }
+        },
+        "2.5.29.54" => if p.small(b, 2).is_none() { fail bad_cert("x509: invalid inhibit any policy extension") },
+        "1.3.6.1.5.5.7.1.1" => {
+            if e.critical { fail bad_cert("x509: authority info access incorrectly marked critical") }
+            let bad = bad_cert("x509: invalid authority info access")
+            let .Some(places) = p.take(b, 0x30) else { fail bad }
+            while !places.is_empty() {
+                let .Some(place) = places.take(b, 0x30) else { fail bad }
+                if place.oid(b).is_none() || place.maybe(b, 0x86).is_none() { fail bad }
+            }
+        },
+        _ => {},
+    }
+    .None
+}
+
+/// Go's `x509.ParseCertificate`.
+priv fn read_certificate(b: [u8]) -> ParentCertificate fails { BadTemplate } {
+    let input = DerPart { at: 0, end: b.len() }
+    let .Some(all) = input.take(b, 0x30) else { fail bad_cert("x509: malformed certificate") }
+    let trailing = !input.is_empty()
+    let .Some(main) = all.take(b, 0x30) else { fail bad_cert("x509: malformed tbs certificate") }
+    let version: i64 = 0
+    let .Some(version_part) = main.maybe(b, 0xa0) else { fail bad_cert("x509: malformed version") }
+    if version_part is .Some(part) {
+        let inner = part
+        version = inner.small(b, 2) ?? -1
+        if version < 0 || !inner.is_empty() { fail bad_cert("x509: malformed version") }
+        // Go adds one, and the largest number wraps around.
+        if version > 2 && version != std.i64.MAX { fail bad_cert("x509: invalid version") }
+    }
+    let .Some(serial) = main.integer(b, 2) else { fail bad_cert("x509: malformed serial number") }
+    if serial[0] >= 0x80 { fail bad_cert("x509: negative serial number") }
+    let .Some(inner_way) = main.take(b, 0x30) else { fail bad_cert("x509: malformed signature algorithm identifier") }
+    let .Some(outer_way) = all.take(b, 0x30) else { fail bad_cert("x509: malformed algorithm identifier") }
+    if inner_way.bytes(b) != outer_way.bytes(b) { fail bad_cert("x509: inner and outer signature algorithm identifiers don't match") }
+    let _ = read_algorithm(b, inner_way)?
+    let .Some(issuer) = main.any(b) else { fail bad_cert("x509: malformed issuer") }
+    if issuer.tag != 0x30 { fail bad_cert("x509: malformed issuer") }
+    check_der_name(b, issuer.whole)?
+    let .Some(validity) = main.take(b, 0x30) else { fail bad_cert("x509: malformed validity") }
+    check_der_time(b, mut validity)?
+    check_der_time(b, mut validity)?
+    let .Some(subject) = main.any(b) else { fail bad_cert("x509: malformed issuer") }
+    if subject.tag != 0x30 { fail bad_cert("x509: malformed issuer") }
+    check_der_name(b, subject.whole)?
+    let .Some(info) = main.take(b, 0x30) else { fail bad_cert("x509: malformed spki") }
+    let .Some(kind) = info.take(b, 0x30) else { fail bad_cert("x509: malformed public key algorithm identifier") }
+    let (id, params) = read_algorithm(b, kind)?
+    let .Some((bits, spare)) = info.bits(b) else { fail bad_cert("x509: malformed subjectPublicKey") }
+    let key = read_public(b, id, params, right_aligned(bits, spare))?
+    let key_id: Vec<u8> = []
+    if version == 1 || version == 2 {
+        if main.maybe(b, 0x81).is_none() { fail bad_cert("x509: malformed issuerUniqueID") }
+        if main.maybe(b, 0x82).is_none() { fail bad_cert("x509: malformed subjectUniqueID") }
+    }
+    if version == 2 {
+        let .Some(given) = main.maybe(b, 0xa3) else { fail bad_cert("x509: malformed extensions") }
+        if given is .Some(part) {
+            let outer = part
+            let .Some(extensions) = outer.take(b, 0x30) else { fail bad_cert("x509: malformed extensions") }
+            let list: Vec<Extension> = []
+            while !extensions.is_empty() {
+                let .Some(one) = extensions.take(b, 0x30) else { fail bad_cert("x509: malformed extension") }
+                let .Some(id) = one.oid(b) else { fail bad_cert("x509: malformed extension OID field") }
+                let critical = false
+                if one.has(b, 1) {
+                    let .Some(on) = one.yes_no(b) else { fail bad_cert("x509: malformed extension critical field") }
+                    critical = on
+                }
+                let .Some(value) = one.take(b, 4) else { fail bad_cert("x509: malformed extension value field") }
+                for e in list { if e.id == id { fail bad_cert("x509: certificate contains duplicate extension with OID ${quoted(std.bytes.of_str(shown_oid(id)))}") } }
+                list.push(Extension { id: id.to_vec(), critical, value: value.bytes(b).to_vec() })
+            }
+            for e in list { if check_extension(e)? is .Some(found) { key_id = found } }
+        }
+    }
+    if all.bits(b).is_none() { fail bad_cert("x509: malformed signature") }
+    if trailing { fail bad_cert("x509: trailing data") }
+    ParentCertificate { subject: subject.whole.bytes(b).to_vec(), key_id, key }
+}
+
+// Making certificates.
+
+/// What a certificate is for, before anyone signs it.
+struct CertificateWish {
+    name: Vec<u8>
+    addresses: Vec<Vec<u8>>
+    hosts: Vec<Vec<u8>>
+    from: Civil
+    until: Civil
+    is_ca: bool
+    /// What was wrong with the lists of names.
+    flaw: Option<str>
+}
+
+/// The algorithm and the bits of a public key.
+priv fn GoKey.public(k: GoKey) -> (Vec<u8>, Vec<u8>) fails { BadTemplate } {
+    match k {
+        .Rsa(key) => rsa_info(key.n, key.e),
+        .Dsa { .. } => fail bad_cert("x509: unsupported public key type: *dsa.PublicKey"),
+        .X25519 => fail bad_cert("x509: unsupported public key type: *ecdh.PublicKey"),
+        .Ec { curve, d } => {
+            if d.is_zero() { fail bad_cert("x509: invalid elliptic curve public key") }
+            let c = go_curve(curve)
+            (der_all(0x30, [der(6, OID_EC), der(6, c.oid)]), ec_public(c, d))
+        },
+        .Ed { seed } => (der(0x30, der(6, OID_ED25519)), std.crypto.ed25519_public_slice(seed).to_vec()),
+    }
+}
+
+/// The name of the way a key signs.
+priv fn GoKey.way(k: GoKey) -> Vec<u8> {
+    match k {
+        .Rsa(_) => der_all(0x30, [der(6, [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 11]), der(5, [])]),
+        .Ec { curve, .. } => der(0x30, der(6, [0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, if curve == "P-384" { 3 } else if curve == "P-521" { 4 } else { 2 }])),
+        _ => der(0x30, der(6, OID_ED25519)),
+    }
+}
+
+priv fn GoKey.sign(k: GoKey, text: [u8]) -> Vec<u8> needs { std.sys.Random } fails { BadTemplate } {
+    match k {
+        .Rsa(key) => key.sign(std.crypto.sha256(text))?,
+        .Ec { curve, d } => {
+            let hash = if curve == "P-384" { std.crypto.sha384(text).to_vec() } else if curve == "P-521" { std.crypto.sha512(text).to_vec() } else { std.crypto.sha256(text).to_vec() }
+            ec_sign(go_curve(curve), d, hash)?
+        },
+        .Ed { seed } => std.crypto.ed25519_sign_slice(seed, text).to_vec(),
+        _ => [],
+    }
+}
+
+priv fn GoRsa.sign(key: GoRsa, hash: [u8]) -> Vec<u8> fails { BadTemplate } {
+    let bits = key.n.bit_len()
+    if bits < 1024 { fail bad_cert("crypto/rsa: $bits-bit keys are insecure (see https://go.dev/pkg/crypto/rsa#hdr-Minimum_key_size)") }
+    let size = (bits + 7) / 8
+    let end: Vec<u8> = [0, 0x30, 0x31, 0x30, 0x0d, 6, 9, 0x60, 0x86, 0x48, 1, 0x65, 3, 4, 2, 1, 5, 0, 4, 0x20]
+    end.push_bytes(hash)
+    let block: Vec<u8> = [0, 1]
+    while block.len() + end.len() < size { block.push(0xff) }
+    block.push_bytes(end)
+    let given = big_of(block)
+    let whole = Modulus.new(key.n)
+    let signed = if key.more.is_empty() {
+        let (p, q) = (key.primes[0].clone(), key.primes[1].clone())
+        let (a, b) = (Modulus.new(p).pow(given, key.dp), Modulus.new(q).pow(given, key.dq))
+        big_mod(big_mod(a.sub(b).mul(key.inverse), p).mul(q).add(b), key.n)
+    } else { whole.pow(given, key.d) }
+    if !big_same(whole.pow(signed, key.e), given) { fail bad_cert("crypto/rsa: decryption error") }
+    big_bytes(signed, size)
+}
+
+/// Sign the way of ECDSA.
+fn ec_sign(c: GoCurve, d: std.bigint.BigInt, hash: [u8]) -> Vec<u8> needs { std.sys.Random } fails { BadTemplate } {
+    if d.is_zero() { fail bad_cert("P${c.name[2..]} point not on curve") }
+    let wanted = big_of(hash)
+    if 8 * hash.len() > c.n.bit_len() { wanted = wanted.shr(8 * hash.len() - c.n.bit_len()) }
+    while true {
+        let k = random_scalar(c.n)?
+        let .Some((x, _)) = c.times(.Some((c.x.clone(), c.y.clone())), k) else { continue }
+        let r = big_mod(x, c.n)
+        let s = big_mod((big_inverse(k, c.n) ?? std.bigint.BigInt.zero()).mul(wanted.add(r.mul(d))), c.n)
+        if !r.is_zero() && !s.is_zero() { return der_all(0x30, [der_big(r), der_big(s)]) }
+    }
+    []
+}
+
+priv fn two_digits(mut out: Vec<u8>, n: i64) {
+    out.push('0' + (n / 10 % 10).to_u8())
+    out.push('0' + (n % 10).to_u8())
+}
+
+priv fn der_time(t: Civil) -> Vec<u8> {
+    let short = t.year >= 1950 && t.year < 2050
+    let out: Vec<u8> = []
+    if !short { two_digits(mut out, t.year / 100) }
+    for n in [t.year, t.month, t.day, t.hour, t.minute, t.second] { two_digits(mut out, n) }
+    out.push('Z')
+    der(if short { 23 } else { 24 }, out)
+}
+
+priv fn der_extension(last: u8, critical: bool, value: [u8]) -> Vec<u8> {
+    let parts: Vec<Vec<u8>> = [der(6, [0x55, 0x1d, last])]
+    if critical { parts.push(der(1, [0xff])) }
+    parts.push(der(4, value))
+    der_all(0x30, parts)
+}
+
+priv fn der_subject(name: [u8]) -> Vec<u8> fails { BadTemplate } {
+    if name.is_empty() { return der(0x30, []) }
+    let plain = true
+    for b in name { if !is_printable(b) { plain = false } }
+    if !plain && !is_utf8(name) { fail bad_cert("asn1: string not valid UTF-8") }
+    der(0x30, der(0x31, der_all(0x30, [der(6, [0x55, 4, 3]), der(if plain { 19 } else { 12 }, name)])))
+}
+
+/// Go's `x509.CreateCertificate`. Without a parent the key signs for itself.
+priv fn new_certificate(wish: CertificateWish, key: GoKey, parent: Option<ParentCertificate>, signer: GoKey) -> Vec<u8> needs { std.sys.Random } fails { BadTemplate } {
+    if signer is .Dsa { .. } || signer is .X25519 { fail bad_cert("x509: certificate private key does not implement crypto.Signer") }
+    let (algorithm, bits) = key.public()?
+    let subject = der_subject(wish.name)?
+    let issuer = if parent is .Some(p) { p.subject.clone() } else { subject.clone() }
+    if parent is .Some(p) && p.key is .Some(wanted) {
+        let own: Result<(Vec<u8>, Vec<u8>), BadTemplate> = try signer.public()
+        let same = if own is .Ok((a, b)) { public_info(a, b) == wanted } else { false }
+        if !same { fail bad_cert("x509: provided PrivateKey doesn't match parent's PublicKey") }
+    }
+    let extensions: Vec<Vec<u8>> = [der_extension(15, true, if wish.is_ca { [3u8, 2, 2, 0xa4] } else { [3u8, 2, 5, 0xa0] })]
+    extensions.push(der_extension(37, false, der_all(0x30, [der(6, [0x2b, 6, 1, 5, 5, 7, 3, 1]), der(6, [0x2b, 6, 1, 5, 5, 7, 3, 2])])))
+    let limits: Vec<u8> = if wish.is_ca { [1, 1, 0xff] } else { [] }
+    extensions.push(der_extension(19, true, der(0x30, limits)))
+    if wish.is_ca { extensions.push(der_extension(14, false, der(4, std.crypto.sha1(bits)))) }
+    if parent is .Some(p) && issuer != subject && !p.key_id.is_empty() { extensions.push(der_extension(35, false, der(0x30, der(0x80, p.key_id)))) }
+    if !wish.hosts.is_empty() || !wish.addresses.is_empty() {
+        let names: Vec<Vec<u8>> = []
+        for host in wish.hosts {
+            if !only_ascii(host) { fail bad_cert(not_ia5(host)) }
+            names.push(der(0x82, host))
+        }
+        for address in wish.addresses { names.push(der(0x87, address)) }
+        extensions.push(der_extension(17, wish.name.is_empty(), der_all(0x30, names)))
+    }
+    let way = signer.way()
+    let main = der_all(0x30, [
+        der(0xa0, der(2, [2])), der_big(big_of(random_bytes(16)?)), way.clone(), issuer, der_all(0x30, [der_time(wish.from), der_time(wish.until)]), subject, public_info(algorithm, bits),
+        der(0xa3, der_all(0x30, extensions)),
+    ])
+    let content: Vec<u8> = [0]
+    content.push_bytes(signer.sign(main)?)
+    der_all(0x30, [main, way, der(3, content)])
+}
+
+/// Give a mistake more words in front.
+priv fn said_first(words: str, e: BadTemplate) -> BadTemplate { bad_cert("$words: ${e.message}") }
+
+/// Make a certificate and its key. Without `key_text` it gets a new key, and without `parent` it signs itself.
+fn make_certificate(wish: CertificateWish, key_text: Option<Vec<u8>>, parent: Option<GoCertificate>) -> GoCertificate needs { std.sys.Random } fails { BadTemplate } {
+    let given: Option<GoKey> = .None
+    if key_text is .Some(text) {
+        let read: Result<GoKey, BadTemplate> = try read_key(text)
+        match read { .Ok(key) => given = .Some(key), .Err(e) => fail said_first("parsing private key", e) }
+    }
+    let above: Option<ParentCertificate> = .None
+    let signer: Option<GoKey> = .None
+    if parent is .Some(p) {
+        let .Some((_, body)) = pem_block(p.cert) else { fail bad_cert("unable to decode certificate") }
+        let read: Result<ParentCertificate, BadTemplate> = try read_certificate(body)
+        match read { .Ok(good) => above = .Some(good), .Err(e) => fail said_first("error parsing certificate: decodedSignerCert.Bytes", e) }
+        let read: Result<GoKey, BadTemplate> = try read_key(p.key)
+        match read { .Ok(key) => signer = .Some(key), .Err(e) => fail said_first("error parsing private key", e) }
+    }
+    if wish.flaw is .Some(what) { fail bad_cert(what.clone()) }
+    let key = given ?? make_rsa(2048)?
+    let made: Result<Vec<u8>, BadTemplate> = try new_certificate(wish, key, above, signer ?? key.clone())
+    match made {
+        .Ok(body) => GoCertificate { cert: std.bytes.of_str(pem_text("CERTIFICATE", body)), key: std.bytes.of_str(key.pem()) },
+        .Err(e) => fail said_first("error creating certificate", e),
+    }
+}
+
+/// Sprig's `buildCustomCert`.
+fn check_certificate(cert: [u8], key: [u8]) -> GoCertificate fails { BadTemplate } {
+    let .Ok(cert) = go_base64(cert) else { fail bad_cert("unable to decode base64 certificate") }
+    let .Ok(key) = go_base64(key) else { fail bad_cert("unable to decode base64 private key") }
+    let .Some((_, body)) = pem_block(cert) else { fail bad_cert("unable to decode certificate") }
+    let read: Result<ParentCertificate, BadTemplate> = try read_certificate(body)
+    if read is .Err(e) { fail said_first("error parsing certificate: decodedCert.Bytes", e) }
+    let read: Result<GoKey, BadTemplate> = try read_key(key)
+    if read is .Err(e) { fail said_first("error parsing private key", e) }
+    GoCertificate { cert, key }
+}

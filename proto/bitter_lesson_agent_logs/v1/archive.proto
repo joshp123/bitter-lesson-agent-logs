@@ -1,0 +1,232 @@
+// Canonical archive, config-as-code wire contract, telemetry, incremental
+// SQLite page-delta snapshots, and SSH-stdio replication protocol for
+// bitter-lesson-agent-logs.
+//
+// Compatibility laws:
+// - Field numbers are append-only and never reused.
+// - Unknown optional fields are preserved across round-trips.
+// - Unknown bits in `required_features` MUST hard-block read/restore/reclaim.
+syntax = "proto3";
+
+package bitter_lesson_agent_logs.v1;
+
+option go_package = "github.com/joshp123/bitter-lesson-agent-logs/gen/bitter_lesson_agent_logs/v1;logsv1";
+
+enum EntryKind {
+  ENTRY_KIND_UNSPECIFIED = 0;
+  ENTRY_KIND_REGULAR_FILE = 1;
+  ENTRY_KIND_SYMLINK = 2;
+  ENTRY_KIND_DIRECTORY = 3;
+  ENTRY_KIND_SQLITE_SNAPSHOT = 4;
+}
+
+message RootSpec {
+  string name = 1;
+  string path = 2;
+  repeated string ignore_globs = 3;
+}
+
+message PackPolicy {
+  uint64 target_pack_bytes = 1;
+  uint64 max_pack_age_seconds = 2;
+  uint32 zstd_level = 3;
+  uint32 zstd_window_log = 4;
+  uint64 cdc_min_bytes = 5;
+  uint64 cdc_avg_bytes = 6;
+  uint64 cdc_max_bytes = 7;
+  uint64 stream_read_bytes = 8;
+  uint64 min_free_bytes = 9;
+  uint64 max_spool_bytes = 10;
+}
+
+message SshTarget {
+  string destination = 1;
+  string remote_repo = 2;
+  string remote_bin = 3;
+  uint32 port = 4;
+}
+
+message ReplicationTarget {
+  oneof target {
+    string local_dir = 1;
+    SshTarget ssh = 2;
+  }
+}
+
+message TelemetryPolicy {
+  optional bool enabled = 1;
+  string jsonl_path = 2;
+}
+
+message ProjectionPolicy {
+  string output_dir = 1;
+  string human_label = 2;
+}
+
+// Compiled config wire contract produced by Nix modules or Blood config-as-code.
+message ArchiveConfig {
+  uint32 config_version = 1;
+  uint64 required_features = 2;
+  string stream_id = 3;
+  string repo_dir = 4;
+  repeated RootSpec roots = 5;
+  PackPolicy pack_policy = 6;
+  ReplicationTarget replication = 7;
+  TelemetryPolicy telemetry = 8;
+  optional bool sqlite_page_deltas = 9;
+  bool prune_spool_after_replicate = 10;
+  repeated ReplicationTarget required_targets = 11;
+  ProjectionPolicy projection = 12;
+}
+
+message ChunkRef {
+  string pack_id = 1;
+  string chunk_id = 2;
+  uint64 pack_offset = 3;
+  uint64 raw_length = 4;
+  uint64 logical_offset = 5;
+}
+
+// Incremental page reference for a consistent standalone SQLite snapshot.
+message SqlitePageRef {
+  uint64 page_no = 1; // 0-based page index
+  string pack_id = 2;
+  string chunk_id = 3;
+  uint64 pack_offset = 4;
+  uint64 raw_length = 5;
+}
+
+// Content-addressed segment of up to 1024 SQLite page refs, stored inside a
+// pack chunk so CommitBatch manifests stay < 1 MiB even for 25+ GiB databases.
+message SqlitePageSegment {
+  uint64 segment_index = 1;
+  repeated SqlitePageRef pages = 2;
+}
+
+message FileEntry {
+  string rel_path = 1;
+  EntryKind kind = 2;
+  uint64 size_bytes = 3;
+  uint32 mode = 4;
+  int64 mtime_unix_ns = 5;
+  uint64 generation = 6;
+  uint64 parent_generation = 7;
+  string full_blake3 = 8;
+  string symlink_target = 9;
+  repeated ChunkRef chunks = 10;
+  uint32 sqlite_page_size = 11;
+  uint64 sqlite_page_count = 12;
+  repeated SqlitePageRef sqlite_pages = 13;
+  repeated ChunkRef sqlite_segments = 14;
+  int64 sqlite_wal_mtime_unix_ns = 15;
+  uint64 sqlite_wal_size_bytes = 16;
+  uint64 source_inode = 17;
+  string source_fingerprint = 18;
+}
+
+message UnresolvedGap {
+  string rel_path = 1;
+  string reason = 2;
+  int64 observed_at_unix_ns = 3;
+}
+
+message CommitBatch {
+  uint32 format_version = 1;
+  uint64 required_features = 2;
+  string stream_id = 3;
+  uint64 writer_epoch = 4;
+  uint64 sequence = 5;
+  string prev_batch_digest = 6;
+  string expected_parent_digest = 7;
+  string batch_id = 8;
+  int64 committed_at_unix_ns = 9;
+  repeated FileEntry entries = 10;
+  repeated UnresolvedGap gaps = 11;
+  bool is_delta = 12;
+  repeated string deleted_paths = 13;
+}
+
+message PackChunkIndex {
+  string chunk_id = 1;
+  uint64 offset = 2;
+  uint64 length = 3;
+}
+
+message PackFooter {
+  uint32 format_version = 1;
+  uint64 required_features = 2;
+  string pack_id = 3;
+  uint32 zstd_level = 4;
+  uint32 zstd_window_log = 5;
+  uint64 uncompressed_bytes = 6;
+  uint64 compressed_bytes = 7;
+  int64 sealed_at_unix_ns = 8;
+  repeated PackChunkIndex chunks = 9;
+}
+
+message ChunkIndexEntry {
+  string chunk_id = 1;
+  string pack_id = 2;
+  uint64 offset = 3;
+  uint64 length = 4;
+}
+
+// Persistent dedup index so local spool packs can be pruned after replication
+// without losing deduplication or incremental SQLite page-delta state.
+message ChunkIndexSnapshot {
+  uint32 format_version = 1;
+  repeated ChunkIndexEntry entries = 2;
+}
+
+message ProjectionCursorEntry {
+  string stream_id = 1;
+  uint64 last_sequence = 2;
+  string last_digest = 3;
+}
+
+message ProjectionCursor {
+  uint32 format_version = 1;
+  repeated ProjectionCursorEntry streams = 2;
+}
+
+enum RpcKind {
+  RPC_KIND_UNSPECIFIED = 0;
+  RPC_KIND_HELLO = 1;
+  RPC_KIND_GET_HEAD = 2;
+  RPC_KIND_INVENTORY = 3;
+  RPC_KIND_PUT_PACK = 4;
+  RPC_KIND_COMMIT_MANIFEST = 5;
+}
+
+message RpcRequest {
+  RpcKind kind = 1;
+  uint32 min_proto_ver = 2;
+  uint32 max_proto_ver = 3;
+  uint32 max_window_log = 4;
+  string stream_id = 5;
+  repeated string pack_ids = 6;
+  string pack_id = 7;
+  bytes payload = 8;
+  uint64 writer_epoch = 9;
+  uint64 sequence = 10;
+  string expected_parent_digest = 11;
+  string batch_id = 12;
+  bool check_required_packs = 13;
+  bool verify_required_crypto = 14;
+}
+
+message RpcResponse {
+  bool ok = 1;
+  string error = 2;
+  uint32 negotiated_proto_ver = 3;
+  uint32 max_window_log = 4;
+  uint64 writer_epoch = 5;
+  uint64 head_sequence = 6;
+  string head_digest = 7;
+  repeated string missing_pack_ids = 8;
+  bool already_committed = 9;
+  string committed_digest = 10;
+  string repo_id = 11;
+  string packs_identity = 12;
+  repeated string pack_inodes = 13;
+}

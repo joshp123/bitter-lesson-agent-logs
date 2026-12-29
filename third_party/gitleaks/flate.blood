@@ -1,0 +1,444 @@
+/// Unpacks deflate, gzip and zlib. What a broken stream still gives, and what is said about it, is
+/// the same as with `klauspost/compress`.
+namespace gitleaks
+
+/// Something unpacked, the way a Go reader hands it out.
+struct Stream {
+    text: Vec<u8> = []
+    /// No read goes past one of these places.
+    cuts: Vec<u64> = []
+    end: End = End {}
+    flow: Flow = Flow {}
+}
+
+/// How a stream ends.
+struct End {
+    /// What went wrong. Empty when all of it could be read.
+    fault: str = ""
+    /// Whether the last read already tells about the end.
+    late: bool = false
+    /// Not when that read got all it asked for.
+    if_short: bool = false
+    /// What is said when it is read again after that, if that is something else.
+    again: str = ""
+    /// A read that runs into the fault gets nothing after this place.
+    sure: u64 = std.u64.MAX
+    /// The filters that hold some bytes back between reads, the last one first, and where what they
+    /// work on starts in the whole.
+    holders: Vec<Filter> = []
+    start: u64 = 0
+    /// The last bytes before the text.
+    before: Vec<u8> = []
+    /// What such a read gets from `raw_from` in the whole on, which no filter turned back.
+    raw: Vec<u8> = []
+    raw_from: u64 = 0
+    /// A read that goes past this place gets nothing at all.
+    most: u64 = std.u64.MAX
+    /// Where a read gets nothing but a mistake, after which reading goes on.
+    gaps: Vec<(u64, str)> = []
+    /// Which kind of `Flow` the reads go through, if it matters.
+    hold: Hold = .None
+    /// The most that a read gives.
+    gulp: u64 = std.u64.MAX
+}
+
+/// The window of deflate. A full one is handed out.
+priv const WINDOW: u64 = 32_768
+
+/// What reading past the end of the input gives. `fault` is why the input ended, if that was too early.
+fn cut_short(fault: str) -> str { if fault.is_empty() { "unexpected EOF" } else { fault.clone() } }
+
+/// Unpack deflate from `input[at..]` onto the end of `s`. Moves `at` to what follows it.
+fn inflate(input: [u8], mut at: u64, fault: str, mut s: Stream) {
+    let start = s.text.len()
+    let options = std.compress.deflate.Options { max_out: std.u64.MAX, max_blocks: std.u64.MAX, size_hint: 4 * (input.len() - at) }
+    let consumed: u64 = try { std.compress.deflate.inflate_consumed_into(input[at..input.len()], options, WINDOW, mut s.text)?.consumed } catch { _ => 0 }
+    // An empty stored block makes the reader stop early, unless it is the last thing.
+    let last = at + std.num.max(consumed, 2) - 2
+    let flushes = std.bytes.find(input, at, last, b"\0\0\xff\xff") < last
+    if consumed == 0 || flushes {
+        s.text.truncate(start)
+        let f = Flate.new(at, start)
+        f.run(input, fault, mut s)
+        at = f.at
+        return
+    }
+    at += consumed
+    let cut = start + WINDOW
+    while cut <= s.text.len() {
+        s.cuts.push(cut)
+        cut += WINDOW
+    }
+    s.end = End { late: (s.text.len() - start) % WINDOW != 0 }
+}
+
+/// Unpack gzip. Nothing when it doesn't start like it.
+fn gunzip(input: [u8], fault: str) -> Option<Stream> {
+    let s = Stream {}
+    let at: u64 = 0
+    if !gzip_header(input, mut at, fault, mut s) || !s.end.fault.is_empty() { return .None }
+    while true {
+        let start = s.text.len()
+        inflate(input, mut at, fault, mut s)
+        if !s.end.fault.is_empty() { return .Some(s) }
+        let late = s.end.late
+        if input.len() - at < 8 {
+            s.end = End { fault: cut_short(fault), late }
+            return .Some(s)
+        }
+        let size = s.text.len() - start
+        if std.bytes.load_u32_le(input, at) != std.hash.crc32(s.text[start..s.text.len()]) || std.bytes.load_u32_le(input, at + 4).to_u64() != size & 0xffff_ffff {
+            s.end = End { fault: "gzip: invalid checksum", late }
+            return .Some(s)
+        }
+        at += 8
+        s.end = End { late }
+        if !gzip_header(input, mut at, fault, mut s) { return .Some(s) }
+        if late { s.cuts.push(s.text.len()) }
+        s.end = End {}
+    }
+    .None
+}
+
+/// Read the header of a gzip member. When there is none, `s.end` tells why.
+priv fn gzip_header(input: [u8], mut at: u64, fault: str, mut s: Stream) -> bool {
+    let left = input.len() - at
+    if left == 0 {
+        s.end.fault = fault.clone()
+        return false
+    }
+    if left < 10 {
+        s.end.fault = cut_short(fault)
+        return false
+    }
+    let from = at
+    if input[at] != 0x1f || input[at + 1] != 0x8b || input[at + 2] != 8 {
+        s.end.fault = "gzip: invalid header"
+        return false
+    }
+    let flags = input[at + 3]
+    at += 10
+    if flags & 4 != 0 {
+        let len = if input.len() - at >= 2 { 2 + std.bytes.load_u16_le(input, at).to_u64() } else { std.u64.MAX }
+        if input.len() - at < len {
+            s.end.fault = cut_short(fault)
+            return false
+        }
+        at += len
+    }
+    for flag in [8u8, 16u8] {
+        if flags & flag == 0 { continue }
+        let stop = std.num.min(input.len(), at + 512)
+        let zero = std.bytes.find_byte(input, at, stop, 0)
+        if zero == stop {
+            s.end.fault = if stop - at == 512 { "gzip: invalid header" } else { fault.clone() }
+            return false
+        }
+        at = zero + 1
+    }
+    if flags & 2 != 0 {
+        if input.len() - at < 2 {
+            s.end.fault = cut_short(fault)
+            return false
+        }
+        if std.bytes.load_u16_le(input, at).to_u32() != std.hash.crc32(input[from..at]) & 0xffff {
+            s.end.fault = "gzip: invalid header"
+            return false
+        }
+        at += 2
+    }
+    if flags >> 5 != 0 {
+        s.end.fault = "gzip: invalid header"
+        return false
+    }
+    true
+}
+
+/// Unpack zlib. Nothing when it doesn't start like it.
+fn unzlib(input: [u8], fault: str) -> Option<Stream> {
+    if input.len() < 2 { return .None }
+    let head = std.bytes.load_u16_be(input, 0)
+    if input[0] & 15 != 8 || input[0] >> 4 > 7 || head % 31 != 0 { return .None }
+    let at: u64 = 2
+    if input[1] & 0x20 != 0 {
+        // The sum of an empty dictionary.
+        if input.len() < 6 || std.bytes.load_u32_be(input, 2) != 1 { return .None }
+        at = 6
+    }
+    let s = Stream {}
+    inflate(input, mut at, fault, mut s)
+    if s.end.fault.is_empty() {
+        if input.len() - at < 4 { s.end.fault = cut_short(fault) } else if std.bytes.load_u32_be(input, at) != std.compress.deflate.adler32(s.text) { s.end.fault = "zlib: invalid checksum" }
+    }
+    .Some(s)
+}
+
+/// Decodes one bit at a time, for streams that are broken or flushed in between.
+priv struct Flate {
+    at: u64
+    bits: u64
+    count: u64
+    /// Where the input and the output of this stream start.
+    from: u64
+    start: u64
+    /// Bytes that `klauspost/compress` counts twice.
+    extra: u64
+    /// Up to here the output was handed out.
+    flushed: u64
+    codes: Codes
+    distances: Codes
+}
+
+/// A Huffman code, as a table of `symbol << 4 | length` for every way the next bits can be.
+struct Codes {
+    table: Vec<u16>
+    mask: u64
+    /// How many bits are read before looking.
+    ahead: u64
+}
+
+fn no_codes() -> Codes { Codes { table: [0u16], mask: 0, ahead: 0 } }
+
+/// Set up a code from the lengths of its words. A code without words keeps the table it had.
+fn fill_codes(mut c: Codes, lengths: [u8]) -> bool {
+    let counts: [u64; 16] = [0; 16]
+    let least: u64 = 0
+    let most: u64 = 0
+    for n in lengths {
+        let n = n.to_u64()
+        if n == 0 { continue }
+        if least == 0 || n < least { least = n }
+        most = std.num.max(most, n)
+        counts[n] += 1
+    }
+    c.ahead = 0
+    if most == 0 { return true }
+    let next: [u64; 16] = [0; 16]
+    let code: u64 = 0
+    for i in least..most + 1 {
+        code <<= 1
+        next[i] = code
+        code += counts[i]
+    }
+    if code != 1 << most && !(code == 1 && most == 1) { return false }
+    c.ahead = least
+    c.mask = (1 << most) - 1
+    c.table = Vec.filled(1 << most, 0u16)
+    for i in 0..lengths.len() {
+        let n = lengths[i].to_u64()
+        if n == 0 { continue }
+        let word = next[n]
+        next[n] += 1
+        let slot: u64 = 0
+        for b in 0..n { slot |= (word >> b & 1) << (n - 1 - b) }
+        while slot <= c.mask {
+            c.table[slot] = (i << 4 | n).to_u16()
+            slot += 1 << n
+        }
+    }
+    true
+}
+
+priv fn Flate.new(at: u64, start: u64) -> Flate {
+    Flate { at, bits: 0, count: 0, from: at, start, extra: 0, flushed: start, codes: no_codes(), distances: no_codes() }
+}
+
+priv fn Flate.need(mut f: Flate, input: [u8], n: u64) -> bool {
+    while f.count < n {
+        if f.at == input.len() { return false }
+        f.bits |= input[f.at].to_u64() << f.count
+        f.at += 1
+        f.count += 8
+    }
+    true
+}
+
+priv fn Flate.take(mut f: Flate, n: u64) -> u64 {
+    let v = f.bits & (1 << n) - 1
+    f.bits >>= n
+    f.count -= n
+    v
+}
+
+priv enum Symbol { Word { value: u64 }, Short, Corrupt }
+
+priv fn Flate.symbol(mut f: Flate, input: [u8], distance: bool) -> Symbol {
+    let n = if distance { f.distances.ahead } else { f.codes.ahead }
+    while true {
+        if !f.need(input, n) { return .Short }
+        let word = if distance { f.distances.table[f.bits & f.distances.mask] } else { f.codes.table[f.bits & f.codes.mask] }
+        n = (word & 15).to_u64()
+        if n > f.count { continue }
+        if n == 0 { return .Corrupt }
+        let _ = f.take(n)
+        return .Word { value: (word >> 4).to_u64() }
+    }
+    .Corrupt
+}
+
+priv fn Flate.corrupt(f: Flate) -> str { "flate: corrupt input before offset ${f.at - f.from + f.extra}" }
+
+/// Hand out what is there.
+priv fn Flate.flush(mut f: Flate, mut s: Stream) {
+    s.cuts.push(s.text.len())
+    f.flushed = s.text.len()
+}
+
+priv fn Flate.put(mut f: Flate, b: u8, mut s: Stream) {
+    s.text.push(b)
+    if (s.text.len() - f.start) % WINDOW == 0 { f.flush(mut s) }
+}
+
+/// Decode the stream onto the end of `s`.
+priv fn Flate.run(mut f: Flate, input: [u8], fault: str, mut s: Stream) {
+    let wrong = ""
+    while true {
+        if !f.need(input, 3) {
+            wrong = cut_short(fault)
+            break
+        }
+        let last = f.take(1) == 1
+        let kind = f.take(2)
+        wrong = match kind {
+            0 => f.stored(input, fault, last, mut s),
+            1 => f.fixed(input, fault, mut s),
+            2 => f.dynamic(input, fault, last, mut s),
+            _ => f.corrupt(),
+        }
+        if !wrong.is_empty() || last { break }
+    }
+    // The input may end in a place where that passes for the end of the stream.
+    if wrong == "EOF" { wrong = "" }
+    s.end = End { fault: wrong, late: s.text.len() > f.flushed }
+}
+
+priv fn Flate.stored(mut f: Flate, input: [u8], fault: str, last: bool, mut s: Stream) -> str {
+    // Whole bytes that were read ahead are part of the block.
+    f.at -= f.count / 8
+    f.extra += f.count / 8
+    f.bits = 0
+    f.count = 0
+    if input.len() - f.at < 4 {
+        f.at = input.len()
+        return cut_short(fault)
+    }
+    let len = std.bytes.load_u16_le(input, f.at)
+    let check = std.bytes.load_u16_le(input, f.at + 2)
+    f.at += 4
+    if len ^ check != 0xffff { return f.corrupt() }
+    if len == 0 {
+        if s.text.len() > f.flushed && !last { f.flush(mut s) }
+        return ""
+    }
+    let end = std.num.min(f.at + len.to_u64(), input.len())
+    let short = end - f.at < len.to_u64()
+    for i in f.at..end { f.put(input[i], mut s) }
+    f.at = end
+    if short { cut_short(fault) } else { "" }
+}
+
+priv fn Flate.fixed(mut f: Flate, input: [u8], fault: str, mut s: Stream) -> str {
+    let lengths: [u8; 288] = [8; 288]
+    for i in 144u64..256u64 { lengths[i] = 9 }
+    for i in 256u64..280u64 { lengths[i] = 7 }
+    // The table for distances stays what it was, for a block that has none.
+    let codes = std.mem.replace(mut f.codes, no_codes())
+    let _ = fill_codes(mut f.codes, lengths)
+    let wrong = f.block(input, fault, true, mut s)
+    f.codes = move codes
+    wrong
+}
+
+priv fn Flate.dynamic(mut f: Flate, input: [u8], fault: str, last: bool, mut s: Stream) -> str {
+    if !f.need(input, 14) { return cut_short(fault) }
+    // How far the input was read when a count is wrong.
+    let words = (f.bits & 31) + 257
+    if words > 286 { return f.corrupt() }
+    let _ = f.take(5)
+    let spans = (f.bits & 31) + 1
+    if spans > 30 { return f.corrupt() }
+    let _ = f.take(5)
+    let count = f.take(4) + 4
+    let order: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    let sizes: [u8; 19] = [0; 19]
+    for i in 0u64..count {
+        if !f.need(input, 3) { return cut_short(fault) }
+        sizes[order[i].to_u64()] = f.take(3).to_u8()
+    }
+    if !fill_codes(mut f.codes, sizes) { return f.corrupt() }
+    let lengths: [u8; 320] = [0; 320]
+    let i: u64 = 0
+    let all = words + spans
+    while i < all {
+        let word: u64 = match f.symbol(input, false) {
+            .Word { value } => value,
+            .Short => return cut_short(fault),
+            .Corrupt => return f.corrupt(),
+        }
+        if word < 16 {
+            lengths[i] = word.to_u8()
+            i += 1
+            continue
+        }
+        if word == 16 && i == 0 { return f.corrupt() }
+        let fill: u8 = if word == 16 { lengths[i - 1] } else { 0 }
+        let (least, extra): (u64, u64) = if word == 16 { (3, 2) } else if word == 17 { (3, 3) } else { (11, 7) }
+        if !f.need(input, extra) { return cut_short(fault) }
+        let times = least + f.take(extra)
+        if i + times > all { return f.corrupt() }
+        for _ in 0..times {
+            lengths[i] = fill
+            i += 1
+        }
+    }
+    if !fill_codes(mut f.codes, lengths[0..words]) || !fill_codes(mut f.distances, lengths[words..all]) { return f.corrupt() }
+    f.codes.ahead = std.num.max(f.codes.ahead, lengths[256].to_u64())
+    if !last { f.codes.ahead += 10 }
+    f.block(input, fault, false, mut s)
+}
+
+/// Decode what a block holds.
+priv fn Flate.block(mut f: Flate, input: [u8], fault: str, fixed: bool, mut s: Stream) -> str {
+    // Without the rest of a number, the stream just seems to end.
+    let ended = if fault.is_empty() { "EOF" } else { fault.clone() }
+    while true {
+        let word: u64 = match f.symbol(input, false) {
+            .Word { value } => value,
+            .Short => return cut_short(fault),
+            .Corrupt => return f.corrupt(),
+        }
+        if word < 256 {
+            f.put(word.to_u8(), mut s)
+            continue
+        }
+        if word == 256 { return "" }
+        if word >= 286 { return f.corrupt() }
+        let length = word - 254
+        if word == 285 { length = 258 } else if word >= 265 {
+            let extra = (word - 261) / 4
+            if !f.need(input, extra) { return ended }
+            length = (4 + (word - 265) % 4 << extra) + 3 + f.take(extra)
+        }
+        let code: u64 = 0
+        if fixed {
+            if !f.need(input, 5) { return ended }
+            for _ in 0u64..5u64 { code = code << 1 | f.take(1) }
+        } else {
+            match f.symbol(input, true) {
+                .Word { value } => { code = value },
+                .Short => return cut_short(fault),
+                .Corrupt => return f.corrupt(),
+            }
+        }
+        if code >= 30 { return f.corrupt() }
+        let back = code + 1
+        if code >= 4 {
+            let extra = (code - 2) / 2
+            if !f.need(input, extra) { return ended }
+            back = (2 + code % 2 << extra) + 1 + f.take(extra)
+        }
+        if back > std.num.min(s.text.len() - f.start, WINDOW) { return f.corrupt() }
+        for _ in 0..length { f.put(s.text[s.text.len() - back], mut s) }
+    }
+    ""
+}

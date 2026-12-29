@@ -1,0 +1,244 @@
+/// Looks into archives and compressed files, and into those in them.
+namespace gitleaks
+
+/// A packed file, or one from an archive.
+struct Packed {
+    /// The names of the archives around it, each with a `!` after it.
+    outer: Vec<u8>
+    path: Vec<u8>
+    text: [u8]
+    /// The places in the whole that no read goes past, and where in it `text` starts.
+    cuts: [u64]
+    base: u64
+    end: End
+    depth: i64
+}
+
+priv fn Packed.full_path(p: Packed) -> Vec<u8> {
+    let out = p.outer.clone()
+    out.push_bytes(p.path)
+    out
+}
+
+/// Unpack a file as far as allowed and scan what is in it. `origin` tells where the file itself came
+/// from, and `seen` whether there was anything to scan. Returns `false` when an archive is broken,
+/// after which gitleaks doesn't look at the rest of the archive around it either.
+fn Detector.unpack(d: Detector, mut s: Scanner, p: Packed, origin: Origin, mut seen: bool, mut out: Vec<Finding>) -> bool {
+    let full = p.full_path()
+    let .Some(packing) = packing_of(p.path) else {
+        if d.scan_stream(mut s, p.text, p.cuts, p.base, p.end, origin.renamed(full), mut out) { seen = true }
+        return true
+    }
+    let most = d.options.max_archive_depth
+    if p.depth + 1 > most {
+        s.logs.say(if most != 0 { .Warn } else { .Trace }, "skipping archive: exceeds max archive depth", [text_field("path", full), plain_field("max_archive_depth", "$most")])
+        return true
+    }
+    let .Some(squeeze) = packing.squeeze else { return d.unpack_bundle(mut s, p, full, p.text, p.cuts, p.base, p.end, packing, origin, mut seen, mut out) }
+    let len = if p.text.len() > p.end.most { squeeze.last_read(s.flow, p) } else if !p.end.fault.is_empty() && p.end.sure < p.text.len() { squeeze.last_sure(s.flow, p) } else { p.text.len() }
+    let stream = unsqueeze(squeeze, p.text[0..len], s.flow, p.cuts, p.base, p.end)
+    if p.end.hold != .None { s.flow.feed(squeeze, p.text, p.base) }
+    if packing.bundle is .Some(b) {
+        // These have to be read from the end, which isn't possible here.
+        if b == .Zip || b == .SevenZip { return false }
+        let .Some(whole) = stream else { return false }
+        return d.unpack_bundle(mut s, p, full, whole.text, whole.cuts, 0, whole.end, packing, origin, mut seen, mut out)
+    }
+    let .Some(whole) = stream else {
+        s.logs.say(.Error, "could read compressed file", [text_field("path", full)])
+        return true
+    }
+    if d.scan_stream(mut s, whole.text, whole.cuts, 0, whole.end, origin.renamed(full), mut out) { seen = true }
+    true
+}
+
+priv fn Origin.renamed(o: Origin, file: [u8]) -> Origin { Origin { file: file.to_vec(), symlink: o.symlink.clone(), commit: o.commit.clone() } }
+
+/// Go through what is in an archive.
+priv fn Detector.unpack_bundle(
+    d: Detector, mut s: Scanner, p: Packed, full: [u8], text: [u8], cuts: [u64], base: u64, end: End, packing: Packing, origin: Origin, mut seen: bool, mut out: Vec<Finding>,
+) -> bool {
+    let .Some(bundle) = packing.bundle else { return true }
+    let outer = full.to_vec()
+    outer.push('!')
+    match bundle {
+        .Tar => {
+            let tar = Tar.new(text, end.clone(), base)
+            while true {
+                match tar.next(mut s.flow) {
+                    .Entry { entry } => {
+                        let e = move entry
+                        if e.folder { continue }
+                        let name = clean_path(e.name)
+                        if d.is_skipped(mut s, p, full, name) { continue }
+                        let going = if e.filled is .Some(filled) {
+                            d.unpack(mut s, Packed { outer: outer.clone(), path: name, text: filled, cuts: [], base: 0, end: e.end.clone(), depth: p.depth + 1 }, origin, mut seen, mut out)
+                        } else { d.unpack(mut s, Packed { outer: outer.clone(), path: name, text: text[e.from..e.to], cuts, base: base + e.from, end: e.end.clone(), depth: p.depth + 1 }, origin, mut seen, mut out) }
+                        if !going { return false }
+                    },
+                    .Done => return true,
+                    .Broken => return false,
+                }
+            }
+        },
+        .Zip => {
+            // It is copied first.
+            if end.hold != .None { s.flow.go_to(base + text.len(), COPY_SIZE) }
+            if !end.fault.is_empty() {
+                s.logs.say(.Error, "could not copy archive file", [text_field("path", full)])
+                return true
+            }
+            let .Some(entries) = read_zip(text) else { return false }
+            // One that isn't a file on its own is copied to one with a random name.
+            let place = if p.depth == 0 && origin.commit is .None { full.to_vec() } else { b"gitleaks-archive".to_vec() }
+            for e in entries {
+                if e.folder { continue }
+                let stream = try { e.open(text, place)? } catch {
+                    Broken { reason } => {
+                        s.logs.say(.Error, "could not open archive inner file", [text_field("path", full), ("error", Field.Text { text: reason })])
+                        continue
+                    },
+                }
+                let name = clean_path(e.name)
+                if d.is_skipped(mut s, p, full, name) { continue }
+                let inner = Packed { outer: outer.clone(), path: name, text: stream.text, cuts: stream.cuts, base: 0, end: stream.end, depth: p.depth + 1 }
+                if !d.unpack(mut s, inner, origin, mut seen, mut out) { return false }
+            }
+        },
+        .SevenZip => {
+            // It is copied first, and its own groups are read on their own.
+            if end.hold != .None { s.flow.go_to(base + text.len(), COPY_SIZE) }
+            if !end.fault.is_empty() {
+                s.logs.say(.Error, "could not copy archive file", [text_field("path", full)])
+                return true
+            }
+            let around = std.mem.replace(mut s.flow, Flow {})
+            defer { s.flow = move around }
+            let z = read_seven(text) ?? return false
+            for i in 0..z.entries.len() {
+                if z.entries[i].folder { continue }
+                let place: (u64, u64, End) = (0, 0, End {})
+                if !z.entries[i].empty {
+                    let group = z.entries[i].group
+                    z.load(text, group, mut s.flow)
+                    place = try { z.find(i, mut s.flow)? } catch {
+                        Broken { reason } => {
+                            z.retry(text, group, 0, mut s.flow)
+                            s.logs.say(.Error, "could not open archive inner file", [text_field("path", full), ("error", Field.Text { text: reason })])
+                            continue
+                        },
+                    }
+                }
+                let (from, to, end) = move place
+                let name = clean_path(z.entries[i].name)
+                if d.is_skipped(mut s, p, full, name) { continue }
+                // An archive that is too deep isn't read at all.
+                let faulty = !end.fault.is_empty() && !d.is_too_deep(p, name)
+                if faulty && packing_of(name) is .None && z.unpack_shaky(text, z.entries[i].group) is .Some(whole) {
+                    let e = z.entries[i]
+                    let r = Shaky { text: whole.text, at: e.at, end: e.at + e.size, gaps: whole.end.gaps, gap: z.past, from: e.at, to: e.at }
+                    if d.scan_shaky(mut s, mut r, origin.renamed(Packed { outer: outer.clone(), path: name, text: [], cuts: [], base: 0, end: End {}, depth: 0 }.full_path()), mut out) { seen = true }
+                    let (group, past) = (e.group, r.gap)
+                    z.retry(text, group, past, mut s.flow)
+                    continue
+                }
+                let inner = if z.entries[i].empty { Packed { outer: outer.clone(), path: name, text: [], cuts: [], base: 0, end, depth: p.depth + 1 } } else {
+                    Packed { outer: outer.clone(), path: name, text: z.stream.text[from..to], cuts: z.stream.cuts, base: from, end, depth: p.depth + 1 }
+                }
+                if !d.unpack(mut s, inner, origin, mut seen, mut out) { return false }
+                if faulty {
+                    let (group, past) = (z.entries[i].group, z.past + 1)
+                    z.retry(text, group, past, mut s.flow)
+                }
+            }
+        },
+        .Rar => {
+            // Only plain files can be skipped in without reading.
+            let seeks = p.depth == 0 && packing.squeeze is .None && end.gulp == std.u64.MAX
+            let len = text.len()
+            let around = std.mem.replace(mut s.flow, Flow {})
+            let under: Vec<Flow> = []
+            if end.hold != .None { under.push(around.clone()) } else if !seeks { under.push(Flow { len: base + text.len(), cuts: cuts.to_vec(), gulp: end.gulp }) }
+            let a = Rar { text, flow: Flow { hold: .Buffer, len, base, under, sure: if end.fault.is_empty() { std.u64.MAX } else { end.sure }, most: end.most, gaps: [(at, why.clone()) for (at, why) in end.gaps] }, fault: end.fault.clone(), again: end.again.clone(), seeks, sure: end.sure, most: end.most }
+            if end.start >= base {
+                a.holders = [f for f in end.holders]
+                a.begin = end.start - base
+            }
+            let going = a.open()
+            while going {
+                let f = try { a.next()? } catch {
+                    _ => {
+                        going = false
+                        break
+                    },
+                } ?? break
+                if f.folder { continue }
+                let name = clean_path(f.name)
+                if d.is_skipped(mut s, p, full, name) { continue }
+                if f.version > 0 {
+                    let packing = packing_of(name)
+                    let stream = a.unpack(f, packing is .None, if packing is .Some(p) { if p.bundle is .Some(.Rar) { MOST_TRIES } else if p.squeeze is .Some(.Xz) { 1 } else { 0 } } else { 0 })
+                    going = d.unpack(mut s, Packed { outer: outer.clone(), path: name, text: stream.text, cuts: stream.cuts, base: 0, end: stream.end.clone(), depth: p.depth + 1 }, origin, mut seen, mut out)
+                } else {
+                    let (from, to, end) = a.stored(f)
+                    let unread = d.is_too_deep(p, name)
+                    s.flow = std.mem.replace(mut a.flow, Flow {})
+                    going = d.unpack(mut s, Packed { outer: outer.clone(), path: name, text: text[from..to], cuts: [], base: from, end, depth: p.depth + 1 }, origin, mut seen, mut out)
+                    a.flow = std.mem.replace(mut s.flow, Flow {})
+                    // Whoever read up to a gap also ran into it.
+                    if a.flow.gap_before(f.to) is .Some(gap) && a.flow.at >= gap && !unread { a.flow.gap += 1 }
+                }
+            }
+            a.take_flow()
+            s.flow = move around
+            if end.hold != .None { s.flow = a.flow.under.remove(0) ?? Flow {} }
+            return going
+        },
+    }
+    true
+}
+
+/// Whether something in this archive isn't even opened.
+priv fn Detector.is_too_deep(d: Detector, p: Packed, name: [u8]) -> bool { packing_of(name) is .Some(_) && p.depth + 2 > d.options.max_archive_depth }
+
+/// Whether the allowlist names something in the outermost archive.
+priv fn Detector.is_skipped(d: Detector, mut s: Scanner, p: Packed, full: [u8], name: [u8]) -> bool {
+    if p.depth > 0 || !s.path_allowed(d, name) { return false }
+    s.logs.say(.Debug, "skipping file: global allowlist", [text_field("path", full)])
+    true
+}
+
+/// Unpack a compressed file. Nothing when it can't even be opened.
+priv fn unsqueeze(kind: Squeeze, input: [u8], flow: Flow, cuts: [u64], base: u64, end: End) -> Option<Stream> {
+    let fault = end.fault
+    match kind {
+        .Gzip => gunzip(input, fault),
+        .Zlib => unzlib(input, fault),
+        .Bzip2 => .Some(bunzip2(input, fault)),
+        .Zstd => .Some(unzstd(input, fault)),
+        .Xz => unxz(input, read_ends(flow, cuts, base, input.len(), end.hold, XZ_INPUT), end),
+        .Lzip => unlzip(input, fault, first_read(flow, cuts, base, input.len(), end, 6)),
+        .Brotli => .Some(unbrotli(input, read_ends(flow, cuts, base, input.len(), end.hold, BROTLI_INPUT), fault)),
+        .Lz4 => .Some(unlz4(input, fault)),
+        .Snappy => .Some(unsnappy(input, fault, false)),
+        .MinLz => .Some(unsnappy(input, fault, true)),
+    }
+}
+
+/// How much of a file can be read that breaks off, by whoever unpacks it.
+priv fn Squeeze.last_read(kind: Squeeze, flow: Flow, p: Packed) -> u64 {
+    let step = kind.step() ?? return p.end.most
+    last_read(flow, p.cuts, p.base, p.text.len(), p.end, 0, step)
+}
+
+/// The same when only the read that runs into the fault gives less.
+priv fn Squeeze.last_sure(kind: Squeeze, flow: Flow, p: Packed) -> u64 {
+    let step = kind.step() ?? return p.text.len()
+    last_sure(flow, p.cuts, p.base, p.text, p.end, 0, step)
+}
+
+fn unzstd(input: [u8], fault: str) -> Stream {
+    let s = Stream {}
+    try { let _ = std.compress.zstd.decompress_into(input, std.u64.MAX, mut s.text)? } catch { _ => return unzstd_damaged(input, fault) }
+    s
+}

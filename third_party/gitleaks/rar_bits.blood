@@ -1,0 +1,307 @@
+/// Reads the packed data of RAR archives, by bits and by Huffman codes.
+namespace gitleaks
+
+/// Why something in an archive ends: at the end of the data, a block or a file, or at a mistake.
+enum RarStop { Eof, Block, File, BlockAndFile, Bad { reason: str } }
+
+fn rar_error(what: str) -> RarStop { RarStop.Bad { reason: "rardecode: $what" } }
+
+const RAR_BUFFER: u64 = 4096
+const RAR_SHORT: str = "decoder expected more data than is in packed file"
+
+/// Fill the buffer with one read. `false` when there is nothing more.
+fn Flow.fill_raw(mut f: Flow) -> bool {
+    f.ahead = std.num.max(f.ahead, f.at)
+    let to = f.source(f.ahead, f.at + RAR_BUFFER - f.ahead)
+    if to <= f.ahead { return false }
+    f.ahead = to
+    true
+}
+
+/// Have `n` bytes in the buffer, or a full one.
+fn Flow.peek_raw(mut f: Flow, n: u64) -> bool {
+    while f.ahead < f.at + std.num.min(n, RAR_BUFFER) { if !f.fill_raw() { return false } }
+    true
+}
+
+/// The packed data of a file. The original gets it in pieces that depend on its buffer, and what the
+/// buffer has afterwards matters for the reads of the next file.
+struct RarFeed {
+    flow: Flow
+    /// Where the data ends.
+    end: u64
+    /// Why reading the archive ends early, if that isn't just its end.
+    fault: str = ""
+    fault_again: str = ""
+    /// What comes after the data. Empty for the end of the file.
+    stop: str = ""
+    /// What is said when it is read again after that.
+    again: str = ""
+    /// Whether it can't be read without a password.
+    locked: bool = false
+}
+
+fn RarFeed.whole(len: u64) -> RarFeed { RarFeed { flow: Flow { at: 0, ahead: len, len }, end: len } }
+
+/// Get the next piece. Returns where it ends.
+fn RarFeed.pull(mut f: RarFeed) -> u64 fails { RarStop } {
+    if f.flow.at >= f.end {
+        if f.stop.is_empty() { fail RarStop.Eof }
+        fail RarStop.Bad { reason: std.mem.replace(mut f.stop, f.again.clone()) }
+    }
+    let want = f.end - f.flow.at
+    if f.flow.ahead <= f.flow.at && !f.flow.peek_raw(want) && (want <= RAR_BUFFER || f.flow.ahead <= f.flow.at) {
+        if !f.flow.why.is_empty() { fail RarStop.Bad { reason: f.flow.why.clone() } }
+        // The original never ends when more than its buffer is missing.
+        if !f.fault.is_empty() {
+            let reason = f.fault.clone()
+            if !f.fault_again.is_empty() { f.fault = f.fault_again.clone() }
+            fail RarStop.Bad { reason }
+        }
+        if f.flow.ahead <= f.flow.at { fail RarStop.Eof }
+        fail RarStop.Bad { reason: "unexpected EOF" }
+    }
+    f.flow.at = std.num.min(f.end, f.flow.ahead)
+    if f.locked { fail rar_error("archived files encrypted, password required") }
+    f.flow.at
+}
+
+/// Reads bits from the highest to the lowest. The last `n` bits of `v` are still to come. In damaged
+/// data there may be more of them than fit, which are like the highest one.
+struct RarBits {
+    feed: RarFeed
+    v: i64 = 0
+    n: u64 = 0
+    at: u64 = 0
+    /// Where the current piece ends.
+    given: u64 = 0
+    /// RAR 5 tells how many bits a block has.
+    limited: bool = false
+    left: i64 = 0
+}
+
+fn RarBits.over(len: u64) -> RarBits { RarBits { feed: RarFeed.whole(len) } }
+
+priv fn RarBits.pull(mut r: RarBits) fails { RarStop } {
+    let at = r.feed.flow.at
+    r.given = r.feed.pull()?
+    r.at = at
+}
+
+/// Whether there are `n` bits.
+@overflow(wrap)
+fn RarBits.ready(mut r: RarBits, b: [u8], n: u64) -> bool fails { RarStop } {
+    while n > r.n {
+        if r.limited && r.left == 0 { return false }
+        if r.at == r.given {
+            try { r.pull()? } catch {
+                RarStop.Eof => {
+                    if r.limited { fail rar_error(RAR_SHORT) }
+                    return false
+                },
+                e => fail e,
+            }
+        }
+        while r.at < r.given && r.n <= 56 {
+            r.v = r.v << 8 | b[r.at].to_i64()
+            r.at += 1
+            r.n += 8
+            if !r.limited { continue }
+            r.left -= 8
+            if r.left <= 0 {
+                let over = (0 - r.left).to_u64()
+                r.left = 0
+                r.v >>= over.to_i64()
+                r.n = r.n - over & 255
+                break
+            }
+        }
+    }
+    true
+}
+
+/// The `n` bits before the last `r.n`.
+@inline(always)
+priv fn RarBits.last(r: RarBits, n: u64) -> u64 { (r.v >> std.num.min(r.n, 63).to_i64()).to_u64() & (1 << n) - 1 }
+
+@inline(always)
+fn RarBits.bits(mut r: RarBits, b: [u8], n: u64) -> u64 fails { RarStop } {
+    if n > r.n && !r.ready(b, n)? { fail RarStop.Eof }
+    if n == 0 { return 0 }
+    r.n -= n
+    r.last(n)
+}
+
+/// Read a byte past the bits that are there already.
+fn RarBits.byte(mut r: RarBits, b: [u8]) -> u8 fails { RarStop } {
+    if r.at == r.given {
+        try { r.pull()? } catch {
+            RarStop.Eof => fail if r.limited { rar_error(RAR_SHORT) } else { RarStop.Eof },
+            e => fail e,
+        }
+    }
+    r.at += 1
+    b[r.at - 1]
+}
+
+fn RarBits.limit(mut r: RarBits, bits: i64) {
+    r.left = bits
+    r.n = 0
+}
+
+/// Give the bytes back that were taken as bits.
+fn RarBits.unshift(mut r: RarBits) {
+    r.at -= r.n / 8
+    r.n = 0
+}
+
+/// A number the way the filters of RAR 3 have them.
+@overflow(wrap)
+fn RarBits.number(mut r: RarBits, b: [u8]) -> u32 fails { RarStop } {
+    let kind = r.bits(b, 2)?
+    if kind != 1 { return r.bits(b, 4 << kind)?.to_u32() }
+    let high = r.bits(b, 4)?
+    if high == 0 { return 0xffff_ff00 | r.bits(b, 8)?.to_u32() }
+    (high << 4 | r.bits(b, 4)?).to_u32()
+}
+
+fn RarBits.many(mut r: RarBits, b: [u8], n: u64) -> Vec<u8> fails { RarStop } {
+    let out: Vec<u8> = []
+    for _ in 0..n { out.push(r.bits(b, 8)?.to_u8()) }
+    out
+}
+
+const RAR_CODE: u64 = 15
+
+/// A Huffman code. Its numbers have 16 bits in the original, which matters when there are too many.
+struct RarCode {
+    limits: [u32; 16] = [0; 16]
+    places: [u32; 16] = [0; 16]
+    symbols: Vec<u16> = []
+    least: u64 = 0
+    quick: u64 = 0
+    /// `symbol << 4 | length` by the next `quick` bits.
+    table: Vec<u32> = []
+}
+
+@overflow(wrap)
+fn RarCode.new(lengths: [u8]) -> RarCode {
+    let c = RarCode {}
+    let counts: [u32; 16] = [0; 16]
+    for n in lengths { if n > 0 { counts[n.to_u64()] += 1 } }
+    for i in 1u64..16 {
+        c.limits[i] = c.limits[i - 1] + (counts[i] << (15 - i).to_u32()) & 0xffff
+        c.places[i] = c.places[i - 1] + counts[i - 1]
+        if c.least == 0 && c.limits[i] > 0 { c.least = i }
+    }
+    c.symbols = Vec.filled(lengths.len(), 0u16)
+    let next = c.places
+    for i in 0..lengths.len() {
+        let n = lengths[i].to_u64()
+        if n == 0 { continue }
+        c.symbols[next[n].to_u64()] = i.to_u16()
+        next[n] += 1
+    }
+    c.quick = if lengths.len() >= 298 { 10 } else { 7 }
+    let bits: u64 = 1
+    for i in 0u64..1 << c.quick {
+        let v = (i << (RAR_CODE - c.quick)).to_u32()
+        while bits < RAR_CODE && v >= c.limits[bits] { bits += 1 }
+        let place = c.place(v, bits)
+        c.table.push((if place < c.symbols.len() { c.symbols[place].to_u32() << 4 } else { 0 }) | bits.to_u32())
+    }
+    c
+}
+
+@overflow(wrap)
+priv fn RarCode.place(c: RarCode, v: u32, bits: u64) -> u64 { c.places[bits].to_u64() + ((v - c.limits[bits - 1] & 0xffff) >> (15 - bits).to_u32()).to_u64() }
+
+@inline(always)
+fn RarCode.read(c: RarCode, mut r: RarBits, b: [u8]) -> u64 fails { RarStop } {
+    if r.n >= RAR_CODE || r.ready(b, RAR_CODE)? {
+        r.n -= RAR_CODE
+        let v = r.last(RAR_CODE).to_u32()
+        if v < c.limits[c.quick] {
+            let entry = c.table[(v >> (RAR_CODE - c.quick).to_u32()).to_u64()]
+            r.n += RAR_CODE - (entry & 15).to_u64()
+            return (entry >> 4).to_u64()
+        }
+        let bits = c.least
+        while bits < RAR_CODE && v >= c.limits[bits] { bits += 1 }
+        r.n += RAR_CODE - bits
+        return c.symbol(v, bits)?
+    }
+    // The end is near.
+    let v: u32 = 0
+    for bits in 1u64..16 {
+        v |= r.bits(b, 1)?.to_u32() << (15 - bits).to_u32()
+        if v < c.limits[bits] { return c.symbol(v, bits)? }
+    }
+    fail rar_error("huffman decode failed")
+}
+
+priv fn RarCode.symbol(c: RarCode, v: u32, bits: u64) -> u64 fails { RarStop } {
+    let place = c.place(v, bits)
+    if place >= c.symbols.len() { fail rar_error("huffman decode failed") }
+    c.symbols[place].to_u64()
+}
+
+/// Read the lengths of the words of a code. They are packed with a code of their own.
+fn RarBits.lengths(mut r: RarBits, b: [u8], mut out: Vec<u8>, len: u64, add: bool) fails { RarStop } {
+    let own: [u8; 20] = [0; 20]
+    let i: u64 = 0
+    while i < 20 {
+        let n = r.bits(b, 4)?
+        if n == 15 {
+            let zeros = r.bits(b, 4)?
+            if zeros > 0 {
+                i += zeros + 2
+                continue
+            }
+        }
+        own[i] = n.to_u8()
+        i += 1
+    }
+    let code = RarCode.new(own)
+    i = 0
+    while i < len {
+        let l = code.read(mut r, b)?
+        if l < 16 {
+            out[i] = if add { out[i] + l.to_u8() & 15 } else { l.to_u8() }
+            i += 1
+            continue
+        }
+        let count = if l == 16 || l == 18 { r.bits(b, 3)? + 3 } else { r.bits(b, 7)? + 11 }
+        let v: u8 = 0
+        if l < 18 {
+            if i == 0 { fail rar_error("invalid huffman code length table") }
+            v = out[i - 1]
+        }
+        for _ in 0..std.num.min(count, len - i) {
+            out[i] = v
+            i += 1
+        }
+    }
+}
+
+/// The same for RAR 2.
+fn RarBits.lengths_20(mut r: RarBits, b: [u8], mut out: Vec<u8>, len: u64) fails { RarStop } {
+    let own: [u8; 19] = [0; 19]
+    for i in 0u64..19 { own[i] = r.bits(b, 4)?.to_u8() }
+    let code = RarCode.new(own)
+    let i: u64 = 0
+    while i < len {
+        let l = code.read(mut r, b)?
+        if l < 16 {
+            out[i] = out[i] + l.to_u8() & 15
+            i += 1
+            continue
+        }
+        if l == 16 && i == 0 { fail rar_error("invalid huffman code length table") }
+        let (count, v) = if l == 16 { (r.bits(b, 2)? + 3, out[i - 1]) } else if l == 17 { (r.bits(b, 3)? + 3, 0u8) } else { (r.bits(b, 7)? + 11, 0u8) }
+        for _ in 0..std.num.min(count, len - i) {
+            out[i] = v
+            i += 1
+        }
+    }
+}

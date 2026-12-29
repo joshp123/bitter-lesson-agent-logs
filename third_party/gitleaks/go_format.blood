@@ -1,0 +1,1118 @@
+/// Go's values as templates see them, and how Go's `fmt` prints them.
+namespace gitleaks
+
+enum GoValue {
+    /// Nothing at all, like `nil`.
+    None,
+    Bool(bool),
+    Int(i64),
+    Int64(i64),
+    Byte(u8),
+    Uint64(u64),
+    F32(f32),
+    F64(f64),
+    Complex { re: f64, im: f64 },
+    Str(Vec<u8>),
+    /// A part of a list in `GoHeap`.
+    List { kind: GoKind, id: u64, from: u64, to: u64 },
+    /// A `map[string]interface {}` in `GoHeap`. Changes to it show everywhere.
+    Dict(u64),
+    /// A `map[string]string`.
+    Words(Vec<(Vec<u8>, Vec<u8>)>),
+    /// A row in `GoHeap`. A `loose` one is a copy that was in an `interface {}`, and has no methods.
+    Finding { row: u64, loose: bool },
+    /// The empty `Fragment` of a finding.
+    NoFragment,
+    Time(GoTime),
+    /// A `time.Duration`, in nanoseconds.
+    Span(i64),
+    Month(i64),
+    WeekDay(i64),
+    Version(GoVersion),
+    /// Sprig's `certificate`.
+    Certificate(GoCertificate),
+    /// A value that Go has as an `interface {}`.
+    Boxed(GoValue),
+}
+
+@derive(Copy, Eq)
+enum GoKind { Any, Text, Int, Group, Finding, Required }
+
+/// The `id` of a list or map that is `nil`.
+const NO_ID: u64 = 0xffffffffffffffff
+
+struct GoHeap {
+    lists: Vec<Vec<GoValue>>
+    dicts: Vec<Vec<(Vec<u8>, GoValue)>>
+    /// The fields of every finding.
+    rows: Vec<Vec<GoValue>>
+    /// UTC, the zone of this machine, and the ones that were asked for.
+    zones: Vec<GoZone>
+    /// How many pointers there are.
+    places: u64 = 0
+    /// When the report started, on the clock of `now`.
+    started: i64
+}
+
+const FINDING_FIELDS: [str; 22] = [
+    "RuleID", "Description", "StartLine", "EndLine", "StartColumn", "EndColumn", "Line", "Match", "Secret", "File", "SymlinkFile", "Commit", "Link",
+    "Entropy", "Author", "Email", "Date", "Message", "Tags", "Fingerprint", "Fragment", "requiredFindings",
+]
+
+fn text_value(text: str) -> GoValue { GoValue.Str(std.bytes.of_str(text)) }
+
+fn GoHeap.new_list(mut h: GoHeap, kind: GoKind, move items: Vec<GoValue>) -> GoValue {
+    let to = items.len()
+    h.lists.push(items)
+    GoValue.List { kind, id: h.lists.len() - 1, from: 0, to }
+}
+
+fn GoHeap.new_dict(mut h: GoHeap, move entries: Vec<(Vec<u8>, GoValue)>) -> GoValue {
+    h.dicts.push(entries)
+    GoValue.Dict(h.dicts.len() - 1)
+}
+
+fn GoHeap.items(h: GoHeap, id: u64, from: u64, to: u64) -> Vec<GoValue> {
+    if id == NO_ID { return [] }
+    [h.lists[id][i].clone() for i in from..to]
+}
+
+fn GoHeap.entry(h: GoHeap, id: u64, key: [u8]) -> Option<GoValue> {
+    if id == NO_ID { return .None }
+    for (k, v) in h.dicts[id] { if k == key { return .Some(v.clone()) } }
+    .None
+}
+
+/// The keys of a map in the order Go prints them.
+fn GoHeap.keys(h: GoHeap, id: u64) -> Vec<Vec<u8>> {
+    if id == NO_ID { return [] }
+    let keys = [k.clone() for (k, _) in h.dicts[id]]
+    keys.sort()
+    keys
+}
+
+/// What is in an `interface {}`, or the value itself.
+fn GoValue.unboxed(v: GoValue) -> GoValue {
+    match v {
+        .Boxed(inner) => if inner is .Finding { row, .. } { GoValue.Finding { row, loose: true } } else { inner.clone() },
+        _ => v.clone(),
+    }
+}
+
+/// The type like Go's `%T`.
+fn GoValue.type_name(v: GoValue) -> str {
+    match v {
+        .None => "<nil>",
+        .Bool(_) => "bool",
+        .Int(_) => "int",
+        .Int64(_) => "int64",
+        .Byte(_) => "uint8",
+        .Uint64(_) => "uint64",
+        .Time(_) => "time.Time",
+        .Span(_) => "time.Duration",
+        .Month(_) => "time.Month",
+        .WeekDay(_) => "time.Weekday",
+        .Version(version) => if version.pointed { "*semver.Version" } else { "semver.Version" },
+        .Certificate(_) => "sprig.certificate",
+        .F32(_) => "float32",
+        .F64(_) => "float64",
+        .Complex { .. } => "complex128",
+        .Str(_) => "string",
+        .List { kind, .. } => match kind {
+            .Any => "[]interface {}",
+            .Text => "[]string",
+            .Int => "[]int",
+            .Group => "[][]interface {}",
+            .Finding => "[]report.Finding",
+            .Required => "[]*report.RequiredFinding",
+        },
+        .Dict(_) => "map[string]interface {}",
+        .Words(_) => "map[string]string",
+        .Finding { .. } => "report.Finding",
+        .NoFragment => "*sources.Fragment",
+        .Boxed(_) => "interface {}",
+    }
+}
+
+fn GoValue.kind_name(v: GoValue) -> str {
+    match v {
+        .None => "invalid",
+        .List { .. } => "slice",
+        .Dict(_) | .Words(_) => "map",
+        .Finding { .. } => "struct",
+        .NoFragment => "ptr",
+        .Time(_) | .Certificate(_) => "struct",
+        .Span(_) => "int64",
+        .Month(_) | .WeekDay(_) => "int",
+        .Version(version) => if version.pointed { "ptr" } else { "struct" },
+        .Boxed(_) => "interface",
+        _ => v.type_name(),
+    }
+}
+
+/// Go's `fmt`, with the flags of the current `%`.
+struct GoPrinter {
+    out: Vec<u8>
+    width: Option<u64> = .None
+    precision: Option<u64> = .None
+    minus: bool = false
+    plus: bool = false
+    sharp: bool = false
+    space: bool = false
+    zero: bool = false
+    /// `%+v` and `%#v`.
+    plus_v: bool = false
+    /// Inside the message about a wrong verb, where values don't use their `String` method.
+    bare: bool = false
+    sharp_v: bool = false
+}
+
+/// `v` like Go's `%v`.
+fn go_show(h: GoHeap, v: GoValue) -> Vec<u8> {
+    if v is .Str(text) { return text.clone() }
+    let p = GoPrinter { out: [] }
+    p.print(h, v, 'v')
+    p.out
+}
+
+/// Go's `fmt.Sprint`.
+fn go_sprint(h: GoHeap, list: Vec<GoValue>) -> Vec<u8> {
+    let p = GoPrinter { out: [] }
+    let after_text = true
+    for v in list {
+        let is_text = v is .Str(_)
+        if !is_text && !after_text { p.out.push(' ') }
+        p.print(h, v, 'v')
+        after_text = is_text
+    }
+    p.out
+}
+
+fn go_sprintln(h: GoHeap, list: Vec<GoValue>) -> Vec<u8> {
+    let p = GoPrinter { out: [] }
+    for i in 0..list.len() {
+        if i > 0 { p.out.push(' ') }
+        p.print(h, list[i], 'v')
+    }
+    p.out.push('\n')
+    p.out
+}
+
+priv const MOST_WIDTH: u64 = 1_000_000
+
+/// Read a number at `at`: the number, whether there is one, and where it ends.
+priv fn parse_width(format: [u8], at: u64, end: u64) -> (Option<u64>, u64) {
+    let i = at
+    let n: u64 = 0
+    while i < end && format[i] >= '0' && format[i] <= '9' {
+        if n > MOST_WIDTH { return (.None, end) }
+        n = n * 10 + (format[i] - '0').to_u64()
+        i += 1
+    }
+    (if i == at { .None } else { .Some(n) }, i)
+}
+
+/// Where in the arguments to go on, for something like `%[2]d`.
+priv struct ArgPlace { arg: u64, at: u64, found: bool, good: bool, moved: bool }
+
+priv fn arg_number(arg: u64, format: [u8], at: u64, args: u64) -> ArgPlace {
+    if at >= format.len() || format[at] != '[' { return ArgPlace { arg, at, found: false, good: true, moved: false } }
+    let bad = ArgPlace { arg, at: at + 1, found: false, good: false, moved: true }
+    if format.len() - at < 3 { return bad }
+    let close = std.bytes.find_byte(format, at + 1, format.len(), ']')
+    if close == format.len() { return bad }
+    bad.at = close + 1
+    let (n, end) = parse_width(format, at + 1, close)
+    let .Some(index) = n else { return bad }
+    if end != close { return bad }
+    if index >= 1 && index <= args { return ArgPlace { arg: index - 1, at: close + 1, found: true, good: true, moved: true } }
+    bad.found = true
+    bad
+}
+
+/// The number for a `*`.
+priv fn star(args: Vec<GoValue>, arg: u64) -> Option<i64> {
+    if arg >= args.len() { return .None }
+    let n: i64 = match args[arg] { .Int(n) | .Int64(n) | .Span(n) | .Month(n) | .WeekDay(n) => n, .Uint64(n) => std.num.min(n, 1u64 << 40).to_i64(), .Byte(b) => b.to_i64(), _ => { return .None } }
+    if n > MOST_WIDTH.to_i64() || n < 0 - MOST_WIDTH.to_i64() { .None } else { .Some(n) }
+}
+
+/// Go's `fmt.Sprintf`.
+fn go_sprintf(h: GoHeap, format: [u8], args: Vec<GoValue>) -> Vec<u8> {
+    let p = GoPrinter { out: [] }
+    let end = format.len()
+    let arg: u64 = 0
+    let moved = false
+    let i: u64 = 0
+    while i < end {
+        let text_end = std.bytes.find_byte(format, i, end, '%')
+        p.out.push_bytes(format[i..text_end])
+        i = text_end + 1
+        if text_end >= end { break }
+        p = GoPrinter { out: p.out }
+        while i < end {
+            match format[i] {
+                '#' => p.sharp = true,
+                '0' => p.zero = true,
+                '+' => p.plus = true,
+                '-' => p.minus = true,
+                ' ' => p.space = true,
+                _ => break,
+            }
+            i += 1
+        }
+        let good = true
+        let place = arg_number(arg, format, i, args.len())
+        arg = place.arg
+        i = place.at
+        if !place.good { good = false }
+        if place.moved { moved = true }
+        let after_index = place.found
+        if i < end && format[i] == '*' {
+            i += 1
+            let n = star(args, arg)
+            if arg < args.len() { arg += 1 }
+            if n is .Some(w) {
+                if w < 0 {
+                    p.minus = true
+                    p.zero = false
+                }
+                p.width = .Some(w.abs().to_u64())
+            } else { p.out.push_bytes(b"%!(BADWIDTH)") }
+            after_index = false
+        } else {
+            let (w, next) = parse_width(format, i, end)
+            p.width = w
+            i = next
+            if after_index && w.is_some() { good = false }
+        }
+        if i + 1 < end && format[i] == '.' {
+            i += 1
+            if after_index { good = false }
+            place = arg_number(arg, format, i, args.len())
+            arg = place.arg
+            i = place.at
+            if !place.good { good = false }
+            if place.moved { moved = true }
+            after_index = place.found
+            if i < end && format[i] == '*' {
+                i += 1
+                let n = star(args, arg)
+                if arg < args.len() { arg += 1 }
+                if n is .Some(size) && size >= 0 { p.precision = .Some(size.to_u64()) } else { p.out.push_bytes(b"%!(BADPREC)") }
+                after_index = false
+            } else {
+                let (size, next) = parse_width(format, i, end)
+                p.precision = .Some(size ?? 0)
+                i = next
+            }
+        }
+        if !after_index {
+            place = arg_number(arg, format, i, args.len())
+            arg = place.arg
+            i = place.at
+            if !place.good { good = false }
+            if place.moved { moved = true }
+        }
+        if i >= end {
+            p.out.push_bytes(b"%!(NOVERB)")
+            break
+        }
+        let len = goregexp.valid_len(format, i)
+        let verb: u32 = if len == 0 { 0xfffd } else { rune_at(format, i, len) }
+        i += std.num.max(len, 1)
+        if verb == '%' {
+            p.out.push('%')
+        } else if !good || arg >= args.len() {
+            p.out.push_bytes(b"%!")
+            push_rune(mut p.out, verb)
+            p.out.push_bytes(std.bytes.of_str(if good { "(MISSING)" } else { "(BADINDEX)" }))
+        } else {
+            if verb == 'v' || verb == 'w' {
+                p.sharp_v = p.sharp
+                p.sharp = false
+                p.plus_v = p.plus
+                p.plus = false
+            }
+            p.print(h, args[arg], verb)
+            arg += 1
+        }
+    }
+    if !moved && arg < args.len() {
+        p = GoPrinter { out: p.out }
+        p.out.push_bytes(b"%!(EXTRA ")
+        for n in arg..args.len() {
+            if n > arg { p.out.push_bytes(b", ") }
+            if args[n] is .None {
+                p.out.push_bytes(b"<nil>")
+            } else {
+                p.out.push_bytes(std.bytes.of_str(args[n].type_name()))
+                p.out.push('=')
+                p.print(h, args[n], 'v')
+            }
+        }
+        p.out.push(')')
+    }
+    p.out
+}
+
+priv fn GoPrinter.pad(mut p: GoPrinter, text: [u8]) {
+    let .Some(width) = p.width else {
+        p.out.push_bytes(text)
+        return
+    }
+    let size: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        at += std.num.max(goregexp.valid_len(text, at), 1)
+        size += 1
+    }
+    let missing = if width > size { width - size } else { 0 }
+    if !p.minus { p.fill(missing) }
+    p.out.push_bytes(text)
+    if p.minus { p.fill(missing) }
+}
+
+priv fn GoPrinter.fill(mut p: GoPrinter, n: u64) {
+    let b: u8 = if p.zero && !p.minus { '0' } else { ' ' }
+    for _ in 0..n { p.out.push(b) }
+}
+
+/// The same, but never with zeros.
+priv fn GoPrinter.pad_spaces(mut p: GoPrinter, text: [u8]) {
+    let zero = p.zero
+    p.zero = false
+    p.pad(text)
+    p.zero = zero
+}
+
+priv fn GoPrinter.bad_verb(mut p: GoPrinter, h: GoHeap, v: GoValue, verb: u32) {
+    p.out.push_bytes(b"%!")
+    push_rune(mut p.out, verb)
+    p.out.push('(')
+    if v is .None {
+        p.out.push_bytes(b"<nil>")
+    } else {
+        p.out.push_bytes(std.bytes.of_str(v.type_name()))
+        p.out.push('=')
+        let bare = p.bare
+        p.bare = true
+        p.print(h, v, 'v')
+        p.bare = bare
+    }
+    p.out.push(')')
+}
+
+fn GoPrinter.print(mut p: GoPrinter, h: GoHeap, v: GoValue, verb: u32) {
+    if v is .Boxed(inner) { return p.print(h, inner, verb) }
+    if verb == 'T' { return p.string(std.bytes.of_str(v.type_name())) }
+    if verb == 'w' || verb == 'p' {
+        match v {
+            .List { .. } | .Dict(_) | .Words(_) | .Finding { .. } | .NoFragment | .Version(_) | .Certificate(_) | .Time(_) => {
+                if verb == 'w' || v is .Finding { .. } || v is .Certificate(_) || v is .Time(_) || (v is .Version(version) && !version.pointed) { return p.bad_verb(h, v, verb) }
+                // Go prints an address, which is different every time.
+                let sharp = p.sharp
+                p.sharp = !sharp
+                p.integer(false, if v is .NoFragment { 0 } else { 0x14000000000 }, 'x', false)
+                p.sharp = sharp
+                return
+            },
+            _ => {},
+        }
+    }
+    if !p.bare && own_text(h, v) is .Some(text) {
+        let shown = match verb { 'v' => !p.sharp_v, 's' | 'q' | 'x' | 'X' => true, _ => false }
+        if shown { return p.print(h, GoValue.Str(text), verb) }
+    }
+    match v {
+        .None => if verb == 'v' { p.pad(b"<nil>") } else { p.bad_verb(h, v, verb) },
+        .Bool(on) => if verb == 'v' || verb == 't' { p.pad(std.bytes.of_str(if on { "true" } else { "false" })) } else { p.bad_verb(h, v, verb) },
+        .Int(n) | .Int64(n) | .Span(n) | .Month(n) | .WeekDay(n) => if !p.integer(n < 0, if n < 0 { (0u64).wrapping_sub(n.to_u64()) } else { n.to_u64() }, verb, true) { p.bad_verb(h, v, verb) },
+        .Uint64(n) => if !p.integer(false, n, verb, false) { p.bad_verb(h, v, verb) },
+        .Time(t) => if verb == 'v' && p.bare { p.time_fields(h, t) } else if verb == 'v' { p.out.push_bytes(std.bytes.of_str(h.go_time(t))) } else {
+            // The fields of Go's struct. The last one is a pointer, which is nothing for UTC.
+            p.out.push('{')
+            p.print(h, GoValue.Uint64(t.nanos.to_u64()), verb)
+            p.separate()
+            p.print(h, GoValue.Int64(t.secs.wrapping_add(62_135_596_800)), verb)
+            p.separate()
+            if match verb { 'v' | 'b' | 'o' | 'd' | 'x' | 'X' => true, _ => false } { p.print(h, GoValue.NoFragment, verb) } else {
+                p.out.push_bytes(b"%!")
+                push_rune(mut p.out, verb)
+                p.out.push_bytes(b"(*time.Location=")
+                p.print(h, GoValue.NoFragment, 'v')
+                p.out.push(')')
+            }
+            p.out.push('}')
+        },
+        .Version(version) => {
+            let parts = [GoValue.Uint64(version.major), GoValue.Uint64(version.minor), GoValue.Uint64(version.patch), text_value(version.pre), text_value(version.build), text_value(version.original)]
+            if version.pointed { p.out.push('&') }
+            if p.sharp_v { p.out.push_bytes(b"semver.Version") }
+            p.out.push('{')
+            let names = ["major", "minor", "patch", "pre", "metadata", "original"]
+            for i in 0..parts.len() {
+                if i > 0 { p.separate() }
+                if p.plus_v || p.sharp_v { p.out.push_bytes(std.bytes.of_str("${names[i]}:")) }
+                p.print(h, parts[i], verb)
+            }
+            p.out.push('}')
+        },
+        .Certificate(c) => {
+            if p.sharp_v { p.out.push_bytes(b"sprig.certificate") }
+            p.out.push('{')
+            if p.plus_v || p.sharp_v { p.out.push_bytes(b"Cert:") }
+            p.print(h, GoValue.Str(c.cert.clone()), verb)
+            p.separate()
+            if p.plus_v || p.sharp_v { p.out.push_bytes(b"Key:") }
+            p.print(h, GoValue.Str(c.key.clone()), verb)
+            p.out.push('}')
+        },
+        .Byte(b) => if !p.integer(false, b.to_u64(), verb, false) { p.bad_verb(h, v, verb) },
+        .F32(f) => if !p.float(f.to_f64(), true, verb) { p.bad_verb(h, v, verb) },
+        .F64(f) => if !p.float(f, false, verb) { p.bad_verb(h, v, verb) },
+        .Complex { re, im } => {
+            if !(verb < 128 && std.bytes.of_str("vbgGxXfFeE").contains(verb.to_u8())) { return p.bad_verb(h, v, verb) }
+            let plus = p.plus
+            p.out.push('(')
+            p.float(re, false, verb)
+            p.plus = true
+            p.float(im, false, verb)
+            p.out.push_bytes(b"i)")
+            p.plus = plus
+        },
+        .Str(text) => match verb {
+            'v' => if p.sharp_v { p.quote(text) } else { p.string(text) },
+            's' => p.string(text),
+            'x' => p.hex(text, "0123456789abcdefx"),
+            'X' => p.hex(text, "0123456789ABCDEFX"),
+            'q' => p.quote(text),
+            _ => p.bad_verb(h, v, verb),
+        },
+        .List { kind, id, from, to } => {
+            if p.sharp_v {
+                p.out.push_bytes(std.bytes.of_str(v.type_name()))
+                if id == NO_ID {
+                    p.out.push_bytes(b"(nil)")
+                    return
+                }
+            }
+            p.out.push(if p.sharp_v { '{' } else { '[' })
+            for i in from..to {
+                if i > from { p.separate() }
+                p.nested(h, h.lists[id][i], verb, kind == .Any)
+            }
+            p.out.push(if p.sharp_v { '}' } else { ']' })
+        },
+        .Dict(id) => {
+            if p.open_map(v, id == NO_ID) { return }
+            let keys = h.keys(id)
+            for i in 0..keys.len() {
+                if i > 0 { p.separate() }
+                p.print(h, GoValue.Str(keys[i].clone()), verb)
+                p.out.push(':')
+                p.nested(h, h.entry(id, keys[i]) ?? GoValue.None, verb, true)
+            }
+            p.out.push(if p.sharp_v { '}' } else { ']' })
+        },
+        .Words(words) => {
+            if p.open_map(v, false) { return }
+            let sorted = words.clone()
+            sorted.sort()
+            for i in 0..sorted.len() {
+                if i > 0 { p.separate() }
+                p.print(h, GoValue.Str(sorted[i].0.clone()), verb)
+                p.out.push(':')
+                p.print(h, GoValue.Str(sorted[i].1.clone()), verb)
+            }
+            p.out.push(if p.sharp_v { '}' } else { ']' })
+        },
+        .Finding { row, .. } => {
+            if p.sharp_v { p.out.push_bytes(b"report.Finding") }
+            p.out.push('{')
+            for i in 0..h.rows[row].len() {
+                if i > 0 { p.separate() }
+                if p.plus_v || p.sharp_v {
+                    p.out.push_bytes(std.bytes.of_str(FINDING_FIELDS[i]))
+                    p.out.push(':')
+                }
+                p.nested(h, h.rows[row][i], verb, false)
+            }
+            p.out.push('}')
+        },
+        .NoFragment => match verb {
+            'v' => if p.sharp_v { p.out.push_bytes(b"(*sources.Fragment)(nil)") } else { p.pad(b"<nil>") },
+            'b' | 'o' | 'd' | 'x' | 'X' => { let _ = p.integer(false, 0, verb, false) },
+            _ => p.bad_verb(h, v, verb),
+        },
+        .Boxed(_) => {},
+    }
+}
+
+/// What the `String` method of a value gives, for the ones that have it.
+priv fn own_text(h: GoHeap, v: GoValue) -> Option<Vec<u8>> {
+    match v {
+        .Time(t) => .Some(h.shown_time(t)),
+        .Span(n) => .Some(std.bytes.of_str(shown_span(n))),
+        .Month(n) => .Some(std.bytes.of_str(if n >= 1 && n <= 12 { MONTHS[(n - 1).to_u64()] } else { "%!Month($n)" })),
+        .WeekDay(n) => .Some(std.bytes.of_str(if n >= 0 && n <= 6 { DAYS[n.to_u64()] } else { "%!Weekday($n)" })),
+        .Version(version) => .Some(std.bytes.of_str(version.shown())),
+        _ => .None,
+    }
+}
+
+/// Print the fields of a time, which happens when its verb is wrong.
+priv fn GoPrinter.time_fields(mut p: GoPrinter, h: GoHeap, t: GoTime) {
+    let named = p.sharp_v || p.plus_v
+    if p.sharp_v { p.out.push_bytes(b"time.Time") }
+    p.out.push('{')
+    if named { p.out.push_bytes(b"wall:") }
+    p.print(h, GoValue.Uint64(t.nanos.to_u64()), 'v')
+    p.separate()
+    if named { p.out.push_bytes(b"ext:") }
+    p.print(h, GoValue.Int64(t.secs.wrapping_add(62_135_596_800)), 'v')
+    p.separate()
+    if named { p.out.push_bytes(b"loc:") }
+    if p.sharp_v { p.out.push_bytes(b"(*time.Location)(") }
+    if t.zone == UTC_ZONE { if p.sharp_v { p.out.push_bytes(b"nil") } else { p.pad(b"<nil>") } } else {
+        // An address, which is different every time.
+        let sharp = p.sharp
+        p.sharp = p.sharp_v || !sharp
+        let _ = p.integer(false, 0x100000000, 'x', false)
+        p.sharp = sharp
+    }
+    if p.sharp_v { p.out.push(')') }
+    p.out.push('}')
+}
+
+/// Print something inside a list, map or struct. There Go shows an empty `interface {}` with every verb.
+priv fn GoPrinter.nested(mut p: GoPrinter, h: GoHeap, v: GoValue, verb: u32, is_any: bool) {
+    // A pointer inside something else shows as an address, which is different every time.
+    if v.unboxed() is .Version(version) && version.pointed && (p.bare || p.sharp_v || !(verb == 'v' || verb == 's' || verb == 'q' || verb == 'x' || verb == 'X')) {
+        match verb {
+            'v' => {
+                if p.sharp_v { p.out.push_bytes(b"(*semver.Version)(") }
+                let sharp = p.sharp
+                p.sharp = p.sharp_v || !sharp
+                let _ = p.integer(false, 0x14000000000, 'x', false)
+                p.sharp = sharp
+                if p.sharp_v { p.out.push(')') }
+            },
+            'b' | 'o' | 'd' | 'x' | 'X' => { let _ = p.integer(false, 0x14000000000, verb, false) },
+            _ => p.bad_verb(h, v, verb),
+        }
+        return
+    }
+    if v is .None && is_any {
+        p.out.push_bytes(std.bytes.of_str(if p.sharp_v { "interface {}(nil)" } else { "<nil>" }))
+    } else {
+        p.print(h, v, verb)
+    }
+}
+
+priv fn GoPrinter.separate(mut p: GoPrinter) {
+    p.out.push_bytes(std.bytes.of_str(if p.sharp_v { ", " } else { " " }))
+}
+
+/// Start a map. True when that is all of it.
+priv fn GoPrinter.open_map(mut p: GoPrinter, v: GoValue, is_nil: bool) -> bool {
+    if !p.sharp_v {
+        p.out.push_bytes(b"map[")
+        return false
+    }
+    p.out.push_bytes(std.bytes.of_str(v.type_name()))
+    p.out.push_bytes(std.bytes.of_str(if is_nil { "(nil)" } else { "{" }))
+    is_nil
+}
+
+/// The text up to the precision.
+priv fn GoPrinter.cut(p: GoPrinter, text: [u8]) -> [u8] from { text } {
+    let .Some(most) = p.precision else { return text }
+    let at: u64 = 0
+    for _ in 0..most {
+        if at >= text.len() { break }
+        at += std.num.max(goregexp.valid_len(text, at), 1)
+    }
+    text[0..at]
+}
+
+priv fn GoPrinter.string(mut p: GoPrinter, text: [u8]) {
+    let shown = p.cut(text).to_vec()
+    p.pad(shown)
+}
+
+priv fn GoPrinter.quote(mut p: GoPrinter, text: [u8]) {
+    let shown = p.cut(text).to_vec()
+    if p.sharp && can_backquote(shown) {
+        let out = b"`".to_vec()
+        out.push_bytes(shown)
+        out.push('`')
+        return p.pad(out)
+    }
+    let out = b"\"".to_vec()
+    let at: u64 = 0
+    while at < shown.len() {
+        let len = goregexp.valid_len(shown, at)
+        if len == 0 {
+            push_byte_code(mut out, shown[at])
+            at += 1
+        } else {
+            push_quoted_rune(mut out, rune_at(shown, at, len), '"', p.plus)
+            at += len
+        }
+    }
+    out.push('"')
+    p.pad(out)
+}
+
+priv fn push_byte_code(mut out: Vec<u8>, b: u8) {
+    out.push_bytes(b"\\x")
+    out.push(std.bytes.of_str("0123456789abcdef")[(b >> 4).to_u64()])
+    out.push(std.bytes.of_str("0123456789abcdef")[(b & 15).to_u64()])
+}
+
+/// One character as Go writes it between quotes.
+priv fn push_quoted_rune(mut out: Vec<u8>, c: u32, quote: u32, ascii: bool) {
+    if c == quote || c == '\\' {
+        out.push('\\')
+        out.push(c.to_u8())
+        return
+    }
+    let visible = if c < 128 { c >= 32 && c < 127 } else { !ascii && printable(c) }
+    if visible { return push_rune(mut out, c) }
+    let short: u8 = match c { 7 => 'a', 8 => 'b', 12 => 'f', '\n' => 'n', '\r' => 'r', '\t' => 't', 11 => 'v', _ => 0 }
+    if short != 0 {
+        out.push('\\')
+        out.push(short)
+        return
+    }
+    if c < 32 || c == 127 { return push_byte_code(mut out, c.to_u8()) }
+    let code = std.bytes.Bytes.new()
+    code.push_str(if c < 0x10000 { "\\u" } else { "\\U" })
+    push_hex(mut code, c, if c < 0x10000 { 4 } else { 8 })
+    out.push_bytes(code.view_of())
+}
+
+priv fn can_backquote(text: [u8]) -> bool {
+    let at: u64 = 0
+    while at < text.len() {
+        let len = goregexp.valid_len(text, at)
+        if len == 0 { return false }
+        let c = rune_at(text, at, len)
+        if c == 0xfeff || (c < 32 && c != '\t') || c == '`' || c == 127 { return false }
+        at += len
+    }
+    true
+}
+
+priv fn GoPrinter.hex(mut p: GoPrinter, text: [u8], digits: str) {
+    let d = std.bytes.of_str(digits)
+    let size = std.num.min(p.precision ?? text.len(), text.len())
+    if size == 0 {
+        if p.width is .Some(w) { p.fill(w) }
+        return
+    }
+    let out: Vec<u8> = []
+    for i in 0..size {
+        if i > 0 && p.space { out.push(' ') }
+        if p.sharp && (i == 0 || p.space) {
+            out.push('0')
+            out.push(d[16])
+        }
+        out.push(d[(text[i] >> 4).to_u64()])
+        out.push(d[(text[i] & 15).to_u64()])
+    }
+    p.pad(out)
+}
+
+/// Print a whole number. False when the verb isn't for numbers.
+priv fn GoPrinter.integer(mut p: GoPrinter, negative: bool, size: u64, verb: u32, signed: bool) -> bool {
+    let whole = if negative { (0u64).wrapping_sub(size) } else { size }
+    match verb {
+        'c' => {
+            let out: Vec<u8> = []
+            push_rune(mut out, if whole > 0x10ffff { 0xfffd } else { whole.to_u32() })
+            p.pad(out)
+            return true
+        },
+        'q' => {
+            let c: u32 = if whole > 0x10ffff || (whole >= 0xd800 && whole < 0xe000) { 0xfffd } else { whole.to_u32() }
+            let out = b"'".to_vec()
+            push_quoted_rune(mut out, c, '\'', p.plus)
+            out.push('\'')
+            p.pad(out)
+            return true
+        },
+        'U' => {
+            let out = b"U+".to_vec()
+            out.push_bytes(digits_of(whole, 16, "0123456789ABCDEF", std.num.max(p.precision ?? 4, 4)))
+            if p.sharp && whole <= 0x10ffff && (if whole < 128 { whole >= 32 && whole < 127 } else { printable(whole.to_u32()) }) {
+                out.push_bytes(b" '")
+                push_rune(mut out, whole.to_u32())
+                out.push('\'')
+            }
+            p.pad_spaces(out)
+            return true
+        },
+        _ => {},
+    }
+    let as_hex = p.sharp_v && !signed && verb == 'v'
+    let base: u64 = match verb { 'v' => if as_hex { 16 } else { 10 }, 'd' => 10, 'b' => 2, 'o' | 'O' => 8, 'x' | 'X' => 16, _ => { return false } }
+    let least: u64 = 0
+    if p.precision is .Some(n) {
+        least = n
+        if n == 0 && size == 0 {
+            let zero = p.zero
+            p.zero = false
+            p.fill(p.width ?? 0)
+            p.zero = zero
+            return true
+        }
+    } else if p.zero && !p.minus && p.width is .Some(w) {
+        least = if (negative || p.plus || p.space) && w > 0 { w - 1 } else { w }
+    }
+    let digits = digits_of(size, base, if verb == 'X' { "0123456789ABCDEF" } else { "0123456789abcdef" }, least)
+    let out: Vec<u8> = []
+    if negative { out.push('-') } else if p.plus { out.push('+') } else if p.space { out.push(' ') }
+    if verb == 'O' { out.push_bytes(b"0o") }
+    if p.sharp || as_hex {
+        match base {
+            2 => out.push_bytes(b"0b"),
+            8 => if digits[0] != '0' { out.push('0') },
+            16 => {
+                out.push('0')
+                out.push(if verb == 'X' { 'X' } else { 'x' })
+            },
+            _ => {},
+        }
+    }
+    out.push_bytes(digits)
+    p.pad_spaces(out)
+    true
+}
+
+priv fn digits_of(n: u64, base: u64, digits: str, least: u64) -> Vec<u8> {
+    let back: Vec<u8> = []
+    let left = n
+    while left > 0 || back.is_empty() {
+        back.push(std.bytes.of_str(digits)[left % base])
+        left /= base
+    }
+    while back.len() < least { back.push('0') }
+    back.reverse()
+    back
+}
+
+/// Print a number with a fraction. False when the verb isn't for such numbers.
+priv fn GoPrinter.float(mut p: GoPrinter, f: f64, small: bool, verb: u32) -> bool {
+    let default: Option<u64> = .None
+    let form: u8 = match verb {
+        'v' => 'g',
+        'b' | 'g' | 'G' | 'x' | 'X' => verb.to_u8(),
+        'f' | 'F' | 'e' | 'E' => {
+            default = .Some(6)
+            if verb == 'F' { 'f' } else { verb.to_u8() }
+        },
+        _ => { return false },
+    }
+    let precision = if p.precision.is_some() { p.precision } else { default }
+    let num = format_float(f, form, precision, small)
+    if num[0] != '-' && num[0] != '+' {
+        let signed = b"+".to_vec()
+        signed.push_bytes(num)
+        num = signed
+    }
+    if p.space && num[0] == '+' && !p.plus { num[0] = ' ' }
+    if num[1] == 'I' || num[1] == 'N' {
+        if num[1] == 'N' && !p.space && !p.plus { num = num[1..num.len()].to_vec() }
+        p.pad_spaces(num)
+        return true
+    }
+    if p.sharp && form != 'b' {
+        let digits: i64 = if form == 'g' || form == 'G' || form == 'x' { if precision is .Some(n) { n.to_i64() } else { 6 } } else { 0 }
+        let tail: Vec<u8> = []
+        let point = false
+        let seen = false
+        let i: u64 = 1
+        while i < num.len() {
+            let b = num[i]
+            if b == '.' {
+                point = true
+            } else if b == 'p' || b == 'P' || ((b == 'e' || b == 'E') && form != 'x' && form != 'X') {
+                tail = num[i..num.len()].to_vec()
+                num.truncate(i)
+            } else {
+                if b != '0' { seen = true }
+                if seen { digits -= 1 }
+            }
+            i += 1
+        }
+        if !point {
+            if num.len() == 2 && num[1] == '0' { digits -= 1 }
+            num.push('.')
+        }
+        while digits > 0 {
+            num.push('0')
+            digits -= 1
+        }
+        num.push_bytes(tail)
+    }
+    if p.plus || num[0] != '+' {
+        if p.zero && !p.minus && p.width is .Some(w) && w > num.len() {
+            p.out.push(num[0])
+            p.fill(w - num.len())
+            p.out.push_bytes(num[1..num.len()])
+            return true
+        }
+        p.pad(num)
+        return true
+    }
+    let bare = num[1..num.len()].to_vec()
+    p.pad(bare)
+    true
+}
+
+/// The digits of a number, and how many of them are before the point.
+priv struct GoDecimal { digits: Vec<u8>, point: i64 }
+
+/// The fewest digits that read back as the same number.
+priv fn shortest_digits(f: f64, small: bool) -> GoDecimal {
+    let text = ""
+    if small { std.text.push_f32_shortest(mut text, f.to_f32()) } else { std.text.push_f64_shortest(mut text, f) }
+    let digits: Vec<u8> = []
+    let point: i64 = 0
+    let before = true
+    let b = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '.' { before = false } else if (b[i] | 0x20) == 'e' {
+            point += parse_exponent(b[i + 1..b.len()])
+            break
+        } else {
+            if digits.is_empty() && b[i] == '0' {
+                if !before { point -= 1 }
+            } else {
+                digits.push(b[i])
+                if before { point += 1 }
+            }
+        }
+        i += 1
+    }
+    tidy(GoDecimal { digits, point })
+}
+
+priv fn parse_exponent(text: [u8]) -> i64 {
+    let n: i64 = 0
+    for b in text { if b >= '0' && b <= '9' { n = n * 10 + (b - '0').to_i64() } }
+    if !text.is_empty() && text[0] == '-' { 0 - n } else { n }
+}
+
+priv fn tidy(move d: GoDecimal) -> GoDecimal {
+    let n = d.digits.len()
+    while n > 0 && d.digits[n - 1] == '0' { n -= 1 }
+    d.digits.truncate(n)
+    if n == 0 { d.point = 0 }
+    d
+}
+
+/// Every digit of a number that isn't negative.
+priv fn exact_digits(f: f64) -> GoDecimal {
+    if f == 0.0 { return GoDecimal { digits: [], point: 0 } }
+    let bits = f.to_bits()
+    let exponent = ((bits >> 52) & 0x7ff).to_i64()
+    let mantissa = bits & ((1u64 << 52) - 1)
+    if exponent == 0 { exponent = 1 } else { mantissa |= 1u64 << 52 }
+    exponent -= 1075
+    while mantissa & 1 == 0 {
+        mantissa >>= 1
+        exponent += 1
+    }
+    // Nine digits in each, the smallest first.
+    let limbs: Vec<u64> = [mantissa % 1_000_000_000, mantissa / 1_000_000_000]
+    let factor: u64 = if exponent < 0 { 5 } else { 2 }
+    let steps = exponent.abs().to_u64()
+    for _ in 0..steps {
+        let carry: u64 = 0
+        for i in 0..limbs.len() {
+            let v = limbs[i] * factor + carry
+            limbs[i] = v % 1_000_000_000
+            carry = v / 1_000_000_000
+        }
+        if carry > 0 { limbs.push(carry) }
+    }
+    let digits: Vec<u8> = []
+    for i in 0..limbs.len() { digits.push_bytes(digits_of(limbs[limbs.len() - 1 - i], 10, "0123456789", 9)) }
+    let skip: u64 = 0
+    while digits[skip] == '0' { skip += 1 }
+    let rest = digits[skip..digits.len()].to_vec()
+    let point = rest.len().to_i64() - (if exponent < 0 { steps.to_i64() } else { 0 })
+    tidy(GoDecimal { digits: rest, point })
+}
+
+/// Keep `n` digits. A half goes to the even side.
+priv fn rounded(move d: GoDecimal, n: i64) -> GoDecimal {
+    if n < 0 { return GoDecimal { digits: [], point: 0 } }
+    let keep = n.to_u64()
+    if keep >= d.digits.len() { return d }
+    let up = d.digits[keep] >= '5'
+    if d.digits[keep] == '5' && keep + 1 == d.digits.len() { up = keep > 0 && (d.digits[keep - 1] - '0') % 2 == 1 }
+    d.digits.truncate(keep)
+    if up {
+        let i = keep
+        while i > 0 && d.digits[i - 1] == '9' { i -= 1 }
+        d.digits.truncate(i)
+        if i == 0 {
+            d.digits.push('1')
+            d.point += 1
+        } else {
+            d.digits[i - 1] += 1
+        }
+    }
+    tidy(d)
+}
+
+/// Go's `strconv.FormatFloat`. Without a precision it takes the fewest digits.
+fn format_float(f: f64, form: u8, precision: Option<u64>, small: bool) -> Vec<u8> {
+    if f.is_nan() { return b"NaN".to_vec() }
+    let out: Vec<u8> = []
+    if f.to_bits() >> 63 == 1 { out.push('-') }
+    let size = f.abs()
+    if size.is_infinite() {
+        if out.is_empty() { out.push('+') }
+        out.push_bytes(b"Inf")
+        return out
+    }
+    if form == 'b' || form == 'x' || form == 'X' {
+        push_binary_float(mut out, size, form, precision, small)
+        return out
+    }
+    let lower = form | 0x20
+    let .Some(wanted) = precision else {
+        let d = shortest_digits(size, small)
+        let n = d.digits.len().to_i64()
+        match lower {
+            'e' => push_scientific(mut out, d, n - 1, form),
+            'f' => push_plain(mut out, d, n - d.point),
+            _ => {
+                let exponent = d.point - 1
+                if exponent < -4 || exponent >= 6 { push_scientific(mut out, d, n - 1, form - 2) } else { push_plain(mut out, d, std.num.max(n - d.point, 0)) }
+            },
+        }
+        return out
+    }
+    let places = wanted.to_i64()
+    let exact = exact_digits(size)
+    match lower {
+        'e' => push_scientific(mut out, rounded(exact, places + 1), places, form),
+        'f' => {
+            let keep = exact.point + places
+            push_plain(mut out, rounded(exact, keep), places)
+        },
+        _ => {
+            if places == 0 { places = 1 }
+            let d = rounded(exact, places)
+            let n = d.digits.len().to_i64()
+            let most = if places > n && n >= d.point { n } else { places }
+            let exponent = d.point - 1
+            if exponent < -4 || exponent >= most {
+                push_scientific(mut out, d, std.num.min(places, n) - 1, form - 2)
+            } else {
+                push_plain(mut out, d, std.num.max((if places > d.point { n } else { places }) - d.point, 0))
+            }
+        },
+    }
+    out
+}
+
+priv fn push_scientific(mut out: Vec<u8>, d: GoDecimal, places: i64, mark: u8) {
+    out.push(if d.digits.is_empty() { '0' } else { d.digits[0] })
+    if places > 0 {
+        out.push('.')
+        for i in 1..places.to_u64() + 1 { out.push(if i < d.digits.len() { d.digits[i] } else { '0' }) }
+    }
+    out.push(mark)
+    let exponent = if d.digits.is_empty() { 0 } else { d.point - 1 }
+    out.push(if exponent < 0 { '-' } else { '+' })
+    out.push_bytes(digits_of(exponent.abs().to_u64(), 10, "0123456789", 2))
+}
+
+priv fn push_plain(mut out: Vec<u8>, d: GoDecimal, places: i64) {
+    if d.point > 0 {
+        for i in 0..d.point.to_u64() { out.push(if i < d.digits.len() { d.digits[i] } else { '0' }) }
+    } else {
+        out.push('0')
+    }
+    if places <= 0 { return }
+    out.push('.')
+    for i in 0..places {
+        let at = d.point + i
+        out.push(if at >= 0 && at.to_u64() < d.digits.len() { d.digits[at.to_u64()] } else { '0' })
+    }
+}
+
+/// `%b` and `%x`.
+priv fn push_binary_float(mut out: Vec<u8>, f: f64, form: u8, precision: Option<u64>, small: bool) {
+    let bits = f.to_bits()
+    let exponent = ((bits >> 52) & 0x7ff).to_i64()
+    let mantissa = bits & ((1u64 << 52) - 1)
+    if exponent == 0 { exponent = 1 } else { mantissa |= 1u64 << 52 }
+    exponent -= 1023
+    if form == 'b' {
+        let shift: i64 = 52
+        if small {
+            // As many bits as the smaller type has.
+            shift = 23
+            if f == 0.0 { exponent = -126 } else {
+                mantissa >>= 29
+                while exponent < -126 {
+                    mantissa >>= 1
+                    exponent += 1
+                }
+            }
+        }
+        out.push_bytes(digits_of(mantissa, 10, "0123456789", 1))
+        out.push('p')
+        exponent -= shift
+        if exponent >= 0 { out.push('+') } else { out.push('-') }
+        out.push_bytes(digits_of(exponent.abs().to_u64(), 10, "0123456789", 1))
+        return
+    }
+    if mantissa == 0 { exponent = 0 }
+    let m = mantissa << 8
+    while m != 0 && m & (1u64 << 60) == 0 {
+        m <<= 1
+        exponent -= 1
+    }
+    if precision is .Some(places) && places < 15 {
+        let shift = places.to_u32() * 4
+        let extra = (m << shift) & ((1u64 << 60) - 1)
+        m >>= 60 - shift
+        if extra | (m & 1) > 1u64 << 59 { m += 1 }
+        m <<= 60 - shift
+        if m & (1u64 << 61) != 0 {
+            m >>= 1
+            exponent += 1
+        }
+    }
+    let digits = std.bytes.of_str(if form == 'X' { "0123456789ABCDEF" } else { "0123456789abcdef" })
+    out.push('0')
+    out.push(form)
+    out.push('0' + ((m >> 60) & 1).to_u8())
+    m = (m & ((1u64 << 60) - 1)) << 4
+    if precision is .Some(places) {
+        if places > 0 { out.push('.') }
+        for _ in 0..places {
+            out.push(digits[(m >> 60) & 15])
+            m = (m & ((1u64 << 60) - 1)) << 4
+        }
+    } else if m != 0 {
+        out.push('.')
+        while m != 0 {
+            out.push(digits[(m >> 60) & 15])
+            m = (m & ((1u64 << 60) - 1)) << 4
+        }
+    }
+    out.push(if form == 'X' { 'P' } else { 'p' })
+    out.push(if exponent < 0 { '-' } else { '+' })
+    out.push_bytes(digits_of(exponent.abs().to_u64(), 10, "0123456789", 2))
+}

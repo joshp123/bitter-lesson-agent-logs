@@ -1,0 +1,2046 @@
+namespace bitter_logs
+
+// Immutable pack + hash-chained manifest repository store.
+//
+// Directory layout:
+//   <repo>/packs/<2hex>/<pack_id>.pack      (write-once; prunable on collector spools after dual-copy confirmation)
+//   <repo>/manifests/<stream>/<ep>/<seq>.pb (write-once hash-chained Protobuf manifests)
+//   <repo>/streams/<stream>/epoch           (monotonic server-issued writer_epoch)
+//   <repo>/streams/<stream>/HEAD            ("<epoch>:<seq>:<digest>")
+//   <repo>/streams/<stream>/seen/<batch_id> (durable retry lookup beyond HEAD)
+//   <repo>/index/chunks.pb                  (rebuildable dedup index that persists across spool pruning)
+
+pub struct StreamHead {
+    pub writer_epoch: u64
+    pub sequence: u64
+    pub digest: str
+}
+
+pub struct ChunkLocation {
+    pub pack_id: str
+    pub offset: u64
+    pub length: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct ChunkIndex {
+    pub handle: u64
+}
+
+pub struct CommitResult {
+    pub already_committed: bool
+    pub committed_digest: str
+    pub sequence: u64
+}
+
+pub struct ManifestRecord {
+    pub writer_epoch: u64
+    pub sequence: u64
+    pub path: str
+    pub digest: str
+    pub batch: CommitBatch
+}
+
+priv fn verify_repo_core_dirs_intact(repo_dir: str) needs { Native, std.sys.Fs } fails { Error } {
+    let required: [str; 3] = ["packs", "manifests", "streams"]
+    for name in required {
+        let p = "${repo_dir}/${name}"
+        let resolved = match canonical_realpath(p) {
+            .Some(rp) => rp
+            .None => p.clone()
+        }
+        let st = std.sys.Fs.stat(resolved) catch {
+            std.sys.IoError { .. } => fail error(
+                .BrokenManifestChain,
+                "repository metadata directory missing (${p}); refusing to recreate or discard archived packs",
+            )
+        }
+        if !(st.kind is .Dir) {
+            fail error(
+                .BrokenManifestChain,
+                "repository directory ${p} is not a directory",
+            )
+        }
+    }
+}
+
+pub fn init_repo(repo_dir: str) needs { Native, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let id_path = "${repo_dir}/REPO_ID"
+    let has_id = std.sys.Fs.exists(id_path) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "exists REPO_ID failed: ${path}")
+    }
+    let has_packs = !store_list_pack_ids(repo_dir)?.is_empty()
+    if has_id || has_packs {
+        // Existing repository: NEVER silently recreate missing `manifests/`, `streams/`,
+        // or `packs/` directories (which would let orphan GC delete committed packs!).
+        verify_repo_core_dirs_intact(repo_dir)?
+    }
+
+    let subdirs: [str; 6] = [
+        repo_dir.clone(),
+        "${repo_dir}/packs",
+        "${repo_dir}/manifests",
+        "${repo_dir}/streams",
+        "${repo_dir}/index",
+        "${repo_dir}/tmp",
+    ]
+    for d in subdirs {
+        let ex = std.sys.Fs.exists(d) catch { std.sys.IoError { .. } => false }
+        if !ex {
+            make_private_dir(d)?
+        } else {
+            let _ = Native.chmod_path(std.bytes.of_str(d).view_of(), 0o700u32)
+        }
+    }
+
+    if !has_id {
+        let now_w = std.sys.Clock.wall().ns
+        let now_m = std.sys.Clock.now()
+        let rid = blake3_hex(std.bytes.of_str("bitter-logs-repo-id:${repo_dir}:${now_w}:${now_m}").view_of())
+        let tmp_id = "${repo_dir}/tmp/repo-id-${now_m}.tmp"
+        let _ = write_immutable_file_durable(
+            repo_dir,
+            id_path,
+            tmp_id,
+            std.bytes.of_str("${rid}\n").view_of(),
+        )?
+    }
+}
+
+pub fn verify_repo_exists(repo_dir: str) needs { Native, std.sys.Fs } fails { Error } {
+    let dir_exists = std.sys.Fs.exists(repo_dir) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "exists repo failed: ${path}")
+    }
+    if !dir_exists {
+        fail error(.NotFound, "repository does not exist: ${repo_dir}")
+    }
+    let has_id = std.sys.Fs.exists("${repo_dir}/REPO_ID") catch {
+        std.sys.IoError { .. } => false
+    }
+    if !has_id {
+        fail error(.NotFound, "not a bitter-logs repository (missing REPO_ID): ${repo_dir}")
+    }
+    verify_repo_core_dirs_intact(repo_dir)?
+}
+
+pub fn store_repo_id(repo_dir: str) -> str needs { std.sys.Fs } fails { Error } {
+    let id_path = "${repo_dir}/REPO_ID"
+    let raw = std.sys.Fs.read_text(id_path) catch {
+        std.sys.IoError { path, .. } => fail error(.NotFound, "missing REPO_ID: ${path}")
+        std.Malformed { .. } => fail error(.CorruptHead, "REPO_ID is not utf-8")
+    }
+    let rid = raw.trim().clone()
+    if !is_valid_hex_id(rid) {
+        fail error(.CorruptHead, "corrupt REPO_ID in ${repo_dir}")
+    }
+    rid
+}
+
+// Verifies that EVERY committed manifest has a matching durable commit receipt in
+// `streams/<id>/seen/<batch_id>` AND every receipt in `seen/` matches a committed
+// manifest (strict bijection), so neither lost HEAD/manifests nor deleted commit
+// receipts can pass verification, pruning, or recovery.
+priv fn verify_seen_receipts_match_manifests(
+    repo_dir: str,
+    stream_id: str,
+    manifests: [ManifestRecord],
+) needs { std.sys.Fs } fails { Error } {
+    let seen_dir = "${stream_dir(repo_dir, stream_id)}/seen"
+    let seen_exists = std.sys.Fs.exists(seen_dir) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "cannot inspect seen directory ${path}")
+    }
+    if !seen_exists {
+        if !manifests.is_empty() {
+            fail error(
+                .BrokenManifestChain,
+                "seen receipt directory missing while ${manifests.len()} manifest(s) exist for ${stream_id}",
+            )
+        }
+        return
+    }
+    let expected: Map<str, str> = Map.new()
+    for m in manifests {
+        expected.insert(m.batch.batch_id.clone(), "${m.writer_epoch}:${m.sequence}:${m.digest}")
+    }
+    let entries = std.sys.Fs.list(seen_dir) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "cannot list seen directory ${path}")
+    }
+    let matched: u64 = 0
+    for se in entries {
+        let sp = "${seen_dir}/${se.name}"
+        let txt = std.sys.Fs.read_text(sp) catch {
+            std.sys.IoError { path, .. } => fail error(.Io, "read seen receipt failed: ${path}")
+            std.Malformed { .. } => fail error(.CorruptHead, "seen receipt is not utf-8: ${sp}")
+        }
+        let actual = txt.trim()
+        match expected.lookup(se.name) {
+            .Some(exp) => {
+                if exp != actual {
+                    fail error(
+                        .BrokenManifestChain,
+                        "seen receipt ${se.name} (${actual}) disagrees with manifest chain (${exp}) for ${stream_id}",
+                    )
+                }
+                matched += 1
+            }
+            .None => fail error(
+                .BrokenManifestChain,
+                "orphaned or conflicting seen receipt ${se.name} (${actual}) has no matching manifest for ${stream_id}",
+            )
+        }
+    }
+    if matched != expected.len() {
+        fail error(
+            .BrokenManifestChain,
+            "missing commit receipt(s) in seen/ for ${stream_id}: found ${matched}, expected ${expected.len()}",
+        )
+    }
+}
+
+// Verifies the COMPLETE manifest chain for `stream_id` from sequence 1..head.sequence:
+// contiguous sequence numbers, valid prev_batch_digest links, exact HEAD match, and
+// exact consistency with all durable commit receipts under `streams/<id>/seen/`.
+pub fn verify_stream_manifest_chain(
+    repo_dir: str,
+    stream_id: str,
+    head: StreamHead,
+) needs { std.sys.Fs } fails { Error } {
+    let manifests = list_stream_manifests(repo_dir, stream_id)?
+    if head.sequence == 0u64 {
+        if !manifests.is_empty() {
+            fail error(.BrokenManifestChain, "manifests exist while HEAD is empty for ${stream_id}")
+        }
+        verify_seen_receipts_match_manifests(repo_dir, stream_id, manifests.view_of())?
+        return
+    }
+    if manifests.len() < head.sequence {
+        fail error(
+            .BrokenManifestChain,
+            "missing manifest(s) in chain for ${stream_id}: expected ${head.sequence}, found ${manifests.len()}",
+        )
+    }
+    let prev_digest = ""
+    let expected_seq: u64 = 1
+    let last_ep: u64 = 0
+    let last_seq: u64 = 0
+    let last_digest = ""
+    for m in manifests {
+        validate_required_features(m.batch.required_features)?
+        if m.sequence > head.sequence {
+            fail error(.BrokenManifestChain, "manifest seq ${m.sequence} exceeds HEAD seq ${head.sequence} for ${stream_id}")
+        }
+        if m.sequence != expected_seq || m.batch.prev_batch_digest != prev_digest {
+            fail error(.BrokenManifestChain, "broken manifest chain at seq ${m.sequence} for ${stream_id}")
+        }
+        prev_digest = m.digest.clone()
+        last_ep = m.writer_epoch
+        last_seq = m.sequence
+        last_digest = m.digest.clone()
+        expected_seq += 1
+    }
+    if last_seq != head.sequence || last_ep != head.writer_epoch || last_digest != head.digest {
+        fail error(
+            .BrokenManifestChain,
+            "HEAD (${head.writer_epoch}:${head.sequence}:${head.digest}) disagrees with manifest chain tip (${last_ep}:${last_seq}:${last_digest})",
+        )
+    }
+    verify_seen_receipts_match_manifests(repo_dir, stream_id, manifests.view_of())?
+}
+
+pub struct VerifiedStreamSnapshot {
+    pub head: StreamHead
+    pub manifests: Vec<ManifestRecord>
+    pub manifest_bytes: Map<u64, Vec<u8>>
+}
+
+// Takes one atomic, stream-locked, verified snapshot of `stream_id` strictly bounded
+// to `1..head.sequence` (with verified raw bytes pinned by digest). Replication uses
+// this single immutable snapshot across all targets so a concurrent uncommitted capture
+// can NEVER leak an uncommitted manifest past HEAD and fork history.
+pub fn snapshot_verified_stream(
+    repo_dir: str,
+    stream_id: str,
+) -> VerifiedStreamSnapshot needs { Native, std.sys.Fs } fails { Error } {
+    let lock_fd = acquire_stream_lock(repo_dir, stream_id)?
+    defer release_stream_lock(lock_fd)
+    let head = read_stream_head(repo_dir, stream_id)?
+    verify_stream_manifest_chain(repo_dir, stream_id, head)?
+    let all_ms = list_stream_manifests(repo_dir, stream_id)?
+    let bounded: Vec<ManifestRecord> = []
+    let raw_map: Map<u64, Vec<u8>> = Map.new()
+    for m in all_ms {
+        if m.sequence > head.sequence {
+            fail error(
+                .BrokenManifestChain,
+                "manifest seq ${m.sequence} exceeds verified HEAD seq ${head.sequence} for ${stream_id}",
+            )
+        }
+        let raw = std.sys.Fs.read(m.path) catch {
+            std.sys.IoError { path, .. } => fail error(.Io, "read verified manifest failed: ${path}")
+        }
+        if blake3_hex(raw.view_of()) != m.digest {
+            fail error(.BrokenManifestChain, "manifest digest changed during snapshot for ${stream_id} seq ${m.sequence}")
+        }
+        raw_map.insert(m.sequence, raw)
+        bounded.push(m.clone())
+    }
+    VerifiedStreamSnapshot {
+        head: head,
+        manifests: bounded,
+        manifest_bytes: raw_map,
+    }
+}
+
+pub fn verify_stream_head_manifest(
+    repo_dir: str,
+    stream_id: str,
+    head: StreamHead,
+) needs { std.sys.Fs } fails { Error } {
+    verify_stream_manifest_chain(repo_dir, stream_id, head)?
+}
+
+pub fn acquire_repo_pack_lock(
+    repo_dir: str,
+) -> i64 needs { Native, std.sys.Fs } fails { Error } {
+    let pdir = "${repo_dir}/packs"
+    let ex = std.sys.Fs.exists(pdir) catch { std.sys.IoError { .. } => false }
+    if !ex {
+        make_private_dir(pdir)?
+    }
+    lock_file_exclusive("${pdir}/.packs.lock")?
+}
+
+pub fn release_repo_pack_lock(fd: i64) needs { Native } {
+    unlock_file(fd)
+}
+
+// Shared receiver lease held by `serve-stdio` and local `replicate` while staging packs
+// and committing manifests. `gc_unreferenced_repo_packs` takes a non-blocking exclusive
+// lock on `.receive.lock` so orphan GC NEVER deletes a pack between `PUT_PACK` and
+// `COMMIT_MANIFEST`, while lock order (`.receive.lock` SH -> `.packs.lock` EX -> `.writer.lock` EX,
+// with GC using `LOCK_EX | LOCK_NB`) guarantees zero deadlock.
+pub fn acquire_receive_lease_shared(
+    repo_dir: str,
+) -> i64 needs { Native, std.sys.Fs } fails { Error } {
+    let pdir = "${repo_dir}/packs"
+    let ex = std.sys.Fs.exists(pdir) catch { std.sys.IoError { .. } => false }
+    if !ex {
+        make_private_dir(pdir)?
+    }
+    lock_file_shared("${pdir}/.receive.lock")?
+}
+
+pub fn try_acquire_receive_lease_exclusive(
+    repo_dir: str,
+) -> Option<i64> needs { Native, std.sys.Fs } fails { Error } {
+    let pdir = "${repo_dir}/packs"
+    let ex = std.sys.Fs.exists(pdir) catch { std.sys.IoError { .. } => false }
+    if !ex {
+        make_private_dir(pdir)?
+    }
+    try_lock_file_exclusive("${pdir}/.receive.lock")?
+}
+
+pub fn release_receive_lease(fd: i64) needs { Native } {
+    unlock_file(fd)
+}
+
+pub fn acquire_stream_lock(
+    repo_dir: str,
+    stream_id: str,
+) -> i64 needs { Native, std.sys.Fs } fails { Error } {
+    if !is_valid_stream_id(stream_id) {
+        fail error(.InvalidConfig, "invalid stream_id: ${stream_id}")
+    }
+    let sdir = stream_dir(repo_dir, stream_id)
+    make_private_dir(sdir)?
+    lock_file_exclusive("${sdir}/.writer.lock")?
+}
+
+pub fn release_stream_lock(fd: i64) needs { Native } {
+    unlock_file(fd)
+}
+
+// Reconciles an interrupted commit around the durable commit point (`seen/<batch_id>`):
+// - Manifest past HEAD WITH matching `seen/<batch_id>`: transaction committed before HEAD
+//   updated -> roll forward into `HEAD`.
+// - Strictly ONE tail manifest at `HEAD + 1` WITHOUT `seen/<batch_id>` AND WITH intact
+//   `streams/<id>/epoch`: crash aborted right before commit point -> remove that single
+//   uncommitted tail manifest so capture/replication never strands.
+// - Missing stream metadata (e.g. `streams/<id>/epoch` absent while manifests exist) or
+//   multiple manifests lacking `seen` markers: ALWAYS fail closed without deleting history!
+// Caller MUST hold `acquire_stream_lock(repo_dir, stream_id)`.
+pub fn reconcile_interrupted_stream_head_unlocked(
+    repo_dir: str,
+    stream_id: str,
+) -> StreamHead needs { Native, std.sys.Fs } fails { Error } {
+    let head = read_stream_head(repo_dir, stream_id)?
+    let manifests = list_stream_manifests(repo_dir, stream_id)?
+    let sdir = stream_dir(repo_dir, stream_id)
+    let ep_path = "${sdir}/epoch"
+    let ep_exists = std.sys.Fs.exists(ep_path) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "cannot inspect epoch metadata ${path}; refusing destructive recovery")
+    }
+    let seen_dir = "${sdir}/seen"
+    let needs_seen_inspection = (!manifests.is_empty() && !ep_exists)
+        || for m in manifests {
+            if m.sequence > head.sequence {
+                break true
+            }
+        } else {
+            false
+        }
+    let seen_names: Set<str> = Set.new()
+    if needs_seen_inspection {
+        // Authoritatively list `seen/` before any rollback decision: if `seen/` is missing,
+        // fail closed with BrokenManifestChain; if unreadable (0000/0100) or EIO/EACCES,
+        // fail closed with Io. NEVER delete an ambiguous manifest!
+        let seen_dir_exists = std.sys.Fs.exists(seen_dir) catch {
+            std.sys.IoError { path, .. } => fail error(
+                .Io,
+                "cannot inspect seen receipt directory ${path}; refusing destructive recovery",
+            )
+        }
+        if !seen_dir_exists {
+            fail error(
+                .BrokenManifestChain,
+                "manifests exist for stream ${stream_id} but seen receipt directory (${seen_dir}) is missing; refusing destructive recovery",
+            )
+        }
+        let seen_entries = std.sys.Fs.list(seen_dir) catch {
+            std.sys.IoError { path, .. } => fail error(
+                .Io,
+                "cannot inspect seen receipt directory ${path}; refusing destructive recovery",
+            )
+        }
+        for se in seen_entries {
+            let _ = seen_names.insert(se.name.clone())
+        }
+    }
+    if !manifests.is_empty() && !ep_exists {
+        // Distinguish an interrupted FIRST replication (valid seen marker exists for every
+        // manifest, crash occurred right before writing epoch/HEAD) from missing/moved
+        // stream metadata (seen markers absent -> MUST fail closed and never delete!).
+        let all_seen = for m in manifests {
+            if !seen_names.contains(m.batch.batch_id) {
+                break false
+            }
+        } else {
+            true
+        }
+        if !all_seen {
+            fail error(
+                .BrokenManifestChain,
+                "manifests exist for stream ${stream_id} but stream metadata (${ep_path}) is missing; refusing destructive recovery",
+            )
+        }
+    }
+    let active_epoch: u64 = if ep_exists {
+        let txt = std.sys.Fs.read_text(ep_path) catch {
+            std.sys.IoError { path, .. } => fail error(.Io, "read epoch failed: ${path}")
+            std.Malformed { .. } => fail error(.CorruptHead, "epoch is not utf-8")
+        }
+        std.num.parse_u64(txt.trim()) catch {
+            std.Malformed { .. } => fail error(.CorruptHead, "malformed epoch")
+            std.Overflow { .. } => fail error(.CorruptHead, "epoch overflow")
+        }
+    } else {
+        head.writer_epoch
+    }
+
+    let cur_ep = head.writer_epoch
+    let cur_seq = head.sequence
+    let cur_dig = head.digest.clone()
+    let healed = false
+    let max_seq = if manifests.is_empty() { 0u64 } else { manifests[manifests.len() - 1].sequence }
+
+    for m in manifests {
+        if m.sequence <= cur_seq {
+            continue
+        }
+        let seen_path = "${seen_dir}/${m.batch.batch_id}"
+        let seen_in_dir = seen_names.contains(m.batch.batch_id)
+        let seen_stat_ok = std.sys.Fs.exists(seen_path) catch {
+            std.sys.IoError { path, .. } => fail error(
+                .Io,
+                "cannot inspect seen receipt ${path}; refusing destructive recovery",
+            )
+        }
+        if !seen_in_dir && !seen_stat_ok {
+            // ONLY allow rolling back a single uncommitted tail manifest right at cur_seq + 1
+            // whose parent matches cur_dig and whose epoch was issued by this stream!
+            if m.sequence == cur_seq + 1u64
+                && m.sequence == max_seq
+                && m.batch.prev_batch_digest == cur_dig
+                && m.writer_epoch <= active_epoch
+            {
+                std.sys.Fs.remove(m.path) catch {
+                    std.sys.IoError { path, .. } => fail error(.Io, "cleanup uncommitted tail manifest failed: ${path}")
+                }
+                continue
+            }
+            fail error(
+                .BrokenManifestChain,
+                "manifest seq ${m.sequence} beyond HEAD lacks seen marker and is not a clean tail abort; refusing destructive recovery",
+            )
+        }
+        if m.sequence != cur_seq + 1u64 || m.batch.prev_batch_digest != cur_dig {
+            fail error(
+                .BrokenManifestChain,
+                "unreconcilable committed manifest at seq ${m.sequence} beyond HEAD seq ${cur_seq}",
+            )
+        }
+        let seen_txt = std.sys.Fs.read_text(seen_path) catch {
+            std.sys.IoError { path, .. } => fail error(.BrokenManifestChain, "read seen marker failed: ${path}")
+            std.Malformed { .. } => fail error(.CorruptHead, "corrupt seen marker")
+        }
+        let expected_rec = "${m.writer_epoch}:${m.sequence}:${m.digest}"
+        if seen_txt.trim() != expected_rec {
+            fail error(.BrokenManifestChain, "seen marker disagrees with manifest seq ${m.sequence}")
+        }
+        cur_ep = m.writer_epoch
+        cur_seq = m.sequence
+        cur_dig = m.digest.clone()
+        healed = true
+    }
+
+    if healed {
+        let record = "${cur_ep}:${cur_seq}:${cur_dig}\n"
+        if !ep_exists || cur_ep > active_epoch {
+            write_private_durable(ep_path, std.bytes.of_str("${cur_ep}\n").view_of())?
+        }
+        write_private_durable("${sdir}/HEAD", std.bytes.of_str(record).view_of())?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(sdir)) catch {
+            std.sys.IoError { path, .. } => fail error(.Io, "sync stream dir failed: ${path}")
+        }
+    }
+    let final_head = StreamHead {
+        writer_epoch: cur_ep,
+        sequence: cur_seq,
+        digest: cur_dig,
+    }
+    verify_stream_manifest_chain(repo_dir, stream_id, final_head)?
+    final_head
+}
+
+pub fn reconcile_interrupted_stream_head(
+    repo_dir: str,
+    stream_id: str,
+) -> StreamHead needs { Native, std.sys.Fs } fails { Error } {
+    let lock_fd = acquire_stream_lock(repo_dir, stream_id)?
+    defer release_stream_lock(lock_fd)
+    reconcile_interrupted_stream_head_unlocked(repo_dir, stream_id)?
+}
+
+pub fn is_valid_hex_id(id: str) -> bool {
+    id.len() == 64 && std.enc.is_lower_hex(id)
+}
+
+pub fn stream_dir(repo_dir: str, stream_id: str) -> str {
+    "${repo_dir}/streams/${stream_id}"
+}
+
+pub fn manifest_epoch_dir(repo_dir: str, stream_id: str, writer_epoch: u64) -> str {
+    "${repo_dir}/manifests/${stream_id}/${writer_epoch}"
+}
+
+pub fn manifest_file_path(
+    repo_dir: str,
+    stream_id: str,
+    writer_epoch: u64,
+    sequence: u64,
+) -> str {
+    let dir = manifest_epoch_dir(repo_dir, stream_id, writer_epoch)
+    "${dir}/${sequence}.pb"
+}
+
+pub fn read_stream_head(
+    repo_dir: str,
+    stream_id: str,
+) -> StreamHead needs { std.sys.Fs } fails { Error } {
+    if !is_valid_stream_id(stream_id) {
+        fail error(.InvalidConfig, "invalid stream_id (must be lowercase [a-z0-9._-]): ${stream_id}")
+    }
+    let head_path = "${stream_dir(repo_dir, stream_id)}/HEAD"
+    let exists = std.sys.Fs.exists(head_path) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "exists failed: ${path}")
+    }
+    if !exists {
+        let ep_path = "${stream_dir(repo_dir, stream_id)}/epoch"
+        let ep_exists = std.sys.Fs.exists(ep_path) catch {
+            std.sys.IoError { path, .. } => fail error(.Io, "exists failed: ${path}")
+        }
+        let ep: u64 = if ep_exists {
+            let txt = std.sys.Fs.read_text(ep_path) catch {
+                std.sys.IoError { path, .. } => fail error(.Io, "read epoch failed: ${path}")
+                std.Malformed { .. } => fail error(.CorruptHead, "epoch file is not utf-8")
+            }
+            std.num.parse_u64(txt.trim()) catch {
+                std.Malformed { .. } => fail error(.CorruptHead, "malformed epoch file")
+                std.Overflow { .. } => fail error(.CorruptHead, "epoch overflow")
+            }
+        } else {
+            0u64
+        }
+        return StreamHead { writer_epoch: ep, sequence: 0u64, digest: "" }
+    }
+    let raw = std.sys.Fs.read_text(head_path) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "read HEAD failed: ${path}")
+        std.Malformed { .. } => fail error(.CorruptHead, "HEAD is not utf-8")
+    }
+    let parts = raw.trim().split(":")
+    if parts.len() != 3 {
+        fail error(.CorruptHead, "HEAD does not have 3 colon-separated fields")
+    }
+    let ep = std.num.parse_u64(parts[0]) catch {
+        std.Malformed { .. } => fail error(.CorruptHead, "malformed epoch in HEAD")
+        std.Overflow { .. } => fail error(.CorruptHead, "epoch overflow in HEAD")
+    }
+    let seq = std.num.parse_u64(parts[1]) catch {
+        std.Malformed { .. } => fail error(.CorruptHead, "malformed sequence in HEAD")
+        std.Overflow { .. } => fail error(.CorruptHead, "sequence overflow in HEAD")
+    }
+    StreamHead { writer_epoch: ep, sequence: seq, digest: parts[2].clone() }
+}
+
+pub fn issue_writer_epoch_unlocked(
+    repo_dir: str,
+    stream_id: str,
+) -> StreamHead needs { Native, std.sys.Fs } fails { Error } {
+    if !is_valid_stream_id(stream_id) {
+        fail error(.InvalidConfig, "invalid stream_id: ${stream_id}")
+    }
+    let sdir = stream_dir(repo_dir, stream_id)
+    make_private_dir(sdir)?
+    make_private_dir("${sdir}/seen")?
+    let cur = read_stream_head(repo_dir, stream_id)?
+    let ep_path = "${sdir}/epoch"
+    let ep_exists = std.sys.Fs.exists(ep_path) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "exists epoch failed: ${path}")
+    }
+    let persisted_epoch: u64 = if ep_exists {
+        let txt = std.sys.Fs.read_text(ep_path) catch {
+            std.sys.IoError { path, .. } => fail error(.Io, "read epoch failed: ${path}")
+            std.Malformed { .. } => fail error(.CorruptHead, "epoch is not utf-8")
+        }
+        std.num.parse_u64(txt.trim()) catch {
+            std.Malformed { .. } => fail error(.CorruptHead, "malformed epoch")
+            std.Overflow { .. } => fail error(.CorruptHead, "epoch overflow")
+        }
+    } else {
+        0u64
+    }
+    let base_epoch = if persisted_epoch > cur.writer_epoch { persisted_epoch } else { cur.writer_epoch }
+    let next_epoch = base_epoch + 1u64
+    write_private_durable(ep_path, std.bytes.of_str("${next_epoch}\n").view_of())?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(sdir)) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "sync stream dir failed: ${path}")
+    }
+    StreamHead {
+        writer_epoch: next_epoch,
+        sequence: cur.sequence,
+        digest: cur.digest,
+    }
+}
+
+pub fn issue_writer_epoch(
+    repo_dir: str,
+    stream_id: str,
+) -> StreamHead needs { Native, std.sys.Fs } fails { Error } {
+    let lock_fd = acquire_stream_lock(repo_dir, stream_id)?
+    defer release_stream_lock(lock_fd)
+    issue_writer_epoch_unlocked(repo_dir, stream_id)?
+}
+
+// Strictly read-only verification that pack_id exists AND passes full-file BLAKE3
+// + footer pack_id check, also returning the exact byte count read from disk for telemetry.
+pub fn store_has_verified_pack_counted(
+    repo_dir: str,
+    pack_id: str,
+) -> (bool, u64) needs { std.sys.Fs } fails { Error } {
+    if !is_valid_hex_id(pack_id) {
+        return (false, 0u64)
+    }
+    let p = pack_file_path(repo_dir, pack_id)
+    let exists = std.sys.Fs.exists(p) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "pack exists check failed: ${path}")
+    }
+    if !exists {
+        return (false, 0u64)
+    }
+    let bytes = std.sys.Fs.read(p) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "pack read failed: ${path}")
+    }
+    let read_len = bytes.len()
+    let parsed_res = try parse_and_verify_pack_envelope(bytes.view_of())
+    match parsed_res {
+        .Ok(parsed) => (parsed.footer.pack_id == pack_id, read_len)
+        .Err(_) => (false, read_len)
+    }
+}
+
+pub fn store_has_verified_pack(
+    repo_dir: str,
+    pack_id: str,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let (ok, _n) = store_has_verified_pack_counted(repo_dir, pack_id)?
+    ok
+}
+
+pub fn store_has_pack(
+    repo_dir: str,
+    pack_id: str,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    store_has_verified_pack(repo_dir, pack_id)?
+}
+
+// Caller MUST already hold `acquire_repo_pack_lock(repo_dir)`.
+pub fn store_put_pack_unlocked(
+    repo_dir: str,
+    pack_id: str,
+    pack_bytes: [u8],
+) -> PublishOutcome needs { Native, std.sys.Fs } fails { Error } {
+    if !is_valid_hex_id(pack_id) {
+        fail error(.CorruptPack, "invalid pack_id: ${pack_id}")
+    }
+    let parsed = parse_and_verify_pack_envelope(pack_bytes)?
+    if parsed.footer.pack_id != pack_id {
+        fail error(.CorruptPack, "pack_id does not match PackFooter")
+    }
+    let dst_dir = pack_shard_dir(repo_dir, pack_id)
+    let dst_path = pack_file_path(repo_dir, pack_id)
+    let tmp_dir = "${repo_dir}/tmp"
+    make_private_dir(tmp_dir)?
+    let tmp_path = "${tmp_dir}/pack-${pack_id}.tmp"
+    let outcome = write_immutable_file_durable(dst_dir, dst_path, tmp_path, pack_bytes)?
+    if outcome is .AlreadyExists {
+        if store_has_verified_pack(repo_dir, pack_id)? {
+            return .AlreadyExists
+        }
+        // Existing destination pack is corrupt: stage and fsync verified replacement,
+        // then atomically replace via rename + dir fsync (zero destructive window).
+        let repair_tmp = "${tmp_dir}/repair-${pack_id}.tmp"
+        write_private_durable(repair_tmp, pack_bytes)?
+        rename_atomic_path(repair_tmp, dst_path)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dst_dir)) catch {
+            std.sys.IoError { path, .. } => fail error(.Io, "sync pack shard dir failed: ${path}")
+        }
+        return .Created
+    }
+    outcome
+}
+
+pub fn store_put_pack(
+    repo_dir: str,
+    pack_id: str,
+    pack_bytes: [u8],
+) -> PublishOutcome needs { Native, std.sys.Fs } fails { Error } {
+    let pack_lock = acquire_repo_pack_lock(repo_dir)?
+    defer release_repo_pack_lock(pack_lock)
+    store_put_pack_unlocked(repo_dir, pack_id, pack_bytes)?
+}
+
+pub fn store_list_pack_ids(repo_dir: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<str> = []
+    let packs_root = "${repo_dir}/packs"
+    let exists = std.sys.Fs.exists(packs_root) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "exists failed: ${path}")
+    }
+    if !exists {
+        return out
+    }
+    let shards = std.sys.Fs.list(packs_root) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "list packs failed: ${path}")
+    }
+    for sh in shards {
+        let sh_path = "${packs_root}/${sh.name}"
+        let st = std.sys.Fs.lstat(sh_path) catch {
+            std.sys.IoError { path, .. } => fail error(.Io, "lstat shard failed: ${path}")
+        }
+        if !(st.kind is .Dir) {
+            continue
+        }
+        let entries = std.sys.Fs.list(sh_path) catch {
+            std.sys.IoError { path, .. } => fail error(.Io, "list shard failed: ${path}")
+        }
+        for e in entries {
+            if e.name.ends_with(".pack") && e.name.len() == 69 {
+                out.push(e.name[0..64].clone())
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn dir_storage_identity(path: str, host: str) -> str needs { Native, std.sys.Fs } fails { Error } {
+    let canon = match canonical_realpath(path) {
+        .Some(p) => p
+        .None => path
+    }
+    let st = std.sys.Fs.stat(canon) catch {
+        std.sys.IoError { path: ep, .. } => fail error(.Io, "stat storage dir failed: ${ep}")
+    }
+    "${host}:${st.dev}:${st.inode}:${st.inode_hi}:${canon}"
+}
+
+// Composite storage identity across ALL THREE critical repository directories
+// (`packs/`, `manifests/`, `streams/`) separated by `|`, so two repositories sharing
+// ANY of `packs/`, `manifests/`, or `streams/` can NEVER count as independent copies!
+pub fn store_packs_identity(repo_dir: str) -> str needs { Native, std.sys.Fs } fails { Error } {
+    let host = host_identity_key()
+    let p = dir_storage_identity("${repo_dir}/packs", host)?
+    let m = dir_storage_identity("${repo_dir}/manifests", host)?
+    let s = dir_storage_identity("${repo_dir}/streams", host)?
+    "${p}|${m}|${s}"
+}
+
+pub fn store_pack_inode_key(repo_dir: str, pack_id: str) -> str needs { Native, std.sys.Fs } fails { Error } {
+    let p = pack_file_path(repo_dir, pack_id)
+    let st = std.sys.Fs.stat(p) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "stat pack failed: ${path}")
+    }
+    let host = host_identity_key()
+    "${host}:${st.dev}:${st.inode}:${st.inode_hi}"
+}
+
+priv fn chunk_index_row_mac(chunk_id: str, pack_id: str, offset: u64, length: u64) -> str {
+    blake3_hex(std.bytes.of_str("bitter-logs/chunk-idx-row/v1\0${chunk_id}\0${pack_id}\0${offset}\0${length}").view_of())
+}
+
+// Opens a per-stream rebuildable SQLite chunk index (`streams/<stream_id>/chunks.sqlite`)
+// so deduplication NEVER mixes chunks across streams (preventing cross-stream disclosure
+// and cross-stream pruning hazards).
+pub fn open_chunk_index(
+    repo_dir: str,
+    stream_id: str,
+) -> ChunkIndex needs { Native, std.sys.Fs } fails { Error } {
+    if !is_valid_segment(stream_id) {
+        fail error(.InvalidConfig, "invalid stream_id: ${stream_id}")
+    }
+    let sdir = stream_dir(repo_dir, stream_id)
+    make_private_dir(sdir)?
+    let db_path = "${sdir}/chunks.sqlite"
+    let h = Native.chunk_idx_open(std.bytes.of_str(db_path).view_of())
+    if h == 0u64 {
+        fail error(.Sqlite, "failed to open chunk index: ${db_path}")
+    }
+    let cnt = Native.chunk_idx_count(h)
+    if cnt == 0i64 {
+        // Rebuild per-stream chunk index strictly from packs referenced by THIS stream's manifests.
+        let manifests = list_stream_manifests(repo_dir, stream_id)?
+        let stream_packs = store_collect_manifest_pack_ids(repo_dir, manifests.view_of())?
+        if !stream_packs.is_empty() {
+            if Native.chunk_idx_begin(h) != 0 {
+                fail error(.Sqlite, "chunk index begin failed")
+            }
+            for pid in stream_packs {
+                let p = pack_file_path(repo_dir, pid)
+                let p_exists = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+                if !p_exists {
+                    continue
+                }
+                let bytes = std.sys.Fs.read(p) catch {
+                    std.sys.IoError { path, .. } => fail error(.Io, "read pack failed: ${path}")
+                }
+                let parsed = parse_and_verify_pack_envelope(bytes.view_of())?
+                for c in parsed.footer.chunks {
+                    let mac = chunk_index_row_mac(c.chunk_id, pid, c.offset, c.length)
+                    let _ = Native.chunk_idx_put(
+                        h,
+                        std.bytes.of_str(c.chunk_id).view_of(),
+                        std.bytes.of_str(pid).view_of(),
+                        c.offset,
+                        c.length,
+                        std.bytes.of_str(mac).view_of(),
+                    )
+                }
+            }
+            if Native.chunk_idx_commit(h) != 0 {
+                fail error(.Sqlite, "chunk index commit failed")
+            }
+        }
+    } else {
+        // Purge any stale dedup index entries referencing a local pack that disappeared
+        // without ever being confirmed pruned after multi-target replication!
+        let confirmed_pruned = load_confirmed_pruned_packs(repo_dir)?
+        let out_len = Vec.filled<u64>(1, 0u64)
+        let lh = Native.chunk_idx_list_packs_open(h, mut out_len.items.slice_mut(0, 1))
+        if lh != 0u64 {
+            let n = out_len[0]
+            let buf = Vec.filled<u8>(if n == 0u64 { 1u64 } else { n }, 0u8)
+            let rc = Native.zstd_decompress_stream_take(lh, mut buf.items.slice_mut(0, n))
+            if rc == 0 && n > 0u64 {
+                if (try std.text.from_utf8(buf)).ok() is .Some(txt) {
+                    for line in txt.split("\n") {
+                        let pid = line.trim()
+                        if is_valid_hex_id(pid) && !confirmed_pruned.contains(pid) {
+                            let ex = std.sys.Fs.exists(pack_file_path(repo_dir, pid)) catch {
+                                std.sys.IoError { .. } => false
+                            }
+                            if !ex {
+                                let _ = Native.chunk_idx_delete_pack(h, std.bytes.of_str(pid).view_of())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ChunkIndex { handle: h }
+}
+
+pub fn chunk_index_lookup(
+    idx: ChunkIndex,
+    chunk_id: str,
+) -> Option<ChunkLocation> needs { Native } fails { Error } {
+    let pid_buf = Vec.filled<u8>(64, 0u8)
+    let mac_buf = Vec.filled<u8>(64, 0u8)
+    let meta = Vec.filled<u64>(2, 0u64)
+    let rc = Native.chunk_idx_get(
+        idx.handle,
+        std.bytes.of_str(chunk_id).view_of(),
+        mut pid_buf.items.slice_mut(0, 64),
+        mut meta.items.slice_mut(0, 2),
+        mut mac_buf.items.slice_mut(0, 64),
+    )
+    if rc == -2 {
+        let _ = Native.chunk_idx_delete_chunk(idx.handle, std.bytes.of_str(chunk_id).view_of())
+        return .None
+    }
+    if rc < 0 {
+        fail error(.Sqlite, "chunk index lookup failed")
+    }
+    if rc == 0 {
+        return .None
+    }
+    let pid = std.text.from_utf8(pid_buf) catch {
+        std.Malformed { .. } => {
+            let _ = Native.chunk_idx_delete_chunk(idx.handle, std.bytes.of_str(chunk_id).view_of())
+            return .None
+        }
+    }
+    let mac = std.text.from_utf8(mac_buf) catch {
+        std.Malformed { .. } => {
+            let _ = Native.chunk_idx_delete_chunk(idx.handle, std.bytes.of_str(chunk_id).view_of())
+            return .None
+        }
+    }
+    let expected_mac = chunk_index_row_mac(chunk_id, pid, meta[0], meta[1])
+    if mac != expected_mac {
+        // Corrupted or tampered dedup index row: discard and let capture write fresh chunk!
+        let _ = Native.chunk_idx_delete_chunk(idx.handle, std.bytes.of_str(chunk_id).view_of())
+        return .None
+    }
+    .Some(ChunkLocation {
+        pack_id: pid,
+        offset: meta[0],
+        length: meta[1],
+    })
+}
+
+// Verified dedup lookup used by capture: checks per-row BLAKE3 MAC, exact expected_len,
+// and (whenever the referenced pack still exists locally) verifies the pack's BLAKE3
+// envelope + footer chunk table once per run in an unbounded `Set<str>` (zero Zstd
+// decompression, zero 16-pack cache thrash!). Any mismatch evicts the bad row and forces
+// a fresh write.
+pub fn chunk_index_lookup_verified(
+    repo_dir: str,
+    idx: ChunkIndex,
+    confirmed_pruned: Set<str>,
+    chunk_id: str,
+    expected_len: u64,
+    mut verified_packs: Set<str>,
+) -> Option<ChunkLocation> needs { Native, std.sys.Fs } fails { Error } {
+    let .Some(loc) = chunk_index_lookup(idx, chunk_id)? else {
+        return .None
+    }
+    if loc.length != expected_len {
+        let _ = Native.chunk_idx_delete_chunk(idx.handle, std.bytes.of_str(chunk_id).view_of())
+        return .None
+    }
+    let ppath = pack_file_path(repo_dir, loc.pack_id)
+    let exists = std.sys.Fs.exists(ppath) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        if confirmed_pruned.contains(loc.pack_id) {
+            return .Some(loc)
+        }
+        let _ = Native.chunk_idx_delete_pack(idx.handle, std.bytes.of_str(loc.pack_id).view_of())
+        return .None
+    }
+    if !verified_packs.contains(loc.pack_id) {
+        let pbytes_res = try std.sys.Fs.read(ppath)
+        let .Ok(pbytes) = pbytes_res else {
+            return .None
+        }
+        let parsed_res = try parse_and_verify_pack_envelope(pbytes.view_of())
+        let .Ok(parsed) = parsed_res else {
+            let _ = Native.chunk_idx_delete_pack(idx.handle, std.bytes.of_str(loc.pack_id).view_of())
+            return .None
+        }
+        if parsed.footer.pack_id != loc.pack_id {
+            let _ = Native.chunk_idx_delete_pack(idx.handle, std.bytes.of_str(loc.pack_id).view_of())
+            return .None
+        }
+        let _ = verified_packs.insert(loc.pack_id.clone())
+    }
+    .Some(loc)
+}
+
+pub fn chunk_index_insert_footer(
+    idx: ChunkIndex,
+    pack_id: str,
+    footer: PackFooter,
+) needs { Native } fails { Error } {
+    if footer.chunks.is_empty() {
+        return
+    }
+    if Native.chunk_idx_begin(idx.handle) != 0 {
+        fail error(.Sqlite, "chunk index begin failed")
+    }
+    let pid_bytes = std.bytes.of_str(pack_id)
+    for c in footer.chunks {
+        let mac = chunk_index_row_mac(c.chunk_id, pack_id, c.offset, c.length)
+        let rc = Native.chunk_idx_put(
+            idx.handle,
+            std.bytes.of_str(c.chunk_id).view_of(),
+            pid_bytes.view_of(),
+            c.offset,
+            c.length,
+            std.bytes.of_str(mac).view_of(),
+        )
+        if rc != 0 {
+            fail error(.Sqlite, "chunk index put failed")
+        }
+    }
+    if Native.chunk_idx_commit(idx.handle) != 0 {
+        fail error(.Sqlite, "chunk index commit failed")
+    }
+}
+
+pub fn chunk_index_delete_pack(idx: ChunkIndex, pack_id: str) needs { Native } fails { Error } {
+    if Native.chunk_idx_delete_pack(idx.handle, std.bytes.of_str(pack_id).view_of()) != 0 {
+        fail error(.Sqlite, "chunk index delete pack failed for ${pack_id}")
+    }
+}
+
+pub fn chunk_index_close(idx: ChunkIndex) needs { Native } {
+    Native.chunk_idx_close(idx.handle)
+}
+
+priv fn decode_segment_from_repo_pack(
+    repo_dir: str,
+    seg_ref: ChunkRef,
+    mut pack_cache: Map<str, Vec<u8>>,
+) -> SqlitePageSegment needs { Native, std.sys.Fs } fails { Error } {
+    if !pack_cache.contains(seg_ref.pack_id) {
+        if pack_cache.len() >= 4u64 {
+            pack_cache.clear()
+        }
+        let pbytes = std.sys.Fs.read(pack_file_path(repo_dir, seg_ref.pack_id)) catch {
+            std.sys.IoError { path, .. } => fail error(.MissingReferencedPack, "missing segment pack: ${path}")
+        }
+        let parsed = parse_and_verify_pack_envelope(pbytes.view_of())?
+        if parsed.footer.pack_id != seg_ref.pack_id {
+            fail error(.CorruptPack, "segment pack_id mismatch")
+        }
+        let raw = decompress_pack_payload(pbytes.view_of(), parsed)?
+        pack_cache.insert(seg_ref.pack_id.clone(), raw)
+    }
+    let .Some(raw_pack) = pack_cache.get_view(seg_ref.pack_id) else {
+        fail error(.CorruptPack, "segment pack missing from cache")
+    }
+    if seg_ref.pack_offset + seg_ref.raw_length > raw_pack.len() {
+        fail error(.ChunkMismatch, "segment chunk bounds exceed pack")
+    }
+    let slice = raw_pack.view_of()[seg_ref.pack_offset..seg_ref.pack_offset + seg_ref.raw_length]
+    if blake3_hex(slice) != seg_ref.chunk_id {
+        fail error(.ChunkMismatch, "segment chunk BLAKE3 mismatch")
+    }
+    decode_sqlite_page_segment(slice) catch {
+        proto.Error { .. } => fail error(.CorruptPack, "corrupt SqlitePageSegment protobuf")
+    }
+}
+
+priv fn verify_entry_content_against_packs(
+    repo_dir: str,
+    entry: FileEntry,
+    mut verified_packs: Set<str>,
+    mut pack_cache: Map<str, Vec<u8>>,
+) needs { Native, std.sys.Fs } fails { Error } {
+    match entry.kind {
+        .RegularFile => {
+            let full_hasher = std.hash.Blake3.new()
+            let expected_off: u64 = 0
+            for ch in entry.chunks {
+                if ch.logical_offset != expected_off {
+                    fail error(.ChunkMismatch, "non-contiguous logical_offset in ${entry.rel_path}")
+                }
+                if verified_packs.insert(ch.pack_id.clone()) {
+                    if !store_has_verified_pack(repo_dir, ch.pack_id)? {
+                        fail error(.MissingReferencedPack, "missing or corrupt referenced pack ${ch.pack_id}")
+                    }
+                }
+                if !pack_cache.contains(ch.pack_id) {
+                    if pack_cache.len() >= 4u64 {
+                        pack_cache.clear()
+                    }
+                    let pbytes = std.sys.Fs.read(pack_file_path(repo_dir, ch.pack_id)) catch {
+                        std.sys.IoError { path, .. } => fail error(.MissingReferencedPack, "missing pack: ${path}")
+                    }
+                    let parsed = parse_and_verify_pack_envelope(pbytes.view_of())?
+                    let raw = decompress_pack_payload(pbytes.view_of(), parsed)?
+                    pack_cache.insert(ch.pack_id.clone(), raw)
+                }
+                let .Some(raw_pack) = pack_cache.get_view(ch.pack_id) else {
+                    fail error(.CorruptPack, "pack missing from cache")
+                }
+                if ch.pack_offset + ch.raw_length > raw_pack.len() {
+                    fail error(.ChunkMismatch, "chunk bounds exceed pack")
+                }
+                let slice = raw_pack.view_of()[ch.pack_offset..ch.pack_offset + ch.raw_length]
+                if blake3_hex(slice) != ch.chunk_id {
+                    fail error(.ChunkMismatch, "chunk BLAKE3 mismatch on ${entry.rel_path}")
+                }
+                full_hasher.update(slice)
+                expected_off += ch.raw_length
+            }
+            if expected_off != entry.size_bytes || std.enc.hex_32(full_hasher.finish()) != entry.full_blake3 {
+                fail error(.FileDigestMismatch, "full BLAKE3 mismatch on ${entry.rel_path}")
+            }
+        }
+        .SqliteSnapshot => {
+            let page_size = entry.sqlite_page_size.to_u64()
+            if page_size < 512u64 || page_size > 65536u64 {
+                fail error(.Sqlite, "invalid sqlite_page_size ${page_size}")
+            }
+            let snap_hash = std.hash.Blake3.new()
+            if !entry.sqlite_segments.is_empty() {
+                snap_hash.update(std.bytes.of_str("bitter-logs/sqlite-segments/v1\0").view_of())
+                for seg_ref in entry.sqlite_segments {
+                    if verified_packs.insert(seg_ref.pack_id.clone()) {
+                        if !store_has_verified_pack(repo_dir, seg_ref.pack_id)? {
+                            fail error(.MissingReferencedPack, "missing or corrupt segment pack ${seg_ref.pack_id}")
+                        }
+                    }
+                    let seg = decode_segment_from_repo_pack(repo_dir, seg_ref, mut pack_cache)?
+                    let lh = std.hash.Blake3.new()
+                    for sp in seg.pages {
+                        if sp.page_no >= entry.sqlite_page_count || sp.raw_length != page_size {
+                            fail error(.Sqlite, "sqlite page ${sp.page_no} out of range")
+                        }
+                        if verified_packs.insert(sp.pack_id.clone()) {
+                            if !store_has_verified_pack(repo_dir, sp.pack_id)? {
+                                fail error(.MissingReferencedPack, "missing or corrupt sqlite page pack ${sp.pack_id}")
+                            }
+                        }
+                        if !pack_cache.contains(sp.pack_id) {
+                            if pack_cache.len() >= 4u64 {
+                                pack_cache.clear()
+                            }
+                            let pbytes = std.sys.Fs.read(pack_file_path(repo_dir, sp.pack_id)) catch {
+                                std.sys.IoError { path, .. } => fail error(.MissingReferencedPack, "missing sqlite pack: ${path}")
+                            }
+                            let parsed = parse_and_verify_pack_envelope(pbytes.view_of())?
+                            let raw = decompress_pack_payload(pbytes.view_of(), parsed)?
+                            pack_cache.insert(sp.pack_id.clone(), raw)
+                        }
+                        let .Some(raw_pack) = pack_cache.get_view(sp.pack_id) else {
+                            fail error(.CorruptPack, "sqlite pack missing from cache")
+                        }
+                        if sp.pack_offset + sp.raw_length > raw_pack.len() {
+                            fail error(.ChunkMismatch, "sqlite page bounds exceed pack")
+                        }
+                        let slice = raw_pack.view_of()[sp.pack_offset..sp.pack_offset + sp.raw_length]
+                        if blake3_hex(slice) != sp.chunk_id {
+                            fail error(.ChunkMismatch, "sqlite page BLAKE3 mismatch on ${entry.rel_path}")
+                        }
+                        lh.update(std.bytes.of_str("${sp.page_no}:${sp.chunk_id}\n").view_of())
+                    }
+                    let seg_dig = std.enc.hex_32(lh.finish())
+                    snap_hash.update(std.bytes.of_str("${seg.segment_index}:${seg_dig}\n").view_of())
+                }
+            } else {
+                snap_hash.update(std.bytes.of_str("bitter-logs/sqlite-snapshot/v1\0").view_of())
+                for sp in entry.sqlite_pages {
+                    if sp.page_no >= entry.sqlite_page_count || sp.raw_length != page_size {
+                        fail error(.Sqlite, "sqlite page ${sp.page_no} out of range")
+                    }
+                    if verified_packs.insert(sp.pack_id.clone()) {
+                        if !store_has_verified_pack(repo_dir, sp.pack_id)? {
+                            fail error(.MissingReferencedPack, "missing or corrupt sqlite page pack ${sp.pack_id}")
+                        }
+                    }
+                    if !pack_cache.contains(sp.pack_id) {
+                        if pack_cache.len() >= 4u64 {
+                            pack_cache.clear()
+                        }
+                        let pbytes = std.sys.Fs.read(pack_file_path(repo_dir, sp.pack_id)) catch {
+                            std.sys.IoError { path, .. } => fail error(.MissingReferencedPack, "missing sqlite pack: ${path}")
+                        }
+                        let parsed = parse_and_verify_pack_envelope(pbytes.view_of())?
+                        let raw = decompress_pack_payload(pbytes.view_of(), parsed)?
+                        pack_cache.insert(sp.pack_id.clone(), raw)
+                    }
+                    let .Some(raw_pack) = pack_cache.get_view(sp.pack_id) else {
+                        fail error(.CorruptPack, "sqlite pack missing from cache")
+                    }
+                    if sp.pack_offset + sp.raw_length > raw_pack.len() {
+                        fail error(.ChunkMismatch, "sqlite page bounds exceed pack")
+                    }
+                    let slice = raw_pack.view_of()[sp.pack_offset..sp.pack_offset + sp.raw_length]
+                    if blake3_hex(slice) != sp.chunk_id {
+                        fail error(.ChunkMismatch, "sqlite page BLAKE3 mismatch on ${entry.rel_path}")
+                    }
+                    snap_hash.update(std.bytes.of_str("${sp.page_no}:${sp.chunk_id}\n").view_of())
+                }
+            }
+            if std.enc.hex_32(snap_hash.finish()) != entry.full_blake3 {
+                fail error(.FileDigestMismatch, "sqlite snapshot logical digest mismatch on ${entry.rel_path}")
+            }
+        }
+        .Symlink => {
+            if blake3_hex(std.bytes.of_str(entry.symlink_target).view_of()) != entry.full_blake3 {
+                fail error(.FileDigestMismatch, "symlink digest mismatch on ${entry.rel_path}")
+            }
+        }
+        .Directory | .Unspecified => {}
+    }
+}
+
+priv fn required_packs_file_path(repo_dir: str, stream_id: str) -> str {
+    "${stream_dir(repo_dir, stream_id)}/required_packs.txt"
+}
+
+priv fn stat_pack_size(repo_dir: str, pack_id: str) -> Option<u64> needs { std.sys.Fs } {
+    let p = pack_file_path(repo_dir, pack_id)
+    let st = std.sys.Fs.lstat(p) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if !(st.kind is .File) {
+        return .None
+    }
+    .Some(st.len)
+}
+
+priv fn load_or_build_required_packs(
+    repo_dir: str,
+    stream_id: str,
+    expected_head: StreamHead,
+) -> Map<str, u64> needs { Native, std.sys.Fs } fails { Error } {
+    let out: Map<str, u64> = Map.new()
+    if expected_head.sequence == 0u64 {
+        return out
+    }
+    let expected_hdr = "HEAD ${expected_head.writer_epoch}:${expected_head.sequence}:${expected_head.digest}"
+    let rpath = required_packs_file_path(repo_dir, stream_id)
+    let exists = std.sys.Fs.exists(rpath) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "exists required_packs failed: ${path}")
+    }
+    if exists {
+        let txt_opt: Option<str> = try std.sys.Fs.read_text(rpath)
+        if txt_opt is .Some(txt) {
+            let lines: Vec<str> = []
+            for raw in txt.split("\n") {
+                let t = raw.trim()
+                if !t.is_empty() {
+                    lines.push(t.clone())
+                }
+            }
+            if lines.len() >= 2u64 && lines[0] == expected_hdr {
+                let parsed: Map<str, u64> = Map.new()
+                let valid_body = for idx in 1u64..(lines.len() - 1u64) {
+                    let parts = lines[idx].split(":")
+                    if parts.len() != 2u64 || !is_valid_hex_id(parts[0]) {
+                        break false
+                    }
+                    let sz_opt: Option<u64> = try std.num.parse_u64(parts[1])
+                    let .Some(sz) = sz_opt else {
+                        break false
+                    }
+                    if sz == 0u64 {
+                        break false
+                    }
+                    parsed.insert(parts[0].clone(), sz)
+                } else {
+                    true
+                }
+                let expected_end = "END ${parsed.len()}"
+                if valid_body && lines[lines.len() - 1u64] == expected_end && !parsed.is_empty() {
+                    // Valid, non-empty, HEAD-bound required_packs.txt: O(delta) fast path
+                    // (zero historical manifest reads or SQLite segment decompressions!).
+                    // An empty `END 0` file with sequence > 0 falls through to authoritative
+                    // manifest rebuild so a forged empty inventory can never hide missing packs.
+                    return parsed
+                }
+            }
+        }
+    }
+    // Missing, stale, truncated, or empty `required_packs.txt`: rebuild authoritatively
+    // from the committed manifest chain (including every SQLite segment's page packs).
+    let prior_manifests = list_stream_manifests(repo_dir, stream_id)?
+    if prior_manifests.is_empty() {
+        return out
+    }
+    let collected = store_collect_manifest_pack_ids_strict(repo_dir, prior_manifests.view_of())?
+    for pid in collected {
+        let (ok, sz) = store_has_verified_pack_counted(repo_dir, pid)?
+        if !ok || sz == 0u64 {
+            fail error(.MissingReferencedPack, "missing or corrupt historical pack ${pid} while verifying inventory for stream ${stream_id}")
+        }
+        out.insert(pid.clone(), sz)
+    }
+    out
+}
+
+priv fn save_required_packs(
+    repo_dir: str,
+    stream_id: str,
+    head: StreamHead,
+    packs: Map<str, u64>,
+) needs { Native, std.sys.Fs } fails { Error } {
+    let keys: Vec<str> = []
+    packs.for_each { k, _v => keys.push(k.clone()) }
+    keys.sort()
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("HEAD ${head.writer_epoch}:${head.sequence}:${head.digest}\n")
+    for pid in keys {
+        let sz = match packs.lookup(pid) {
+            .Some(n) => n
+            .None => 0u64
+        }
+        buf.push_str("${pid}:${sz}\n")
+    }
+    buf.push_str("END ${keys.len()}\n")
+    let sdir = stream_dir(repo_dir, stream_id)
+    make_private_dir(sdir)?
+    write_private_durable(required_packs_file_path(repo_dir, stream_id), buf.view_of())?
+}
+
+priv fn check_one_required_pack_stat(
+    repo_dir: str,
+    stream_id: str,
+    pid: str,
+    expected_size: u64,
+) needs { std.sys.Fs } fails { Error } {
+    let .Some(actual_size) = stat_pack_size(repo_dir, pid) else {
+        fail error(.MissingReferencedPack, "missing historical pack ${pid} for stream ${stream_id}")
+    }
+    if actual_size == 0u64 {
+        fail error(.MissingReferencedPack, "historical pack ${pid} is truncated to 0 bytes for stream ${stream_id}")
+    }
+    if expected_size > 0u64 && actual_size != expected_size {
+        fail error(
+            .MissingReferencedPack,
+            "historical pack ${pid} size mismatch for stream ${stream_id}: expected ${expected_size}B, got ${actual_size}B",
+        )
+    }
+}
+
+// Verifies every entry in `batch` end-to-end (pack BLAKE3 + chunk BLAKE3 + full_blake3),
+// and validates existence + exact persisted byte length (`lstat` only, 0 payload reads)
+// for EVERY direct and indirect historical pack recorded in `streams/<stream_id>/required_packs.txt`
+// (including SQLite page packs referenced inside `sqlite_segments`).
+// Returns the merged `pack_id -> expected_size` map for persistence.
+pub fn store_verify_manifest_packs(
+    repo_dir: str,
+    batch: CommitBatch,
+) -> Map<str, u64> needs { Native, std.sys.Fs } fails { Error } {
+    let verified_packs: Set<str> = Set.new()
+    let pack_cache: Map<str, Vec<u8>> = Map.new()
+
+    // 1. Verify all new/changed entries in `batch` end-to-end (pack + chunk + full_blake3),
+    //    populating `verified_packs` with every direct AND indirect SQLite page pack ID.
+    for entry in batch.entries {
+        verify_entry_content_against_packs(repo_dir, entry, mut verified_packs, mut pack_cache)?
+    }
+
+    // 2. Stat-only existence + expected-size check on ALL historical packs (direct + indirect
+    //    SQLite page packs) recorded in `streams/<id>/required_packs.txt` bound to current HEAD.
+    let cur_head = read_stream_head(repo_dir, batch.stream_id)?
+    let all_required = load_or_build_required_packs(repo_dir, batch.stream_id, cur_head)?
+    let req_keys: Vec<str> = []
+    all_required.for_each { k, _v => req_keys.push(k.clone()) }
+    for pid in req_keys {
+        if !verified_packs.contains(pid) {
+            let exp_sz = match all_required.lookup(pid) {
+                .Some(n) => n
+                .None => 0u64
+            }
+            check_one_required_pack_stat(repo_dir, batch.stream_id, pid, exp_sz)?
+        }
+    }
+    for pid in verified_packs.items_view() {
+        let .Some(sz) = stat_pack_size(repo_dir, pid) else {
+            fail error(.MissingReferencedPack, "verified pack ${pid} disappeared before commit")
+        }
+        all_required.insert(pid.clone(), sz)
+    }
+    all_required
+}
+
+// Full cryptographic verification of EVERY direct and indirect historical pack
+// derived AUTHORITATIVELY from `stream_id`'s manifest chain (never trusting a cached
+// or potentially forged `required_packs.txt`), detecting both missing packs and
+// same-size bit-rot. Used during `--repair`.
+pub fn store_verify_required_packs_crypto(
+    repo_dir: str,
+    stream_id: str,
+) needs { Native, std.sys.Fs } fails { Error } {
+    let head = read_stream_head(repo_dir, stream_id)?
+    verify_stream_manifest_chain(repo_dir, stream_id, head)?
+    let manifests = list_stream_manifests(repo_dir, stream_id)?
+    let verified: Map<str, u64> = Map.new()
+    if !manifests.is_empty() {
+        let collected = store_collect_manifest_pack_ids_strict(repo_dir, manifests.view_of())?
+        for pid in collected {
+            let (ok, sz) = store_has_verified_pack_counted(repo_dir, pid)?
+            if !ok || sz == 0u64 {
+                fail error(
+                    .CorruptPack,
+                    "required historical pack ${pid} for stream ${stream_id} is missing or failed cryptographic verification",
+                )
+            }
+            verified.insert(pid.clone(), sz)
+        }
+    }
+    save_required_packs(repo_dir, stream_id, head, verified)?
+}
+
+// Verifies that EVERY direct and indirect historical pack derived authoritatively from
+// `stream_id`'s manifest chain (decoding SQLite segment-index packs to enumerate indirect
+// page packs) exists on disk with its persisted byte length, AND that every committed
+// manifest has its matching `seen/` commit receipt. Used before spool pruning.
+pub fn store_check_required_packs_present(
+    repo_dir: str,
+    stream_id: str,
+) needs { Native, std.sys.Fs } fails { Error } {
+    let head = read_stream_head(repo_dir, stream_id)?
+    verify_stream_manifest_chain(repo_dir, stream_id, head)?
+    let all_required = load_or_build_required_packs(repo_dir, stream_id, head)?
+    let req_keys: Vec<str> = []
+    all_required.for_each { k, _v => req_keys.push(k.clone()) }
+    for pid in req_keys {
+        let exp_sz = match all_required.lookup(pid) {
+            .Some(n) => n
+            .None => 0u64
+        }
+        check_one_required_pack_stat(repo_dir, stream_id, pid, exp_sz)?
+    }
+    save_required_packs(repo_dir, stream_id, head, all_required)?
+}
+
+// Collects direct pack IDs listed in `manifests` without reading or decompressing any pack files.
+pub fn store_collect_direct_manifest_pack_ids(
+    manifests: [ManifestRecord],
+) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for m in manifests {
+        for e in m.batch.entries {
+            for c in e.chunks {
+                if seen.insert(c.pack_id.clone()) {
+                    out.push(c.pack_id.clone())
+                }
+            }
+            for sp in e.sqlite_pages {
+                if seen.insert(sp.pack_id.clone()) {
+                    out.push(sp.pack_id.clone())
+                }
+            }
+            for seg_ref in e.sqlite_segments {
+                if seen.insert(seg_ref.pack_id.clone()) {
+                    out.push(seg_ref.pack_id.clone())
+                }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+// Strict version of `store_collect_manifest_pack_ids`: fails closed with
+// `.MissingReferencedPack` if ANY referenced `sqlite_segments` pack is absent on disk
+// (unless that pack was legitimately pruned after multi-target confirmation and listed
+// in `confirmed_pruned`), so missing unreplicated segment packs never hide page packs
+// while legitimately pruned SQLite segment packs never wedge local spool GC!
+pub fn store_collect_manifest_pack_ids_strict_with_pruned(
+    repo_dir: str,
+    manifests: [ManifestRecord],
+    confirmed_pruned: Set<str>,
+) -> Vec<str> needs { Native, std.sys.Fs } fails { Error } {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    let pack_cache: Map<str, Vec<u8>> = Map.new()
+    for m in manifests {
+        for e in m.batch.entries {
+            for c in e.chunks {
+                if seen.insert(c.pack_id.clone()) {
+                    out.push(c.pack_id.clone())
+                }
+            }
+            for sp in e.sqlite_pages {
+                if seen.insert(sp.pack_id.clone()) {
+                    out.push(sp.pack_id.clone())
+                }
+            }
+            for seg_ref in e.sqlite_segments {
+                if seen.insert(seg_ref.pack_id.clone()) {
+                    out.push(seg_ref.pack_id.clone())
+                }
+                let local_exists = std.sys.Fs.exists(pack_file_path(repo_dir, seg_ref.pack_id)) catch {
+                    std.sys.IoError { .. } => false
+                }
+                if !local_exists {
+                    if confirmed_pruned.contains(seg_ref.pack_id) {
+                        continue
+                    }
+                    fail error(
+                        .MissingReferencedPack,
+                        "missing SQLite segment pack ${seg_ref.pack_id} while enumerating required packs",
+                    )
+                }
+                let seg = decode_segment_from_repo_pack(repo_dir, seg_ref, mut pack_cache)?
+                for sp in seg.pages {
+                    if seen.insert(sp.pack_id.clone()) {
+                        out.push(sp.pack_id.clone())
+                    }
+                }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn store_collect_manifest_pack_ids_strict(
+    repo_dir: str,
+    manifests: [ManifestRecord],
+) -> Vec<str> needs { Native, std.sys.Fs } fails { Error } {
+    store_collect_manifest_pack_ids_strict_with_pruned(repo_dir, manifests, Set.new())?
+}
+
+// Collects all pack IDs referenced by `manifests`, including underlying SQLite page
+// packs inside any `sqlite_segments` whose segment pack is still present locally.
+pub fn store_collect_manifest_pack_ids(
+    repo_dir: str,
+    manifests: [ManifestRecord],
+) -> Vec<str> needs { Native, std.sys.Fs } fails { Error } {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    let pack_cache: Map<str, Vec<u8>> = Map.new()
+    for m in manifests {
+        for e in m.batch.entries {
+            for c in e.chunks {
+                if seen.insert(c.pack_id.clone()) {
+                    out.push(c.pack_id.clone())
+                }
+            }
+            for sp in e.sqlite_pages {
+                if seen.insert(sp.pack_id.clone()) {
+                    out.push(sp.pack_id.clone())
+                }
+            }
+            for seg_ref in e.sqlite_segments {
+                if seen.insert(seg_ref.pack_id.clone()) {
+                    out.push(seg_ref.pack_id.clone())
+                }
+                let local_exists = std.sys.Fs.exists(pack_file_path(repo_dir, seg_ref.pack_id)) catch {
+                    std.sys.IoError { .. } => false
+                }
+                if local_exists {
+                    let seg = decode_segment_from_repo_pack(repo_dir, seg_ref, mut pack_cache)?
+                    for sp in seg.pages {
+                        if seen.insert(sp.pack_id.clone()) {
+                            out.push(sp.pack_id.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+// Caller MUST hold `acquire_stream_lock(repo_dir, batch.stream_id)`.
+pub fn store_commit_manifest_unlocked(
+    repo_dir: str,
+    manifest_bytes: [u8],
+    require_local_packs: bool,
+) -> CommitResult needs { Native, std.sys.Fs } fails { Error } {
+    let batch = decode_commit_batch(manifest_bytes) catch {
+        proto.Error { .. } => fail error(.Protocol, "failed to decode CommitBatch protobuf")
+    }
+    validate_required_features(batch.required_features)?
+    if !is_valid_segment(batch.stream_id) {
+        fail error(.InvalidConfig, "invalid stream_id")
+    }
+    if !is_valid_hex_id(batch.batch_id) {
+        fail error(.InvalidConfig, "invalid batch_id")
+    }
+
+    let sdir = stream_dir(repo_dir, batch.stream_id)
+    let seen_dir = "${sdir}/seen"
+    make_private_dir(sdir)?
+    make_private_dir(seen_dir)?
+
+    // 1. Durable retry lookup beyond HEAD + strict manifest existence check + self-healing HEAD.
+    let seen_path = "${seen_dir}/${batch.batch_id}"
+    let seen_exists = std.sys.Fs.exists(seen_path) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "exists seen failed: ${path}")
+    }
+    if seen_exists {
+        let txt = std.sys.Fs.read_text(seen_path) catch {
+            std.sys.IoError { path, .. } => fail error(.Io, "read seen failed: ${path}")
+            std.Malformed { .. } => fail error(.CorruptHead, "seen marker is not utf-8")
+        }
+        let parts = txt.trim().split(":")
+        if parts.len() != 3 {
+            fail error(.CorruptHead, "corrupt seen marker")
+        }
+        let seen_ep = std.num.parse_u64(parts[0]) catch {
+            std.Malformed { .. } => fail error(.CorruptHead, "malformed epoch in seen marker")
+            std.Overflow { .. } => fail error(.CorruptHead, "epoch overflow in seen marker")
+        }
+        let seen_seq = std.num.parse_u64(parts[1]) catch {
+            std.Malformed { .. } => fail error(.CorruptHead, "malformed seq in seen marker")
+            std.Overflow { .. } => fail error(.CorruptHead, "seq overflow in seen marker")
+        }
+        let seen_digest = parts[2].clone()
+        let incoming_digest = blake3_hex(manifest_bytes)
+        if seen_seq != batch.sequence || seen_digest != incoming_digest {
+            fail error(
+                .BrokenManifestChain,
+                "seen receipt (${seen_ep}:${seen_seq}:${seen_digest}) disagrees with incoming manifest (${batch.writer_epoch}:${batch.sequence}:${incoming_digest})",
+            )
+        }
+
+        // ALWAYS verify the committed manifest file exists and matches seen_digest,
+        // even when seen_seq <= cur_head.sequence!
+        let mpath = manifest_file_path(repo_dir, batch.stream_id, seen_ep, seen_seq)
+        let mraw = std.sys.Fs.read(mpath) catch {
+            std.sys.IoError { path, .. } => fail error(.BrokenManifestChain, "missing manifest for seen marker: ${path}")
+        }
+        if blake3_hex(mraw.view_of()) != seen_digest {
+            fail error(.BrokenManifestChain, "manifest digest disagrees with seen marker")
+        }
+        let cur_head = read_stream_head(repo_dir, batch.stream_id)?
+        if seen_seq > cur_head.sequence {
+            let heal_record = "${seen_ep}:${seen_seq}:${seen_digest}\n"
+            write_private_durable("${sdir}/HEAD", std.bytes.of_str(heal_record).view_of())?
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(sdir)) catch {
+                std.sys.IoError { path, .. } => fail error(.Io, "sync stream dir failed: ${path}")
+            }
+        }
+        if require_local_packs {
+            let merged_req = store_verify_manifest_packs(repo_dir, batch)?
+            let cur_after = read_stream_head(repo_dir, batch.stream_id)?
+            save_required_packs(repo_dir, batch.stream_id, cur_after, merged_req)?
+        }
+        return CommitResult {
+            already_committed: true,
+            committed_digest: seen_digest,
+            sequence: seen_seq,
+        }
+    }
+
+    // 2. Server-issued epoch fencing + strict pre-commit manifest/receipt chain integrity.
+    let cur = reconcile_interrupted_stream_head_unlocked(repo_dir, batch.stream_id)?
+    verify_stream_manifest_chain(repo_dir, batch.stream_id, cur)?
+    let ep_path = "${sdir}/epoch"
+    let ep_exists = std.sys.Fs.exists(ep_path) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "exists epoch failed: ${path}")
+    }
+    let active_epoch: u64 = if ep_exists {
+        let txt = std.sys.Fs.read_text(ep_path) catch {
+            std.sys.IoError { path, .. } => fail error(.Io, "read epoch failed: ${path}")
+            std.Malformed { .. } => fail error(.CorruptHead, "epoch is not utf-8")
+        }
+        std.num.parse_u64(txt.trim()) catch {
+            std.Malformed { .. } => fail error(.CorruptHead, "malformed epoch")
+            std.Overflow { .. } => fail error(.CorruptHead, "epoch overflow")
+        }
+    } else {
+        cur.writer_epoch
+    }
+    if batch.writer_epoch < active_epoch || batch.writer_epoch == 0u64 {
+        fail error(.FencedEpoch, "writer epoch ${batch.writer_epoch} fenced by active epoch ${active_epoch}")
+    }
+
+    // 3. Expected-parent CAS and sequence monotonicity.
+    if batch.sequence != cur.sequence + 1u64 {
+        fail error(.SequenceMismatch, "expected sequence ${cur.sequence + 1u64}, got ${batch.sequence}")
+    }
+    if batch.expected_parent_digest != cur.digest || batch.prev_batch_digest != cur.digest {
+        fail error(.ParentMismatch, "expected parent digest mismatch")
+    }
+
+    // 4. Verify every referenced pack (including SQLite segments AND their underlying page packs) is verified on disk!
+    let updated_required: Option<Map<str, u64>> = if require_local_packs {
+        .Some(store_verify_manifest_packs(repo_dir, batch)?)
+    } else {
+        .None
+    }
+
+    // 5. Publish immutable manifest with STRICT no-clobber check (never overwrite or ignore conflict!).
+    // Also reject if ANY prior epoch already occupies `batch.sequence` for this stream.
+    let existing_manifests = list_stream_manifests(repo_dir, batch.stream_id)?
+    let digest = blake3_hex(manifest_bytes)
+    for em in existing_manifests {
+        if em.sequence == batch.sequence {
+            if em.digest != digest || em.writer_epoch != batch.writer_epoch {
+                fail error(
+                    .BrokenManifestChain,
+                    "sequence ${batch.sequence} already occupied by epoch=${em.writer_epoch} digest=${em.digest}",
+                )
+            }
+        }
+    }
+
+    // Persist monotonic epoch BEFORE manifest/seen publication so an interrupted
+    // first replication always leaves stream metadata intact for crash recovery.
+    if !ep_exists || batch.writer_epoch > active_epoch {
+        write_private_durable(ep_path, std.bytes.of_str("${batch.writer_epoch}\n").view_of())?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(sdir)) catch {
+            std.sys.IoError { path, .. } => fail error(.Io, "sync stream dir failed: ${path}")
+        }
+    }
+
+    let mdir = manifest_epoch_dir(repo_dir, batch.stream_id, batch.writer_epoch)
+    let mpath = manifest_file_path(repo_dir, batch.stream_id, batch.writer_epoch, batch.sequence)
+    let tmp_dir = "${repo_dir}/tmp"
+    make_private_dir(tmp_dir)?
+    let tmp_path = "${tmp_dir}/manifest-${batch.batch_id}.tmp"
+    let pub_out = write_immutable_file_durable(mdir, mpath, tmp_path, manifest_bytes)?
+    if pub_out is .AlreadyExists {
+        let on_disk = std.sys.Fs.read(mpath) catch {
+            std.sys.IoError { path, .. } => fail error(.BrokenManifestChain, "read existing manifest failed: ${path}")
+        }
+        if blake3_hex(on_disk.view_of()) != digest {
+            fail error(.BrokenManifestChain, "manifest slot occupied by conflicting bytes: ${mpath}")
+        }
+    }
+
+    let record = "${batch.writer_epoch}:${batch.sequence}:${digest}\n"
+    let seen_tmp = "${tmp_dir}/seen-${batch.batch_id}.tmp"
+    let seen_out = write_immutable_file_durable(
+        seen_dir,
+        seen_path,
+        seen_tmp,
+        std.bytes.of_str(record).view_of(),
+    )?
+    if seen_out is .AlreadyExists {
+        let existing_seen = std.sys.Fs.read_text(seen_path) catch {
+            std.sys.IoError { path, .. } => fail error(.CorruptHead, "read existing seen failed: ${path}")
+            std.Malformed { .. } => fail error(.CorruptHead, "existing seen is not utf-8")
+        }
+        if existing_seen != record {
+            fail error(.BrokenManifestChain, "seen marker conflict for batch ${batch.batch_id}")
+        }
+    }
+
+    if updated_required is .Some(req_set) {
+        let new_head = StreamHead {
+            writer_epoch: batch.writer_epoch,
+            sequence: batch.sequence,
+            digest: digest.clone(),
+        }
+        save_required_packs(repo_dir, batch.stream_id, new_head, req_set)?
+    }
+    write_private_durable(ep_path, std.bytes.of_str("${batch.writer_epoch}\n").view_of())?
+    write_private_durable("${sdir}/HEAD", std.bytes.of_str(record).view_of())?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(sdir)) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "sync stream dir failed: ${path}")
+    }
+
+    CommitResult {
+        already_committed: false,
+        committed_digest: digest,
+        sequence: batch.sequence,
+    }
+}
+
+pub fn store_commit_manifest(
+    repo_dir: str,
+    manifest_bytes: [u8],
+    require_local_packs: bool,
+) -> CommitResult needs { Native, std.sys.Fs } fails { Error } {
+    let batch = decode_commit_batch(manifest_bytes) catch {
+        proto.Error { .. } => fail error(.Protocol, "failed to decode CommitBatch protobuf")
+    }
+    // Enforce global lock order: repo_pack_lock -> stream_lock so receiver commits
+    // can NEVER race with concurrent orphan GC or spool pruning.
+    let pack_lock = acquire_repo_pack_lock(repo_dir)?
+    defer release_repo_pack_lock(pack_lock)
+    let lock_fd = acquire_stream_lock(repo_dir, batch.stream_id)?
+    defer release_stream_lock(lock_fd)
+    store_commit_manifest_unlocked(repo_dir, manifest_bytes, require_local_packs)?
+}
+
+// Reconstructs the complete file entry map at the last manifest in `manifests`
+// by folding full checkpoint manifests and `is_delta` manifests in sequence order.
+pub fn materialize_entries_from_manifests(
+    manifests: [ManifestRecord],
+) -> Map<str, FileEntry> {
+    let state: Map<str, FileEntry> = Map.new()
+    for m in manifests {
+        if !m.batch.is_delta {
+            state.clear()
+        } else {
+            for dp in m.batch.deleted_paths {
+                let _ = state.remove(dp)
+            }
+        }
+        for e in m.batch.entries {
+            state.insert(e.rel_path.clone(), e.clone())
+        }
+    }
+    state
+}
+
+pub fn load_confirmed_pruned_packs(
+    repo_dir: str,
+) -> Set<str> needs { std.sys.Fs } fails { Error } {
+    let out: Set<str> = Set.new()
+    let log_path = "${repo_dir}/packs/.confirmed_pruned"
+    let exists = std.sys.Fs.exists(log_path) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "exists confirmed_pruned failed: ${path}")
+    }
+    if !exists {
+        return out
+    }
+    let txt = std.sys.Fs.read_text(log_path) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "read confirmed_pruned failed: ${path}")
+        std.Malformed { .. } => fail error(.CorruptHead, "corrupt .confirmed_pruned log")
+    }
+    for line in txt.split("\n") {
+        let pid = line.trim()
+        if is_valid_hex_id(pid) {
+            let _ = out.insert(pid.clone())
+        }
+    }
+    out
+}
+
+priv fn sum_tree_bytes_recursive(dir_path: str) -> u64 needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(dir_path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return 0u64
+    }
+    let entries = std.sys.Fs.list(dir_path) catch { std.sys.IoError { .. } => return 0u64 }
+    let total: u64 = 0
+    for e in entries {
+        let p = "${dir_path}/${e.name}"
+        let st = std.sys.Fs.lstat(p) catch { std.sys.IoError { .. } => continue }
+        match st.kind {
+            .File => total += st.len
+            .Dir => total += sum_tree_bytes_recursive(p)
+            _ => {}
+        }
+    }
+    total
+}
+
+// Total on-disk spool usage across packs, manifests, stream metadata, and dedup index
+// (so `max_spool_bytes` bounds BOTH packs AND manifest/index metadata).
+pub fn store_spool_total_bytes(
+    repo_dir: str,
+) -> u64 needs { std.sys.Fs } {
+    sum_tree_bytes_recursive("${repo_dir}/packs")
+        + sum_tree_bytes_recursive("${repo_dir}/manifests")
+        + sum_tree_bytes_recursive("${repo_dir}/streams")
+        + sum_tree_bytes_recursive("${repo_dir}/index")
+}
+
+pub fn store_packs_total_bytes(
+    repo_dir: str,
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    let pdir = "${repo_dir}/packs"
+    let exists = std.sys.Fs.exists(pdir) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "exists packs failed: ${path}")
+    }
+    if !exists {
+        return 0u64
+    }
+    let total: u64 = 0
+    let buckets = std.sys.Fs.list(pdir) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "list packs failed: ${path}")
+    }
+    for b in buckets {
+        let bp = "${pdir}/${b.name}"
+        let bst = std.sys.Fs.lstat(bp) catch { std.sys.IoError { .. } => continue }
+        if !(bst.kind is .Dir) {
+            continue
+        }
+        let entries = std.sys.Fs.list(bp) catch { std.sys.IoError { .. } => continue }
+        for e in entries {
+            if e.name.ends_with(".pack") {
+                let est = std.sys.Fs.lstat("${bp}/${e.name}") catch { std.sys.IoError { .. } => continue }
+                if est.kind is .File {
+                    total += est.len
+                }
+            }
+        }
+    }
+    total
+}
+
+// Durably records confirmed pruned pack IDs in `packs/.confirmed_pruned` via atomic
+// write + fsync + parent dir fsync BEFORE any local pack is unlinked.
+pub fn record_confirmed_pruned_packs(
+    repo_dir: str,
+    pack_ids: [str],
+) needs { Native, std.sys.Fs } fails { Error } {
+    if pack_ids.is_empty() {
+        return
+    }
+    let existing = load_confirmed_pruned_packs(repo_dir)?
+    let changed = false
+    for pid in pack_ids {
+        if is_valid_hex_id(pid) && existing.insert(pid.clone()) {
+            changed = true
+        }
+    }
+    if !changed {
+        return
+    }
+    let sorted: Vec<str> = []
+    for pid in existing.items_view() {
+        sorted.push(pid.clone())
+    }
+    sorted.sort()
+    let out = std.bytes.Bytes.new()
+    for pid in sorted {
+        out.push_str(pid)
+        out.push_str("\n")
+    }
+    let packs_dir = "${repo_dir}/packs"
+    make_private_dir(packs_dir)?
+    write_private_durable("${packs_dir}/.confirmed_pruned", out.view_of())?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(packs_dir)) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "sync packs dir failed: ${path}")
+    }
+}
+
+// Deletes confirmed local spool packs once ALL required replication targets have
+// durably committed every manifest referencing them. Durably persists and fsyncs
+// `packs/.confirmed_pruned` BEFORE unlinking any pack so a crash can never leave
+// a pruned pack unrecorded.
+pub fn prune_local_spool_packs(
+    repo_dir: str,
+    confirmed_pack_ids: [str],
+) -> u64 needs { Native, std.sys.Fs } fails { Error } {
+    let to_remove: Vec<str> = []
+    for pid in confirmed_pack_ids {
+        if !is_valid_hex_id(pid) {
+            continue
+        }
+        let p = pack_file_path(repo_dir, pid)
+        let exists = std.sys.Fs.exists(p) catch {
+            std.sys.IoError { path, .. } => fail error(.Io, "exists pack failed: ${path}")
+        }
+        if exists {
+            to_remove.push(pid.clone())
+        }
+    }
+    if to_remove.is_empty() {
+        return 0u64
+    }
+    record_confirmed_pruned_packs(repo_dir, to_remove.view_of())?
+    let removed: u64 = 0
+    for pid in to_remove {
+        let p = pack_file_path(repo_dir, pid)
+        std.sys.Fs.remove(p) catch {
+            std.sys.IoError { path, .. } => fail error(.Io, "remove spool pack failed: ${path}")
+        }
+        removed += 1
+    }
+    removed
+}
+
+pub fn list_stream_manifests(
+    repo_dir: str,
+    stream_id: str,
+) -> Vec<ManifestRecord> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<ManifestRecord> = []
+    if !is_valid_segment(stream_id) {
+        fail error(.InvalidConfig, "invalid stream_id: ${stream_id}")
+    }
+    let root = "${repo_dir}/manifests/${stream_id}"
+    let exists = std.sys.Fs.exists(root) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "exists manifests failed: ${path}")
+    }
+    if !exists {
+        return out
+    }
+    let epochs = std.sys.Fs.list(root) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "list epochs failed: ${path}")
+    }
+    for ep_entry in epochs {
+        let ep_val = std.num.parse_u64(ep_entry.name) catch {
+            std.Malformed { .. } => continue
+            std.Overflow { .. } => continue
+        }
+        let ep_path = "${root}/${ep_entry.name}"
+        let files = std.sys.Fs.list(ep_path) catch {
+            std.sys.IoError { path, .. } => fail error(.Io, "list manifests failed: ${path}")
+        }
+        for f in files {
+            if !f.name.ends_with(".pb") {
+                continue
+            }
+            let seq_str = f.name[0..f.name.len() - 3]
+            let seq_val = std.num.parse_u64(seq_str) catch {
+                std.Malformed { .. } => continue
+                std.Overflow { .. } => continue
+            }
+            let full = "${ep_path}/${f.name}"
+            let raw = std.sys.Fs.read(full) catch {
+                std.sys.IoError { path, .. } => fail error(.Io, "read manifest failed: ${path}")
+            }
+            let batch = decode_commit_batch(raw.view_of()) catch {
+                proto.Error { .. } => fail error(.Protocol, "failed to decode manifest: ${full}")
+            }
+            out.push(ManifestRecord {
+                writer_epoch: ep_val,
+                sequence: seq_val,
+                path: full,
+                digest: blake3_hex(raw.view_of()),
+                batch: batch,
+            })
+        }
+    }
+    out.sort_by { a, b =>
+        if a.sequence < b.sequence { .Less }
+        else if a.sequence > b.sequence { .Greater }
+        else if a.writer_epoch < b.writer_epoch { .Less }
+        else if a.writer_epoch > b.writer_epoch { .Greater }
+        else { .Equal }
+    }
+    out
+}
+
+pub fn list_streams(repo_dir: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    let roots: [str; 2] = ["${repo_dir}/streams", "${repo_dir}/manifests"]
+    for sroot in roots {
+        let exists = std.sys.Fs.exists(sroot) catch {
+            std.sys.IoError { path, .. } => fail error(.Io, "exists streams failed: ${path}")
+        }
+        if !exists {
+            continue
+        }
+        let entries = std.sys.Fs.list(sroot) catch {
+            std.sys.IoError { path, .. } => fail error(.Io, "list streams failed: ${path}")
+        }
+        for e in entries {
+            if is_valid_segment(e.name) && seen.insert(e.name.clone()) {
+                out.push(e.name.clone())
+            }
+        }
+    }
+    out.sort()
+    out
+}

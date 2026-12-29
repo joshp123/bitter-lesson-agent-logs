@@ -1,0 +1,395 @@
+namespace bitter_logs
+
+// Formal verification & fault-injecting DST suite built on Blood's `pkg/verify`:
+// 1. Exhaustive BFS model check (`.Proved`) over commit/crash/fencing/prune invariants I1-I7.
+// 2. `verify.breaks` mutation gate proving 7 deliberate protocol bugs are caught (`.Violated`).
+// 3. 1,000-seed fault-injecting DST campaign (`verify.simulate_with` + `ReachTracker.assert_all`).
+// - edge-by-edge conformance replay against the real on-disk `lib/store.blood`.
+
+test "pkg/verify exhaustive BFS proves archive protocol invariants I1-I7 across crashes, fencing, bitrot, ENOSPC, and pruning" {
+    let model = ArchiveProtoModel { max_gens: 1u8, include_alias_init: true }
+    let res = verify.spec<ArchiveProtoModel, ProtoState, ProtoAction>(model).try_explore(verify.ExploreOptions {
+        name: "archive-protocol-bfs",
+        max_states: .Some(100_000u64),
+        max_depth: .None,
+        deadlock: false,
+    })
+    res.verdict.assert_proved()
+    assert(res.space.is_exhausted())
+    assert(res.space.states_len() >= 100u64)
+}
+
+test "pkg/verify mutation gates prove every planted I1-I7 bug is caught (zero vacuous checks)" {
+    let opts = verify.ExploreOptions {
+        name: "archive-protocol-mutant",
+        max_states: .Some(50_000u64),
+        max_depth: .None,
+        deadlock: false,
+    }
+    let m1 = ArchiveProtoModel { max_gens: 2u8, include_alias_init: false, bug_prune_on_one_target: true }
+    let m2 = ArchiveProtoModel { max_gens: 1u8, include_alias_init: false, bug_skip_epoch_fence: true }
+    let m3 = ArchiveProtoModel { max_gens: 1u8, include_alias_init: false, bug_skip_parent_cas: true }
+    let m4 = ArchiveProtoModel { max_gens: 1u8, include_alias_init: true, bug_prune_aliased_targets: true }
+    let m5 = ArchiveProtoModel { max_gens: 1u8, include_alias_init: false, bug_commit_before_pack_durable: true }
+    let m6 = ArchiveProtoModel { max_gens: 1u8, include_alias_init: false, bug_drop_seen_on_crash: true }
+    let m7 = ArchiveProtoModel { max_gens: 1u8, include_alias_init: false, bug_prune_on_enospc_or_corrupt: true }
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("prune_on_one_target", verify.spec<ArchiveProtoModel, ProtoState, ProtoAction>(m1).try_explore(opts).verdict, verify.BreakOptions { op: .Some("I5_dual_quorum"), kind: .None }),
+        verify.breaks("skip_epoch_fence", verify.spec<ArchiveProtoModel, ProtoState, ProtoAction>(m2).try_explore(opts).verdict, verify.BreakOptions { op: .Some("I3_epoch_fence"), kind: .None }),
+        verify.breaks("skip_parent_cas", verify.spec<ArchiveProtoModel, ProtoState, ProtoAction>(m3).try_explore(opts).verdict, verify.BreakOptions { op: .Some("I3_parent_cas"), kind: .None }),
+        verify.breaks("prune_aliased_targets", verify.spec<ArchiveProtoModel, ProtoState, ProtoAction>(m4).try_explore(opts).verdict, verify.BreakOptions { op: .Some("I5_distinct_targets"), kind: .None }),
+        verify.breaks("commit_before_pack_durable", verify.spec<ArchiveProtoModel, ProtoState, ProtoAction>(m5).try_explore(opts).verdict, verify.BreakOptions { op: .Some("I2_durable_pack"), kind: .None }),
+        verify.breaks("drop_seen_on_crash", verify.spec<ArchiveProtoModel, ProtoState, ProtoAction>(m6).try_explore(opts).verdict, verify.BreakOptions { op: .Some("I6_seen_recovery"), kind: .None }),
+        verify.breaks("prune_on_enospc_or_corrupt", verify.spec<ArchiveProtoModel, ProtoState, ProtoAction>(m7).try_explore(opts).verdict, verify.BreakOptions { op: .Some("I7_enospc_fail_closed"), kind: .None }),
+    ]
+    verify.assert_all_break(checks)
+}
+
+test "pkg/verify 1,000-seed fault-injecting DST campaign exercises crashes, dropped ACKs, bitrot, ENOSPC, and concurrent rewrites with ReachTracker" {
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "crash_after_seen_recovered")
+    rt.expect(.Sometimes, "crash_before_seen_rolled_back")
+    rt.expect(.Sometimes, "dropped_ack_retried_idempotently")
+    rt.expect(.Sometimes, "stale_epoch_fenced")
+    rt.expect(.Sometimes, "enospc_blocked_commit")
+    rt.expect(.Sometimes, "minority_bitrot_repaired")
+    rt.expect(.Sometimes, "dual_target_prune_succeeded")
+    rt.expect(.Sometimes, "aliased_prune_blocked")
+    rt.expect(.Always, "all_invariants_hold")
+
+    let model = ArchiveProtoModel { max_gens: 3u8, include_alias_init: true }
+    let proof = verify.simulate_with(
+        "archive-dst-1000",
+        verify.CampaignOptions {
+            seed: 20261228u64,
+            trials: 1000u64,
+            max_steps: 128u64,
+            shrink_replays: 128u64,
+            name: "archive-dst-1000",
+        },
+        mut rt,
+        { mut tape, mut reach =>
+            let inits: Vec<ProtoState> = []
+            model.init(mut inits)
+            let s = inits[tape.pick(inits.len())]
+            // Swarm fault selection (FoundationDB / Antithesis style): each trial enables
+            // a deterministic subset of fault injectors so the campaign explores both full
+            // multi-fault chaos AND clean end-to-end dual-target prune lifecycles.
+            let faults = verify.swarm_fault_mask(mut tape, 4u64)
+            let allow_enospc = faults.enabled(0u64)
+            let allow_crash = faults.enabled(1u64)
+            let allow_bitrot = faults.enabled(2u64)
+            let allow_fence = faults.enabled(3u64)
+            let acts: Vec<ProtoAction> = []
+            let filtered: Vec<ProtoAction> = []
+            let broken: Vec<verify.FailureId> = []
+
+            for _step in 0u64..120u64 {
+                acts.clear()
+                filtered.clear()
+                model.actions(s, mut acts)
+                for cand in acts {
+                    let keep = match cand {
+                        .ToggleEnospc { .. } => allow_enospc
+                        .CrashAndRecover { .. } => allow_crash
+                        .InjectBitrot { .. } => allow_bitrot
+                        .BumpEpoch { .. } => allow_fence
+                        .WriteUncommittedManifest { stale, bad_parent, .. } => {
+                            if stale || bad_parent { allow_fence } else { true }
+                        }
+                        .AdvanceHead { drop_ack, .. } => if drop_ack { allow_fence } else { true }
+                        _ => true
+                    }
+                    if keep {
+                        filtered.push(cand)
+                    }
+                }
+                if filtered.is_empty() {
+                    break
+                }
+                let a = filtered[tape.pick(filtered.len())]
+                let prev = s
+                let .Some(next) = model.step(s, a) else {
+                    continue
+                }
+                s = next
+
+                // Record Antithesis-style reachability witnesses so dead fault paths fail CI.
+                match a {
+                    .CrashAndRecover { target } => {
+                        let pt = if target == 0u8 { prev.t1 } else { prev.t2 }
+                        let nt = if target == 0u8 { s.t1 } else { s.t2 }
+                        if pt.seen_seq > pt.head_seq && nt.head_seq == pt.seen_seq {
+                            let _ = reach.sometimes("crash_after_seen_recovered", true)
+                        }
+                        if pt.uncommitted_manifest > 0u8 && pt.seen_seq == pt.head_seq && nt.uncommitted_manifest == 0u8 {
+                            let _ = reach.sometimes("crash_before_seen_rolled_back", true)
+                        }
+                    }
+                    .RetryAckFromSeen { target, .. } => {
+                        let pt = if target == 0u8 { prev.t1 } else { prev.t2 }
+                        let nt = if target == 0u8 { s.t1 } else { s.t2 }
+                        if nt.acked_seq > pt.acked_seq {
+                            let _ = reach.sometimes("dropped_ack_retried_idempotently", true)
+                        }
+                    }
+                    .WriteUncommittedManifest { target, stale, .. } => {
+                        let pt = if target == 0u8 { prev.t1 } else { prev.t2 }
+                        if stale && s == prev {
+                            let _ = reach.sometimes("stale_epoch_fenced", true)
+                        }
+                        if pt.enospc && s == prev {
+                            let _ = reach.sometimes("enospc_blocked_commit", true)
+                        }
+                    }
+                    .RepairPack { target, .. } => {
+                        let pt = if target == 0u8 { prev.t1 } else { prev.t2 }
+                        let nt = if target == 0u8 { s.t1 } else { s.t2 }
+                        if nt.corrupt_packs < pt.corrupt_packs {
+                            let _ = reach.sometimes("minority_bitrot_repaired", true)
+                        }
+                    }
+                    .PruneSpool => {
+                        if prev.src_packs != 0u8 && s.src_packs == 0u8 {
+                            let _ = reach.sometimes("dual_target_prune_succeeded", true)
+                        }
+                        if prev.t2_aliases_t1 && prev.src_packs != 0u8 && s.src_packs == prev.src_packs {
+                            let _ = reach.sometimes("aliased_prune_blocked", true)
+                        }
+                    }
+                    _ => {}
+                }
+
+                broken.clear()
+                model.check(s, mut broken)
+                let ok = reach.always("all_invariants_hold", broken.is_empty())
+                if !ok {
+                    return verify.Check.fail(broken[0].op, broken[0].kind.clone(), "DST invariant broken")
+                }
+            }
+            verify.Check.Pass
+        },
+    )
+    proof.assert_ok()
+    rt.assert_all()
+}
+
+// Replays a trace of `StoreCommitAction` directly against the REAL on-disk `lib/store.blood`
+// implementation and returns the observed on-disk `StoreCommitState`.
+priv fn run_real_store_trace(
+    repo_dir: str,
+    stream_id: str,
+    trace: [StoreCommitAction],
+) -> StoreCommitState needs { Native, std.sys.Fs, std.sys.Clock } fails { Error } {
+    init_repo(repo_dir)?
+    let cur_epoch = (issue_writer_epoch(repo_dir, stream_id)?).writer_epoch
+    make_private_dir("${repo_dir}/streams/${stream_id}/seen")?
+    let stale_epoch: u64 = 0
+    let seq_digests: Map<u64, str> = Map.new()
+    let seq_batches: Map<u64, CommitBatch> = Map.new()
+    let pending_tail = false
+    let pending_seen = false
+
+    for act in trace {
+        match act {
+            .CommitNext => {
+                let head = read_stream_head(repo_dir, stream_id)?
+                let next_seq = head.sequence + 1u64
+                let batch = CommitBatch {
+                    stream_id: stream_id.clone(),
+                    writer_epoch: cur_epoch,
+                    sequence: next_seq,
+                    prev_batch_digest: head.digest.clone(),
+                    expected_parent_digest: head.digest.clone(),
+                    batch_id: blake3_hex(std.bytes.of_str("conform-batch-${next_seq}").view_of()),
+                    committed_at_unix_ns: 1700000000000000000i64 + next_seq.to_i64(),
+                    entries: [],
+                    deleted_paths: [],
+                    gaps: [],
+                    is_delta: false,
+                    required_features: 0u64,
+                }
+                let raw_b = encode_commit_batch(batch)
+                let res = store_commit_manifest(repo_dir, raw_b.view_of(), false)?
+                assert(res.sequence == next_seq)
+                seq_digests.insert(next_seq, res.committed_digest)
+                seq_batches.insert(next_seq, batch)
+            }
+            .RetryCommit { seq } => {
+                let want_seq = seq.to_u64()
+                let .Some(batch) = seq_batches.lookup(want_seq) else {
+                    fail error(.NotFound, "missing recorded batch for retry")
+                }
+                let .Some(want_dig) = seq_digests.lookup(want_seq) else {
+                    fail error(.NotFound, "missing recorded digest for retry")
+                }
+                let raw_b = encode_commit_batch(batch)
+                let retry_res = store_commit_manifest(repo_dir, raw_b.view_of(), false)?
+                assert(retry_res.already_committed)
+                assert(retry_res.sequence == want_seq)
+                assert(retry_res.committed_digest == want_dig)
+            }
+            .BumpEpoch => {
+                stale_epoch = cur_epoch
+                cur_epoch = (issue_writer_epoch(repo_dir, stream_id)?).writer_epoch
+            }
+            .TryStaleEpochCommit => {
+                let head = read_stream_head(repo_dir, stream_id)?
+                let bad = CommitBatch {
+                    stream_id: stream_id.clone(),
+                    writer_epoch: stale_epoch,
+                    sequence: head.sequence + 1u64,
+                    prev_batch_digest: head.digest.clone(),
+                    expected_parent_digest: head.digest.clone(),
+                    batch_id: blake3_hex(std.bytes.of_str("stale-${head.sequence + 1u64}").view_of()),
+                    committed_at_unix_ns: 1700000000100000000i64,
+                    entries: [],
+                    deleted_paths: [],
+                    gaps: [],
+                    is_delta: false,
+                    required_features: 0u64,
+                }
+                let raw_bad = encode_commit_batch(bad)
+                let r = try store_commit_manifest(repo_dir, raw_bad.view_of(), false)
+                assert(r is .Err(_))
+            }
+            .TryBadParentCommit => {
+                let head = read_stream_head(repo_dir, stream_id)?
+                let bad = CommitBatch {
+                    stream_id: stream_id.clone(),
+                    writer_epoch: cur_epoch,
+                    sequence: head.sequence + 1u64,
+                    prev_batch_digest: "deadbeef",
+                    expected_parent_digest: "deadbeef",
+                    batch_id: blake3_hex(std.bytes.of_str("badp-${head.sequence + 1u64}").view_of()),
+                    committed_at_unix_ns: 1700000000200000000i64,
+                    entries: [],
+                    deleted_paths: [],
+                    gaps: [],
+                    is_delta: false,
+                    required_features: 0u64,
+                }
+                let raw_bad = encode_commit_batch(bad)
+                let r = try store_commit_manifest(repo_dir, raw_bad.view_of(), false)
+                assert(r is .Err(_))
+            }
+            .SimulateCrashBeforeSeen => {
+                let head = read_stream_head(repo_dir, stream_id)?
+                let next_seq = head.sequence + 1u64
+                let batch = CommitBatch {
+                    stream_id: stream_id.clone(),
+                    writer_epoch: cur_epoch,
+                    sequence: next_seq,
+                    prev_batch_digest: head.digest.clone(),
+                    expected_parent_digest: head.digest.clone(),
+                    batch_id: blake3_hex(std.bytes.of_str("crash-pre-seen-${next_seq}").view_of()),
+                    committed_at_unix_ns: 1700000000300000000i64,
+                    entries: [],
+                    deleted_paths: [],
+                    gaps: [],
+                    is_delta: false,
+                    required_features: 0u64,
+                }
+                let raw = encode_commit_batch(batch)
+                let mdir = manifest_epoch_dir(repo_dir, stream_id, cur_epoch)
+                let mpath = manifest_file_path(repo_dir, stream_id, cur_epoch, next_seq)
+                let _ = write_immutable_file_durable(mdir, mpath, "${repo_dir}/tmp/pre-seen.tmp", raw.view_of())?
+                pending_tail = true
+            }
+            .SimulateCrashAfterSeen => {
+                let head = read_stream_head(repo_dir, stream_id)?
+                let next_seq = head.sequence + 1u64
+                let batch = CommitBatch {
+                    stream_id: stream_id.clone(),
+                    writer_epoch: cur_epoch,
+                    sequence: next_seq,
+                    prev_batch_digest: head.digest.clone(),
+                    expected_parent_digest: head.digest.clone(),
+                    batch_id: blake3_hex(std.bytes.of_str("crash-post-seen-${next_seq}").view_of()),
+                    committed_at_unix_ns: 1700000000400000000i64,
+                    entries: [],
+                    deleted_paths: [],
+                    gaps: [],
+                    is_delta: false,
+                    required_features: 0u64,
+                }
+                let raw = encode_commit_batch(batch)
+                let dig = blake3_hex(raw.view_of())
+                let mdir = manifest_epoch_dir(repo_dir, stream_id, cur_epoch)
+                let mpath = manifest_file_path(repo_dir, stream_id, cur_epoch, next_seq)
+                let _ = write_immutable_file_durable(mdir, mpath, "${repo_dir}/tmp/post-seen.tmp", raw.view_of())?
+                let sdir = "${repo_dir}/streams/${stream_id}/seen"
+                let spath = "${sdir}/${batch.batch_id}"
+                let receipt = "${cur_epoch}:${next_seq}:${dig}\n"
+                let _ = write_immutable_file_durable(sdir, spath, "${repo_dir}/tmp/seen.tmp", std.bytes.of_str(receipt).view_of())?
+                seq_digests.insert(next_seq, dig)
+                seq_batches.insert(next_seq, batch)
+                pending_seen = true
+            }
+            .Reconcile => {
+                let _head = reconcile_interrupted_stream_head(repo_dir, stream_id)?
+                pending_tail = false
+                pending_seen = false
+            }
+        }
+    }
+
+    if !pending_tail && !pending_seen {
+        let head = read_stream_head(repo_dir, stream_id)?
+        verify_stream_manifest_chain(repo_dir, stream_id, head)?
+    }
+    let final_head = read_stream_head(repo_dir, stream_id)?
+    StoreCommitState {
+        epoch: cur_epoch.to_u8(),
+        head_seq: final_head.sequence.to_u8(),
+        stale_epoch: stale_epoch.to_u8(),
+        pending_tail_uncommitted: pending_tail,
+        pending_seen_ahead_of_head: pending_seen,
+    }
+}
+
+test "pkg/verify exhaustive state-space conformance replays every reachable edge against real on-disk lib/store.blood" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-conform-")?
+        defer tmp.close_quiet()
+
+        let model = StoreCommitModel { max_seq: 2u8 }
+        let res = verify.spec<StoreCommitModel, StoreCommitState, StoreCommitAction>(model).try_explore(verify.ExploreOptions {
+            name: "store-commit-conform",
+            max_states: .Some(500u64),
+            max_depth: .None,
+            deadlock: false,
+        })
+        res.verdict.assert_proved()
+        assert(res.space.is_exhausted())
+
+        let edges_checked: u64 = 0
+        let acts: Vec<StoreCommitAction> = []
+        for idx in 0u64..res.space.states_len() {
+            let .Some(s) = res.space.get_cloned(idx) else {
+                continue
+            }
+            let sid: verify.StateId = std.arena.Ordinal.of(idx)
+            let prefix = res.space.trace(sid)
+            acts.clear()
+            model.actions(s, mut acts)
+            for a in acts {
+                let .Some(expected) = model.step(s, a) else {
+                    continue
+                }
+                let full_trace: Vec<StoreCommitAction> = []
+                for p in prefix {
+                    full_trace.push(p)
+                }
+                full_trace.push(a)
+                let repo = "${tmp.path()}/edge-${edges_checked}"
+                let observed = run_real_store_trace(repo, "s1", full_trace.view_of())?
+                assert(observed == expected)
+                let _ = (try std.sys.Fs.remove_tree(repo)).is_ok()
+                edges_checked += 1
+            }
+        }
+        assert(edges_checked >= 20u64)
+    }
+}

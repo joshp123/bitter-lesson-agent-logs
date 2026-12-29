@@ -1,0 +1,1080 @@
+namespace bitter_logs
+
+// Incremental object + manifest replication over local directories or SSH stdio,
+// plus safe local spool pruning ONLY after ALL required replication targets
+// confirm durable receipt.
+
+pub const RPC_PROTO_VERSION: u32 = 1u32
+pub const RPC_MAX_FRAME_BYTES: u64 = 268_435_456
+
+@derive(Copy, Eq, Show)
+pub struct ReplicateMode {
+    pub prune_spool: bool = false
+    pub repair_all: bool = false
+    pub min_targets: u64 = 1u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct ReplicateSummary {
+    pub packs_checked: u64
+    pub packs_transferred: u64
+    pub manifests_committed: u64
+    pub manifests_already_present: u64
+    pub spool_packs_pruned: u64
+}
+
+priv fn u32_le_bytes(v: u32) -> [u8; 4] {
+    [
+        (v & 0xffu32).to_u8(),
+        ((v >> 8u32) & 0xffu32).to_u8(),
+        ((v >> 16u32) & 0xffu32).to_u8(),
+        ((v >> 24u32) & 0xffu32).to_u8(),
+    ]
+}
+
+priv fn parse_u32_le(b: [u8]) -> u32 {
+    b[0].to_u32()
+        | (b[1].to_u32() << 8u32)
+        | (b[2].to_u32() << 16u32)
+        | (b[3].to_u32() << 24u32)
+}
+
+priv fn read_exact_from_stdin(
+    want: u64,
+    mut carry: std.bytes.Bytes,
+) -> Option<Vec<u8>> needs { std.sys.Stdio } fails { Error } {
+    while carry.len() < want {
+        let got = std.sys.Stdio.read_in(mut carry) catch {
+            std.sys.IoError { path, .. } => fail error(.Io, "stdin read failed: ${path}")
+        }
+        if got == 0 {
+            if carry.is_empty() {
+                return .None
+            }
+            fail error(.Protocol, "unexpected EOF on stdio frame")
+        }
+    }
+    let out = Vec.with_capacity<u8>(want)
+    let view = carry.view_of()
+    for i in 0u64..want {
+        out.push(view[i])
+    }
+    let rem = std.bytes.Bytes.with_capacity(carry.len() - want)
+    rem.push_bytes(view[want..carry.len()])
+    carry = rem
+    .Some(out)
+}
+
+priv fn read_exact_from_child(
+    mut child: std.sys.IoChild,
+    want: u64,
+    mut carry: std.bytes.Bytes,
+) -> Option<Vec<u8>> fails { Error } {
+    while carry.len() < want {
+        let got = child.read_stdout_some(mut carry) catch {
+            std.sys.IoError { path, .. } => fail error(.Io, "child stdout read failed: ${path}")
+        }
+        if got == 0 {
+            if carry.is_empty() {
+                return .None
+            }
+            fail error(.Protocol, "unexpected EOF from ssh child")
+        }
+    }
+    let out = Vec.with_capacity<u8>(want)
+    let view = carry.view_of()
+    for i in 0u64..want {
+        out.push(view[i])
+    }
+    let rem = std.bytes.Bytes.with_capacity(carry.len() - want)
+    rem.push_bytes(view[want..carry.len()])
+    carry = rem
+    .Some(out)
+}
+
+priv fn handle_rpc_request(
+    repo_dir: str,
+    req: RpcRequest,
+) -> RpcResponse needs { Native, std.sys.Fs } {
+    match req.kind {
+        .Hello => {
+            if req.min_proto_ver > RPC_PROTO_VERSION
+                || (req.max_proto_ver > 0u32 && req.max_proto_ver < RPC_PROTO_VERSION)
+            {
+                return RpcResponse {
+                    ok: false,
+                    error: "unsupported_protocol_version: client=[${req.min_proto_ver}..${req.max_proto_ver}] server=${RPC_PROTO_VERSION}",
+                }
+            }
+            let rid = store_repo_id(repo_dir) catch {
+                Error { message, .. } => return RpcResponse { ok: false, error: message }
+            }
+            let pid_id = store_packs_identity(repo_dir) catch {
+                Error { message, .. } => return RpcResponse { ok: false, error: message }
+            }
+            RpcResponse {
+                ok: true,
+                negotiated_proto_ver: RPC_PROTO_VERSION,
+                max_window_log: 27u32,
+                repo_id: rid,
+                packs_identity: pid_id,
+            }
+        }
+        .GetHead => {
+            let head = reconcile_interrupted_stream_head(repo_dir, req.stream_id) catch {
+                Error { message, .. } => return RpcResponse { ok: false, error: message }
+            }
+            if req.verify_required_crypto && head.sequence > 0u64 {
+                store_verify_required_packs_crypto(repo_dir, req.stream_id) catch {
+                    Error { message, .. } => return RpcResponse { ok: false, error: message }
+                }
+            } else if req.check_required_packs && head.sequence > 0u64 {
+                store_check_required_packs_present(repo_dir, req.stream_id) catch {
+                    Error { message, .. } => return RpcResponse { ok: false, error: message }
+                }
+            }
+            RpcResponse {
+                ok: true,
+                writer_epoch: head.writer_epoch,
+                head_sequence: head.sequence,
+                head_digest: head.digest,
+            }
+        }
+        .Inventory => {
+            let missing: Vec<str> = []
+            let inodes: Vec<str> = []
+            for pid in req.pack_ids {
+                let has = store_has_verified_pack(repo_dir, pid) catch {
+                    Error { message, .. } => return RpcResponse { ok: false, error: message }
+                }
+                if !has {
+                    missing.push(pid.clone())
+                } else {
+                    let ino = store_pack_inode_key(repo_dir, pid) catch {
+                        Error { message, .. } => return RpcResponse { ok: false, error: message }
+                    }
+                    inodes.push("${pid}@${ino}")
+                }
+            }
+            RpcResponse { ok: true, missing_pack_ids: missing, pack_inodes: inodes }
+        }
+        .PutPack => {
+            let _ = store_put_pack(repo_dir, req.pack_id, req.payload.view_of()) catch {
+                Error { message, .. } => return RpcResponse { ok: false, error: message }
+            }
+            let ino = store_pack_inode_key(repo_dir, req.pack_id) catch {
+                Error { message, .. } => return RpcResponse { ok: false, error: message }
+            }
+            let inodes: Vec<str> = []
+            inodes.push("${req.pack_id}@${ino}")
+            RpcResponse { ok: true, pack_inodes: inodes }
+        }
+        .CommitManifest => {
+            // Receivers always enforce that every referenced pack is durably present locally!
+            let res = store_commit_manifest(repo_dir, req.payload.view_of(), true) catch {
+                Error { message, .. } => return RpcResponse { ok: false, error: message }
+            }
+            RpcResponse {
+                ok: true,
+                already_committed: res.already_committed,
+                committed_digest: res.committed_digest,
+                head_sequence: res.sequence,
+            }
+        }
+        .Unspecified => RpcResponse { ok: false, error: "unspecified_rpc_kind" }
+    }
+}
+
+pub fn run_serve_stdio(
+    repo_dir: str,
+) needs { Native, std.sys.Fs, std.sys.Stdio } fails { Error } {
+    verify_repo_exists(repo_dir)?
+    let _ = store_repo_id(repo_dir)?
+    // Hold shared receive lease across the session so concurrent `capture` orphan GC
+    // can never delete packs staged between `PUT_PACK` and `COMMIT_MANIFEST`.
+    let recv_lease = acquire_receive_lease_shared(repo_dir)?
+    defer release_receive_lease(recv_lease)
+    let carry = std.bytes.Bytes.new()
+    loop () {
+        let len_opt = read_exact_from_stdin(4u64, mut carry)?
+        let .Some(len_buf) = len_opt else {
+            return
+        }
+        let frame_len = parse_u32_le(len_buf.view_of()).to_u64()
+        if frame_len == 0 || frame_len > RPC_MAX_FRAME_BYTES {
+            fail error(.Protocol, "invalid RPC frame length: ${frame_len}")
+        }
+        let body_opt = read_exact_from_stdin(frame_len, mut carry)?
+        let .Some(body) = body_opt else {
+            fail error(.Protocol, "truncated RPC body")
+        }
+        let req = decode_rpc_request(body.view_of()) catch {
+            proto.Error { .. } => fail error(.Protocol, "malformed RpcRequest protobuf")
+        }
+        let resp = handle_rpc_request(repo_dir, req)
+        let resp_bytes = encode_rpc_response(resp)
+        let hdr = u32_le_bytes(resp_bytes.len().to_u32())
+        std.sys.Stdio.write_out_no_sigpipe(hdr) catch {
+            std.sys.IoError { path, .. } => fail error(.Io, "stdout write failed: ${path}")
+        }
+        std.sys.Stdio.write_out_no_sigpipe(resp_bytes.view_of()) catch {
+            std.sys.IoError { path, .. } => fail error(.Io, "stdout write failed: ${path}")
+        }
+        continue()
+    }
+}
+
+priv fn child_rpc(
+    mut child: std.sys.IoChild,
+    mut carry: std.bytes.Bytes,
+    req: RpcRequest,
+    mut telemetry: TelemetryRun,
+) -> RpcResponse fails { Error } {
+    let req_bytes = encode_rpc_request(req)
+    let hdr = u32_le_bytes(req_bytes.len().to_u32())
+    child.write_all(hdr) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "child stdin write failed: ${path}")
+    }
+    child.write_all(req_bytes.view_of()) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "child stdin write failed: ${path}")
+    }
+    telemetry.wire_bytes_sent += 4u64 + req_bytes.len()
+
+    let len_opt = read_exact_from_child(mut child, 4u64, mut carry)?
+    let .Some(len_buf) = len_opt else {
+        fail error(.Protocol, "remote closed stdio before reply")
+    }
+    let frame_len = parse_u32_le(len_buf.view_of()).to_u64()
+    if frame_len == 0 || frame_len > RPC_MAX_FRAME_BYTES {
+        fail error(.Protocol, "invalid response frame length")
+    }
+    let body_opt = read_exact_from_child(mut child, frame_len, mut carry)?
+    let .Some(body) = body_opt else {
+        fail error(.Protocol, "truncated response frame")
+    }
+    telemetry.wire_bytes_received += 4u64 + body.len()
+    decode_rpc_response(body.view_of()) catch {
+        proto.Error { .. } => fail error(.Protocol, "malformed RpcResponse protobuf")
+    }
+}
+
+priv fn collect_local_stream_packs(
+    src_repo: str,
+    all_manifests: [ManifestRecord],
+) -> Vec<str> needs { Native, std.sys.Fs } fails { Error } {
+    let local_packs = store_list_pack_ids(src_repo)?
+    if local_packs.is_empty() {
+        return []
+    }
+    let local_set: Set<str> = Set.new()
+    for lp in local_packs {
+        let _ = local_set.insert(lp.clone())
+    }
+    let out: Vec<str> = []
+    let all_ref = store_collect_manifest_pack_ids(src_repo, all_manifests)?
+    for pid in all_ref {
+        if local_set.contains(pid) {
+            out.push(pid.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn select_incremental_packs(
+    src_repo: str,
+    all_manifests: [ManifestRecord],
+    pending_manifests: [ManifestRecord],
+    include_local_history: bool,
+) -> Vec<str> needs { Native, std.sys.Fs } fails { Error } {
+    let needed = store_collect_manifest_pack_ids(src_repo, pending_manifests)?
+    if !include_local_history {
+        return needed
+    }
+    // When pruning spool packs or running explicit `--repair`, also verify every pack
+    // still physically present in src_repo for this stream so truncated/corrupt
+    // destination packs are atomically repaired.
+    let seen: Set<str> = Set.new()
+    for pid in needed {
+        let _ = seen.insert(pid.clone())
+    }
+    let local_hist = collect_local_stream_packs(src_repo, all_manifests)?
+    for pid in local_hist {
+        if seen.insert(pid.clone()) {
+            needed.push(pid.clone())
+        }
+    }
+    needed.sort()
+    needed
+}
+
+priv fn record_rpc_pack_inodes(
+    entries: [str],
+    src_repo: str,
+    prune_spool: bool,
+    mut pack_inodes: Map<str, str>,
+) needs { Native, std.sys.Fs } fails { Error } {
+    for raw in entries {
+        let at_res = try raw.find("@")
+        let .Ok(at_idx) = at_res else {
+            continue
+        }
+        let pid = raw[0..at_idx].clone()
+        let ino_key = raw[at_idx + 1..raw.len()].clone()
+        if pid.is_empty() || ino_key.is_empty() {
+            continue
+        }
+        if prune_spool {
+            let src_p = pack_file_path(src_repo, pid)
+            let src_exists = std.sys.Fs.exists(src_p) catch { std.sys.IoError { .. } => false }
+            if src_exists {
+                let src_ino = store_pack_inode_key(src_repo, pid)?
+                if src_ino == ino_key {
+                    fail error(.InvalidConfig, "remote pack shares underlying inode with source pack ${pid}; refusing to prune")
+                }
+            }
+        }
+        pack_inodes.insert(pid, ino_key)
+    }
+}
+
+priv fn check_dst_head_matches_source(
+    stream_id: str,
+    manifests: [ManifestRecord],
+    dst_seq: u64,
+    dst_digest: str,
+) fails { Error } {
+    if dst_seq == 0u64 {
+        return
+    }
+    let matched = for m in manifests {
+        if m.sequence == dst_seq {
+            if m.digest != dst_digest {
+                fail error(.BrokenManifestChain, "destination HEAD digest diverged from source at seq ${dst_seq} for ${stream_id}")
+            }
+            break true
+        }
+    } else {
+        false
+    }
+    if !matched {
+        fail error(.BrokenManifestChain, "destination HEAD seq ${dst_seq} not found in source stream ${stream_id}")
+    }
+}
+
+priv struct SourceIdentity {
+    repo_dir: str
+    repo_id: str
+    packs_identity: str
+}
+
+priv struct TargetReceipt {
+    summary: ReplicateSummary
+    confirmed_packs: Vec<str>
+    pack_inodes: Map<str, str>
+    repo_id: str
+    packs_identity: str
+}
+
+priv fn storage_identities_overlap(a: str, b: str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false
+    }
+    let ap = a.split("|")
+    let bp = b.split("|")
+    for x in ap {
+        if x.is_empty() {
+            continue
+        }
+        for y in bp {
+            if !y.is_empty() && x == y {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn replicate_one_local(
+    src: SourceIdentity,
+    dst_repo: str,
+    streams: [str],
+    src_snapshots: Map<str, VerifiedStreamSnapshot>,
+    prune_spool: bool,
+    repair_all: bool,
+    mut telemetry: TelemetryRun,
+) -> TargetReceipt needs { Native, std.sys.Fs } fails { Error } {
+    // Require destination to be an independently provisioned repository (never auto-create
+    // an absent mountpoint such as an unmounted NAS directory!).
+    verify_repo_exists(dst_repo)?
+    let dst_repo_id = store_repo_id(dst_repo)?
+    let dst_packs_id = store_packs_identity(dst_repo)?
+    if dst_repo_id == src.repo_id {
+        fail error(.InvalidConfig, "refusing to replicate repository onto itself (matching REPO_ID)")
+    }
+    if storage_identities_overlap(dst_packs_id, src.packs_identity) {
+        fail error(.InvalidConfig, "refusing to treat destination sharing packs/, manifests/, or streams/ directory as independent copy")
+    }
+    if canonical_realpath(src.repo_dir) is .Some(sp) {
+        if canonical_realpath(dst_repo) is .Some(dp) {
+            if sp == dp {
+                fail error(.InvalidConfig, "refusing to replicate repository onto symlink alias of itself")
+            }
+        }
+    }
+    let recv_lease = acquire_receive_lease_shared(dst_repo)?
+    defer release_receive_lease(recv_lease)
+
+    let summary = ReplicateSummary {
+        packs_checked: 0,
+        packs_transferred: 0,
+        manifests_committed: 0,
+        manifests_already_present: 0,
+        spool_packs_pruned: 0,
+    }
+    let confirmed_packs: Vec<str> = []
+    let pack_inodes: Map<str, str> = Map.new()
+
+    for stream_id in streams {
+        let .Some(snap) = src_snapshots.lookup(stream_id) else {
+            fail error(.NotFound, "missing verified snapshot for stream ${stream_id}")
+        }
+        let manifests = snap.manifests
+        let dst_head = reconcile_interrupted_stream_head(dst_repo, stream_id)?
+        check_dst_head_matches_source(stream_id, manifests.view_of(), dst_head.sequence, dst_head.digest)?
+
+        let pending: Vec<ManifestRecord> = []
+        for m in manifests {
+            if m.sequence > dst_head.sequence {
+                pending.push(m.clone())
+            } else {
+                summary.manifests_already_present += 1
+            }
+        }
+        let needed_packs = select_incremental_packs(
+            src.repo_dir,
+            manifests.view_of(),
+            pending.view_of(),
+            prune_spool || repair_all,
+        )?
+
+        for pid in needed_packs {
+            summary.packs_checked += 1
+            let (has_ok, checked_bytes) = store_has_verified_pack_counted(dst_repo, pid)?
+            telemetry.logical_bytes_read += checked_bytes
+            if !has_ok {
+                let pbytes = std.sys.Fs.read(pack_file_path(src.repo_dir, pid)) catch {
+                    std.sys.IoError { path, .. } => fail error(.Io, "missing source pack: ${path}")
+                }
+                telemetry.logical_bytes_read += pbytes.len()
+                let _ = store_put_pack(dst_repo, pid, pbytes.view_of())?
+                telemetry.physical_pack_bytes_written += pbytes.len()
+                summary.packs_transferred += 1
+            }
+            if prune_spool {
+                let dst_ino = store_pack_inode_key(dst_repo, pid)?
+                pack_inodes.insert(pid.clone(), dst_ino.clone())
+                let src_p = pack_file_path(src.repo_dir, pid)
+                let src_exists = std.sys.Fs.exists(src_p) catch { std.sys.IoError { .. } => false }
+                if src_exists {
+                    let src_ino = store_pack_inode_key(src.repo_dir, pid)?
+                    if src_ino == dst_ino {
+                        fail error(.InvalidConfig, "destination pack shares underlying inode with source pack ${pid}; refusing to prune")
+                    }
+                }
+            }
+        }
+        let repaired_history = prune_spool || repair_all
+        for m in pending {
+            let .Some(mbytes) = snap.manifest_bytes.lookup(m.sequence) else {
+                fail error(.BrokenManifestChain, "missing snapshotted bytes for manifest seq ${m.sequence}")
+            }
+            telemetry.logical_bytes_read += mbytes.len()
+            let res = match try store_commit_manifest(dst_repo, mbytes.view_of(), true) {
+                .Ok(r) => r
+                .Err(err) => {
+                    if !repaired_history && (err.kind is .MissingReferencedPack) {
+                        // A historical pack on destination was missing/corrupt; repair any
+                        // intact packs still held in src_repo and retry commit once.
+                        repaired_history = true
+                        let local_hist = collect_local_stream_packs(src.repo_dir, manifests.view_of())?
+                        for hpid in local_hist {
+                            summary.packs_checked += 1
+                            let (has_ok, checked_bytes) = store_has_verified_pack_counted(dst_repo, hpid)?
+                            telemetry.logical_bytes_read += checked_bytes
+                            if !has_ok {
+                                let pbytes = std.sys.Fs.read(pack_file_path(src.repo_dir, hpid)) catch {
+                                    std.sys.IoError { path, .. } => fail error(.Io, "missing source pack: ${path}")
+                                }
+                                telemetry.logical_bytes_read += pbytes.len()
+                                let _ = store_put_pack(dst_repo, hpid, pbytes.view_of())?
+                                telemetry.physical_pack_bytes_written += pbytes.len()
+                                summary.packs_transferred += 1
+                            }
+                        }
+                        store_commit_manifest(dst_repo, mbytes.view_of(), true)?
+                    } else {
+                        fail err
+                    }
+                }
+            }
+            if res.sequence != m.sequence || res.committed_digest != m.digest {
+                fail error(
+                    .BrokenManifestChain,
+                    "destination commit receipt (${res.sequence}:${res.committed_digest}) disagrees with manifest (${m.sequence}:${m.digest})",
+                )
+            }
+            if res.already_committed {
+                summary.manifests_already_present += 1
+            } else {
+                summary.manifests_committed += 1
+            }
+        }
+        if repair_all {
+            // `--repair` cryptographically verifies EVERY required historical pack on the
+            // destination (including already-pruned packs), catching same-size bit-rot
+            // before allowing pruning or reporting repair success!
+            store_verify_required_packs_crypto(dst_repo, stream_id)?
+        } else if prune_spool && !needed_packs.is_empty() {
+            // Even when `pending` is empty (retry with matching heads), verify that every
+            // historical direct + indirect pack still exists on destination before pruning!
+            store_check_required_packs_present(dst_repo, stream_id)?
+        }
+        for pid in needed_packs {
+            confirmed_packs.push(pid.clone())
+        }
+    }
+    TargetReceipt {
+        summary: summary,
+        confirmed_packs: confirmed_packs,
+        pack_inodes: pack_inodes,
+        repo_id: dst_repo_id,
+        packs_identity: dst_packs_id,
+    }
+}
+
+priv fn replicate_over_child(
+    mut child: std.sys.IoChild,
+    src: SourceIdentity,
+    streams: [str],
+    src_snapshots: Map<str, VerifiedStreamSnapshot>,
+    prune_spool: bool,
+    repair_all: bool,
+    mut telemetry: TelemetryRun,
+) -> TargetReceipt needs { Native, std.sys.Fs } fails { Error } {
+    let carry = std.bytes.Bytes.new()
+    let hello = child_rpc(
+        mut child,
+        mut carry,
+        RpcRequest {
+            kind: .Hello,
+            min_proto_ver: RPC_PROTO_VERSION,
+            max_proto_ver: RPC_PROTO_VERSION,
+            max_window_log: 27u32,
+        },
+        mut telemetry,
+    )?
+    if !hello.ok {
+        fail error(.Remote, "remote HELLO failed: ${hello.error}")
+    }
+    if hello.repo_id == src.repo_id {
+        fail error(.InvalidConfig, "refusing to replicate repository onto itself over SSH (matching REPO_ID)")
+    }
+    if storage_identities_overlap(hello.packs_identity, src.packs_identity) {
+        fail error(.InvalidConfig, "refusing to replicate onto target sharing packs/, manifests/, or streams/ identity")
+    }
+
+    let summary = ReplicateSummary {
+        packs_checked: 0,
+        packs_transferred: 0,
+        manifests_committed: 0,
+        manifests_already_present: 0,
+        spool_packs_pruned: 0,
+    }
+    let confirmed_packs: Vec<str> = []
+    let pack_inodes: Map<str, str> = Map.new()
+
+    for stream_id in streams {
+        let .Some(snap) = src_snapshots.lookup(stream_id) else {
+            fail error(.NotFound, "missing verified snapshot for stream ${stream_id}")
+        }
+        let manifests = snap.manifests
+        let ghead = child_rpc(
+            mut child,
+            mut carry,
+            RpcRequest {
+                kind: .GetHead,
+                stream_id: stream_id.clone(),
+                check_required_packs: false,
+            },
+            mut telemetry,
+        )?
+        if !ghead.ok {
+            fail error(.Remote, "remote GET_HEAD failed: ${ghead.error}")
+        }
+        check_dst_head_matches_source(stream_id, manifests.view_of(), ghead.head_sequence, ghead.head_digest)?
+
+        let pending: Vec<ManifestRecord> = []
+        for m in manifests {
+            if m.sequence > ghead.head_sequence {
+                pending.push(m.clone())
+            } else {
+                summary.manifests_already_present += 1
+            }
+        }
+        let needed_packs = select_incremental_packs(
+            src.repo_dir,
+            manifests.view_of(),
+            pending.view_of(),
+            prune_spool || repair_all,
+        )?
+        summary.packs_checked += needed_packs.len()
+
+        if !needed_packs.is_empty() {
+            let inv = child_rpc(
+                mut child,
+                mut carry,
+                RpcRequest {
+                    kind: .Inventory,
+                    pack_ids: needed_packs.clone(),
+                },
+                mut telemetry,
+            )?
+            if !inv.ok {
+                fail error(.Remote, "remote INVENTORY failed: ${inv.error}")
+            }
+            record_rpc_pack_inodes(inv.pack_inodes.view_of(), src.repo_dir, prune_spool, mut pack_inodes)?
+            for pid in inv.missing_pack_ids {
+                let pbytes = std.sys.Fs.read(pack_file_path(src.repo_dir, pid)) catch {
+                    std.sys.IoError { path, .. } => fail error(.Io, "read source pack failed: ${path}")
+                }
+                telemetry.logical_bytes_read += pbytes.len()
+                let put = child_rpc(
+                    mut child,
+                    mut carry,
+                    RpcRequest {
+                        kind: .PutPack,
+                        pack_id: pid.clone(),
+                        payload: pbytes,
+                    },
+                    mut telemetry,
+                )?
+                if !put.ok {
+                    fail error(.Remote, "remote PUT_PACK failed: ${put.error}")
+                }
+                record_rpc_pack_inodes(put.pack_inodes.view_of(), src.repo_dir, prune_spool, mut pack_inodes)?
+                summary.packs_transferred += 1
+            }
+        }
+
+        let repaired_history = prune_spool || repair_all
+        for m in pending {
+            let .Some(mbytes) = snap.manifest_bytes.lookup(m.sequence) else {
+                fail error(.BrokenManifestChain, "missing snapshotted bytes for manifest seq ${m.sequence}")
+            }
+            telemetry.logical_bytes_read += mbytes.len()
+            let cm = child_rpc(
+                mut child,
+                mut carry,
+                RpcRequest {
+                    kind: .CommitManifest,
+                    stream_id: stream_id.clone(),
+                    payload: mbytes.clone(),
+                },
+                mut telemetry,
+            )?
+            if !cm.ok && !repaired_history && cm.error.contains("missing or corrupt") {
+                repaired_history = true
+                let local_hist = collect_local_stream_packs(src.repo_dir, manifests.view_of())?
+                if !local_hist.is_empty() {
+                    summary.packs_checked += local_hist.len()
+                    let hinv = child_rpc(
+                        mut child,
+                        mut carry,
+                        RpcRequest {
+                            kind: .Inventory,
+                            pack_ids: local_hist.clone(),
+                        },
+                        mut telemetry,
+                    )?
+                    if !hinv.ok {
+                        fail error(.Remote, "remote repair INVENTORY failed: ${hinv.error}")
+                    }
+                    record_rpc_pack_inodes(hinv.pack_inodes.view_of(), src.repo_dir, prune_spool, mut pack_inodes)?
+                    for hpid in hinv.missing_pack_ids {
+                        let pbytes = std.sys.Fs.read(pack_file_path(src.repo_dir, hpid)) catch {
+                            std.sys.IoError { path, .. } => fail error(.Io, "read source pack failed: ${path}")
+                        }
+                        telemetry.logical_bytes_read += pbytes.len()
+                        let put = child_rpc(
+                            mut child,
+                            mut carry,
+                            RpcRequest {
+                                kind: .PutPack,
+                                pack_id: hpid.clone(),
+                                payload: pbytes,
+                            },
+                            mut telemetry,
+                        )?
+                        if !put.ok {
+                            fail error(.Remote, "remote repair PUT_PACK failed: ${put.error}")
+                        }
+                        record_rpc_pack_inodes(put.pack_inodes.view_of(), src.repo_dir, prune_spool, mut pack_inodes)?
+                        summary.packs_transferred += 1
+                    }
+                    cm = child_rpc(
+                        mut child,
+                        mut carry,
+                        RpcRequest {
+                            kind: .CommitManifest,
+                            stream_id: stream_id.clone(),
+                            payload: mbytes,
+                        },
+                        mut telemetry,
+                    )?
+                }
+            }
+            if !cm.ok {
+                fail error(.Remote, "remote COMMIT_MANIFEST failed: ${cm.error}")
+            }
+            if cm.head_sequence != m.sequence || cm.committed_digest != m.digest {
+                fail error(.BrokenManifestChain, "remote commit receipt disagrees with manifest seq ${m.sequence}")
+            }
+            if cm.already_committed {
+                summary.manifests_already_present += 1
+            } else {
+                summary.manifests_committed += 1
+            }
+        }
+        if repair_all || (prune_spool && !needed_packs.is_empty()) {
+            // Verify every historical direct + indirect pack AFTER inventory/repair & commit,
+            // and run full cryptographic verification when `--repair` is requested!
+            let chk = child_rpc(
+                mut child,
+                mut carry,
+                RpcRequest {
+                    kind: .GetHead,
+                    stream_id: stream_id.clone(),
+                    check_required_packs: true,
+                    verify_required_crypto: repair_all,
+                },
+                mut telemetry,
+            )?
+            if !chk.ok {
+                fail error(.Remote, "remote required-pack verification failed before prune: ${chk.error}")
+            }
+        }
+        for pid in needed_packs {
+            confirmed_packs.push(pid.clone())
+        }
+    }
+
+    TargetReceipt {
+        summary: summary,
+        confirmed_packs: confirmed_packs,
+        pack_inodes: pack_inodes,
+        repo_id: hello.repo_id,
+        packs_identity: hello.packs_identity,
+    }
+}
+
+pub fn posix_shell_quote(s: str) -> str {
+    let escaped = s.replace("'", "'\"'\"'")
+    "'${escaped}'"
+}
+
+priv fn replicate_one_ssh(
+    src: SourceIdentity,
+    target: SshTarget,
+    streams: [str],
+    src_snapshots: Map<str, VerifiedStreamSnapshot>,
+    prune_spool: bool,
+    repair_all: bool,
+    mut telemetry: TelemetryRun,
+) -> TargetReceipt needs { Native, std.sys.Fs, std.sys.Process } fails { Error } {
+    let cmd = std.sys.command("ssh")
+    if target.port > 0u32 {
+        cmd.args.push("-p")
+        cmd.args.push("${target.port}")
+    }
+    cmd.args.push("-o")
+    cmd.args.push("BatchMode=yes")
+    cmd.args.push("-o")
+    cmd.args.push("ConnectTimeout=10")
+    cmd.args.push("-o")
+    cmd.args.push("ServerAliveInterval=15")
+    cmd.args.push("-o")
+    cmd.args.push("ServerAliveCountMax=3")
+    cmd.args.push(target.destination.clone())
+    cmd.args.push("${posix_shell_quote(target.remote_bin)} serve-stdio --repo ${posix_shell_quote(target.remote_repo)}")
+
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "failed to spawn ssh: ${path}")
+    }
+    let res = try replicate_over_child(mut child, src, streams, src_snapshots, prune_spool, repair_all, mut telemetry)
+    match res {
+        .Err(err) => {
+            child.abort()
+            fail err
+        }
+        .Ok(receipt) => {
+            child.close_stdin()
+            let exit = child.wait() catch {
+                std.sys.IoError { path, .. } => fail error(.Io, "ssh wait failed: ${path}")
+            }
+            if !(exit is .Code { code: 0u8 }) {
+                fail error(.Remote, "ssh remote exited non-zero")
+            }
+            receipt
+        }
+    }
+}
+
+// Replicates to one or more distinct targets. If `prune_spool` is true, local spool
+// packs are deleted ONLY after EVERY target in `targets` succeeds, proves a distinct
+// `REPO_ID` AND distinct `packs/` identity, verifies every referenced pack and digest,
+// and confirms no un-replicated sibling stream in `src_repo` still needs the pack.
+pub fn replicate_to_targets(
+    src_repo: str,
+    targets: [ReplicationTarget],
+    stream_filter: str,
+    prune_spool: bool,
+) -> (ReplicateSummary, TelemetryReport) needs { Native, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+    replicate_to_targets_with_mode(
+        src_repo,
+        targets,
+        stream_filter,
+        ReplicateMode { prune_spool: prune_spool, repair_all: false },
+    )?
+}
+
+pub fn replicate_to_targets_with_mode(
+    src_repo: str,
+    targets: [ReplicationTarget],
+    stream_filter: str,
+    mode: ReplicateMode,
+) -> (ReplicateSummary, TelemetryReport) needs { Native, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+    let prune_spool = mode.prune_spool
+    let repair_all = mode.repair_all
+    let min_targets = mode.min_targets
+    if targets.is_empty() {
+        fail error(.InvalidConfig, "at least one replication target is required")
+    }
+    if prune_spool && min_targets == 0u64 {
+        fail error(.InvalidConfig, "min_targets must be >= 1 when --prune-spool is enabled")
+    }
+    if prune_spool && targets.len < min_targets {
+        fail error(
+            .InvalidConfig,
+            "refusing --prune-spool with fewer than ${min_targets} independent replication target(s) (got ${targets.len})",
+        )
+    }
+    verify_repo_exists(src_repo)?
+    let src = SourceIdentity {
+        repo_dir: src_repo.clone(),
+        repo_id: store_repo_id(src_repo)?,
+        packs_identity: store_packs_identity(src_repo)?,
+    }
+    let telemetry = start_telemetry("replicate")
+    let all_streams = list_streams(src_repo)?
+    let streams: Vec<str> = if stream_filter.is_empty() {
+        all_streams.clone()
+    } else {
+        let found = for s in all_streams {
+            if s == stream_filter {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            fail error(.NotFound, "stream ${stream_filter} not found in repository ${src_repo}")
+        }
+        let one: Vec<str> = []
+        one.push(stream_filter.clone())
+        one
+    }
+
+    let total = ReplicateSummary {
+        packs_checked: 0,
+        packs_transferred: 0,
+        manifests_committed: 0,
+        manifests_already_present: 0,
+        spool_packs_pruned: 0,
+    }
+    // Take ONE atomic, stream-locked, verified snapshot per stream BEFORE iterating
+    // targets so all targets replicate the exact same committed prefix `1..HEAD` and
+    // a concurrent uncommitted capture can NEVER leak past HEAD or fork history!
+    let src_snapshots: Map<str, VerifiedStreamSnapshot> = Map.new()
+    let replicated_heads: Map<str, u64> = Map.new()
+    for sid in streams {
+        let snap = snapshot_verified_stream(src_repo, sid)?
+        replicated_heads.insert(sid.clone(), snap.head.sequence)
+        src_snapshots.insert(sid.clone(), snap)
+    }
+    let confirmed_intersection: Set<str> = Set.new()
+    let seen_target_ids: Set<str> = Set.new()
+    let seen_packs_ids: Set<str> = Set.new()
+    let seen_pack_inodes: Set<str> = Set.new()
+    let first = true
+
+    for target in targets {
+        let receipt = match target {
+            .None => fail error(.InvalidConfig, "replication target is None")
+            .LocalDir { path } => replicate_one_local(src, path, streams.view_of(), src_snapshots, prune_spool, repair_all, mut telemetry)?
+            .Ssh { target } => replicate_one_ssh(src, target, streams.view_of(), src_snapshots, prune_spool, repair_all, mut telemetry)?
+        }
+        if !seen_target_ids.insert(receipt.repo_id.clone()) {
+            fail error(.InvalidConfig, "duplicate replication target REPO_ID ${receipt.repo_id} cannot count as independent copy")
+        }
+        if !receipt.packs_identity.is_empty() {
+            for part in receipt.packs_identity.split("|") {
+                if !part.is_empty() && !seen_packs_ids.insert(part.clone()) {
+                    fail error(.InvalidConfig, "two replication targets share an underlying packs/, manifests/, or streams/ directory; refusing false redundancy")
+                }
+            }
+        }
+        if prune_spool {
+            // Deduplicate pack IDs per target first so two streams inside the same target
+            // sharing identical pack content do not collide with themselves.
+            let target_unique_packs: Set<str> = Set.new()
+            for pid in receipt.confirmed_packs {
+                if !target_unique_packs.insert(pid.clone()) {
+                    continue
+                }
+                let .Some(ino_key) = receipt.pack_inodes.lookup(pid) else {
+                    fail error(.Remote, "target did not return pack inode evidence for ${pid}; refusing to prune")
+                }
+                let pair_key = "${pid}@${ino_key}"
+                if !seen_pack_inodes.insert(pair_key) {
+                    fail error(.InvalidConfig, "two replication targets share a hardlinked pack inode for ${pid}; refusing false redundancy")
+                }
+            }
+        }
+        total.packs_checked += receipt.summary.packs_checked
+        total.packs_transferred += receipt.summary.packs_transferred
+        total.manifests_committed += receipt.summary.manifests_committed
+        total.manifests_already_present += receipt.summary.manifests_already_present
+
+        if first {
+            for pid in receipt.confirmed_packs {
+                let _ = confirmed_intersection.insert(pid.clone())
+            }
+            first = false
+        } else {
+            let cur_set: Set<str> = Set.new()
+            for pid in receipt.confirmed_packs {
+                let _ = cur_set.insert(pid.clone())
+            }
+            let kept: Set<str> = Set.new()
+            for pid in confirmed_intersection.items_view() {
+                if cur_set.contains(pid) {
+                    let _ = kept.insert(pid.clone())
+                }
+            }
+            confirmed_intersection = kept
+        }
+    }
+
+    if repair_all && targets.len >= min_targets {
+        // Dual-target cryptographic repair proved every historical pack up to
+        // `replicated_heads` exists intact on >= 2 independent targets. Self-heal
+        // any missing entries in local `packs/.confirmed_pruned` (e.g. after a crash
+        // that lost `.confirmed_pruned`) so subsequent captures unblock safely!
+        let pack_lock = acquire_repo_pack_lock(src_repo)?
+        defer release_repo_pack_lock(pack_lock)
+        let missing_verified: Vec<str> = []
+        for sid in streams {
+            let .Some(rep_seq) = replicated_heads.lookup(sid) else {
+                continue
+            }
+            let all_ms = list_stream_manifests(src_repo, sid)?
+            let up_to: Vec<ManifestRecord> = []
+            for m in all_ms {
+                if m.sequence <= rep_seq {
+                    up_to.push(m.clone())
+                }
+            }
+            let ref_pids = store_collect_manifest_pack_ids(src_repo, up_to.view_of())?
+            for pid in ref_pids {
+                let p_ex = std.sys.Fs.exists(pack_file_path(src_repo, pid)) catch {
+                    std.sys.IoError { .. } => false
+                }
+                if !p_ex {
+                    missing_verified.push(pid.clone())
+                }
+            }
+        }
+        if !missing_verified.is_empty() {
+            record_confirmed_pruned_packs(src_repo, missing_verified.view_of())?
+        }
+    }
+
+    if prune_spool && !confirmed_intersection.is_empty() {
+        // Acquire repo-wide pack lock and re-read ALL streams FRESH right before unlinking
+        // so any sibling stream created (or newer generation committed) while replication
+        // was in flight has all of its referenced packs strictly protected from pruning.
+        // Fail closed if ANY sibling stream has a broken manifest chain, missing manifest,
+        // orphaned seen receipt, or missing unpruned SQLite segment pack!
+        let pack_lock = acquire_repo_pack_lock(src_repo)?
+        defer release_repo_pack_lock(pack_lock)
+        let confirmed_pruned = load_confirmed_pruned_packs(src_repo)?
+        let fresh_streams = list_streams(src_repo)?
+        let protected: Set<str> = Set.new()
+        for sid in fresh_streams {
+            let cur_h = read_stream_head(src_repo, sid)?
+            verify_stream_manifest_chain(src_repo, sid, cur_h)?
+            match replicated_heads.lookup(sid) {
+                .None => {
+                    // Sibling stream not included in this replication pass: protect ALL its packs.
+                    let om = list_stream_manifests(src_repo, sid)?
+                    let op = store_collect_manifest_pack_ids_strict_with_pruned(
+                        src_repo,
+                        om.view_of(),
+                        confirmed_pruned,
+                    )?
+                    for pid in op {
+                        let _ = protected.insert(pid.clone())
+                    }
+                }
+                .Some(rep_seq) => {
+                    // Replicated stream: if a newer generation committed concurrently while
+                    // replication was running, protect all packs referenced by seq > rep_seq!
+                    if cur_h.sequence > rep_seq {
+                        let all_ms = list_stream_manifests(src_repo, sid)?
+                        let newer: Vec<ManifestRecord> = []
+                        for m in all_ms {
+                            if m.sequence > rep_seq {
+                                newer.push(m.clone())
+                            }
+                        }
+                        let np = store_collect_manifest_pack_ids_strict_with_pruned(
+                            src_repo,
+                            newer.view_of(),
+                            confirmed_pruned,
+                        )?
+                        for pid in np {
+                            let _ = protected.insert(pid.clone())
+                        }
+                    }
+                }
+            }
+        }
+        let to_prune: Vec<str> = []
+        for pid in confirmed_intersection.items_view() {
+            if !protected.contains(pid) {
+                to_prune.push(pid.clone())
+            }
+        }
+        let pruned = prune_local_spool_packs(src_repo, to_prune.view_of())?
+        if pruned > 0u64 {
+            for sid in streams {
+                let _clr = (try std.sys.Fs.remove("${stream_dir(src_repo, sid)}/.spool_cap_blocked")).is_ok()
+            }
+        }
+        total.spool_packs_pruned = pruned
+        telemetry.packs_pruned = pruned
+    }
+
+    (total, finish_telemetry(telemetry))
+}

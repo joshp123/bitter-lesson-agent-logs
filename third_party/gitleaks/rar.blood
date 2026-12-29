@@ -1,0 +1,627 @@
+/// Reads RAR archives like `nwaples/rardecode`. Passwords are never known here, and neither are other volumes.
+namespace gitleaks
+
+/// The name comes after this much at most, in archives that unpack themselves.
+priv const MOST_BEFORE: u64 = 0x100000
+priv const MOST_RAR_WINDOW: u64 = 0x10_0000_0000
+/// After this many mistakes in a row nothing more is expected.
+const MOST_TRIES: u64 = 4
+priv const RAR_ENDED: str = "rardecode: unexpected end of archive"
+priv const NEED_NAME: str = "filename required for multi volume archive"
+priv const NEED_PASSWORD: str = "archived files encrypted, password required"
+
+/// A file in an archive, or the part of one that is in this volume.
+struct RarFile {
+    name: Vec<u8> = []
+    folder: bool = false
+    /// Whether it starts and ends here.
+    is_first: bool = true
+    is_last: bool = true
+    /// Whether it builds on the files before it, and whether that is common here.
+    follows: bool = false
+    in_solid: bool = false
+    /// Where its data is.
+    from: u64 = 0
+    to: u64 = 0
+    /// How long it is unpacked, if that is known.
+    size: i64 = -1
+    known: bool = false
+    window: u64 = 0
+    /// Which version packed it, or 0.
+    version: u64 = 0
+    sum: Option<u32> = .None
+    locked: bool = false
+}
+
+struct Rar {
+    text: [u8]
+    flow: Flow
+    /// Why the archive ends early, if that is known.
+    fault: str
+    /// What is said when it is read again after that.
+    again: str = ""
+    /// Whether the original skips data without reading it.
+    seeks: bool
+    /// A read that runs into the fault gets nothing after this place.
+    sure: u64 = std.u64.MAX
+    /// A read that goes past this place gets nothing at all.
+    most: u64 = std.u64.MAX
+    /// The filters of the xz file it is in, and where what they work on starts.
+    holders: Vec<Filter> = []
+    begin: u64 = 0
+    is_new: bool = false
+    solid: bool = false
+    volumes: bool = false
+    locked: bool = false
+    file: Option<RarFile> = .None
+    /// Whether the current file is being unpacked.
+    opened: bool = false
+    unpacker: RarUnpacker = RarUnpacker {}
+}
+
+/// Open an archive. `false` when there is none.
+fn Rar.open(mut a: Rar) -> bool {
+    while a.flow.at <= MOST_BEFORE {
+        let at = a.flow.at
+        let limit = std.num.min(at + RAR_BUFFER, a.text.len())
+        let hit = std.bytes.find_byte(a.text, at, limit, 'R')
+        while a.flow.ahead <= hit && a.flow.ahead < at + RAR_BUFFER { if !a.flow.fill_raw() { return false } }
+        if hit == limit || hit >= a.flow.ahead {
+            a.flow.at = a.flow.ahead
+            continue
+        }
+        a.flow.at = hit + 1
+        if !a.flow.peek_raw(7) { return false }
+        let b = a.text[hit + 1..hit + 8]
+        if b[0..5] != b"ar!\x1a\x07" || (b[5] != 0 && b[6] != 0) { continue }
+        a.flow.at += if b[5] == 0 { 6 } else { 7 }
+        a.is_new = b[5] == 1
+        return b[5] <= 1
+    }
+    false
+}
+
+priv fn Rar.why(a: Rar) -> str { if a.flow.why.is_empty() { a.fault.clone() } else { a.flow.why.clone() } }
+
+/// What went wrong when there wasn't enough to read.
+priv fn Rar.short(a: Rar) -> RarStop {
+    let why = a.why()
+    if !why.is_empty() { return RarStop.Bad { reason: why } }
+    if a.flow.ahead <= a.flow.at { RarStop.Eof } else { RarStop.Bad { reason: "unexpected EOF" } }
+}
+
+/// Read `n` bytes at once.
+priv fn Rar.take(mut a: Rar, n: u64) -> Vec<u8> fails { RarStop } {
+    let at = a.flow.at
+    if !a.flow.peek_raw(n) || a.text.len() - at < n { fail a.short() }
+    a.flow.go_to(at + n, n)
+    a.text[at..at + n].to_vec()
+}
+
+priv fn Rar.skip_to(mut a: Rar, to: u64) fails { RarStop } {
+    if to <= a.flow.at { return }
+    if a.seeks && to > a.flow.ahead {
+        a.flow.at = std.num.min(to, a.text.len())
+        a.flow.ahead = a.flow.at
+        return
+    }
+    while a.flow.ahead < to {
+        a.flow.at = std.num.max(a.flow.at, a.flow.ahead)
+        if !a.flow.fill_raw() { fail RarStop.Bad { reason: cut_short(a.why()) } }
+    }
+    a.flow.at = to
+}
+
+/// Go to the next file. Nothing at the end of the archive.
+fn Rar.next(mut a: Rar) -> Option<RarFile> fails { RarStop } {
+    a.finish_file()?
+    let file = std.mem.replace(mut a.file, .None)
+    while file is .Some(f) {
+        a.skip_to(f.to)?
+        if f.is_last { break }
+        let more = try { a.next_part()? } catch {
+            RarStop.Eof => fail rar_error("unexpected end of archive"),
+            e => fail e,
+        }
+        if more.is_first || more.name != f.name { fail rar_error("invalid file block") }
+        file = .Some(move more)
+    }
+    let f = try { a.next_part()? } catch {
+        RarStop.Eof => return .None,
+        e => fail e,
+    }
+    if !f.is_first { fail rar_error("invalid file block") }
+    a.file = .Some(f.clone())
+    a.opened = false
+    .Some(f)
+}
+
+/// Files that others build on have to be unpacked to the end.
+priv fn Rar.finish_file(mut a: Rar) fails { RarStop } {
+    let (packed, solid) = if a.file is .Some(f) { (f.version > 0, f.in_solid) } else { (false, false) }
+    if !packed { return }
+    if solid {
+        if !a.opened { a.start()? }
+        while true {
+            let piece = try { a.unpacker.next(a.text)? } catch {
+                RarStop.Eof => break,
+                e => fail e,
+            }
+            if piece.to == piece.from { fail rar_error("no progress") }
+        }
+    }
+    a.take_flow()
+}
+
+/// While a file is unpacked, the unpacker reads the archive.
+fn Rar.take_flow(mut a: Rar) {
+    if !a.opened { return }
+    a.flow = std.mem.replace(mut a.unpacker.bits.feed.flow, Flow {})
+    a.opened = false
+}
+
+/// What comes after the data of a file that goes on elsewhere.
+priv fn Rar.look_after(mut a: Rar, f: RarFile) -> (str, str) {
+    let flow = a.flow.clone()
+    let before = (a.solid, a.volumes, a.locked)
+    let (what, again) = ("", "")
+    try {
+        a.skip_to(f.to)?
+        what = a.look_on()
+        again = a.look_on()
+    } catch {
+        RarStop.Bad { reason } => { what = reason },
+        _ => { what = RAR_ENDED },
+    }
+    a.flow = move flow
+    a.solid = before.0
+    a.volumes = before.1
+    a.locked = before.2
+    (what, again)
+}
+
+priv fn Rar.look_on(mut a: Rar) -> str {
+    try {
+        let _ = a.next_part()?
+        "rardecode: invalid file block"
+    } catch {
+        RarStop.Bad { reason } => reason,
+        _ => RAR_ENDED,
+    }
+}
+
+priv fn Rar.feed(mut a: Rar, f: RarFile) -> RarFeed {
+    let (stop, again) = if f.is_last { ("", "") } else { a.look_after(f) }
+    RarFeed { flow: std.mem.replace(mut a.flow, Flow {}), end: f.to, fault: a.fault.clone(), fault_again: a.again.clone(), stop, again, locked: f.locked }
+}
+
+/// Start to unpack the current file.
+priv fn Rar.start(mut a: Rar) fails { RarStop } {
+    let f = if a.file is .Some(f) { f.clone() } else { fail RarStop.Eof }
+    let feed = a.feed(f)
+    a.opened = true
+    a.unpacker.start(move feed, f.version, f.window, !f.follows, f.size)?
+}
+
+/// What is said at the end of a file. `text` is all of it.
+priv fn RarFile.verdict(f: RarFile, text: [u8]) -> str {
+    if f.sum is .Some(sum) && std.hash.crc32(text) != sum { "rardecode: bad file checksum" } else { "" }
+}
+
+/// What is said when the data ends before `limit`.
+priv fn RarFile.ended(f: RarFile, limit: u64, text: [u8]) -> str {
+    if limit < std.u64.MAX { "rardecode: decoded file too short" } else { f.verdict(text) }
+}
+
+priv fn RarFile.limit(f: RarFile) -> u64 { if f.known && f.size >= 0 { f.size.to_u64() } else { std.u64.MAX } }
+
+/// Unpack the current file. With `plain`, only the first part of one that isn't text. With `tries` it is read that
+/// often after a mistake, which xz and RAR do. What comes then is behind a gap.
+fn Rar.unpack(mut a: Rar, f: RarFile, plain: bool, tries: u64) -> Stream {
+    let s = Stream {}
+    try { a.start()? } catch {
+        RarStop.Bad { reason } => { s.end.fault = reason },
+        _ => {},
+    }
+    if !s.end.fault.is_empty() { return s }
+    let limit = f.limit()
+    let missed: Vec<str> = []
+    while true {
+        if s.text.len() >= limit {
+            missed.push(f.verdict(s.text))
+            break
+        }
+        let piece = try { a.unpacker.next(a.text)? } catch {
+            RarStop.Bad { reason } => {
+                missed.push(reason)
+                if missed.len() <= tries && !s.text.is_empty() { continue }
+                break
+            },
+            _ => {
+                missed.push(f.ended(limit, s.text))
+                break
+            },
+        }
+        if missed.len() > 0 && piece.to > piece.from {
+            // Xz doesn't get this far, as it needs only the second mistake.
+            if tries < MOST_TRIES {
+                missed.truncate(1)
+                break
+            }
+            for why in missed { s.end.gaps.push((s.text.len(), why.clone())) }
+            missed = []
+        }
+        let part = a.unpacker.view(piece)
+        if part.is_empty() {
+            s.end.again = "multiple Read calls return no data or error"
+            break
+        }
+        s.text.push_bytes(part[0..std.num.min(part.len(), limit - s.text.len())])
+        if plain && s.cuts.is_empty() && binary_kind(s.text[0..std.num.min(s.text.len(), CHUNK)]) is .Some(_) { break }
+        s.cuts.push(s.text.len())
+    }
+    if missed.len() > 0 { s.end.fault = missed[0].clone() }
+    if missed.len() > 1 { s.end.again = missed[1].clone() }
+    s
+}
+
+/// Where the current file is, when it isn't packed, and how reading it ends.
+fn Rar.stored(mut a: Rar, f: RarFile) -> (u64, u64, End) {
+    let len = std.num.min(a.text.len(), a.flow.len)
+    let limit = f.limit()
+    let from = std.num.min(f.from, len)
+    let end = End { hold: .Buffer }
+    if f.locked && limit > 0 && f.to > f.from {
+        // It fails only after the first part was read.
+        let feed = a.feed(f)
+        end.fault = try {
+            let _ = feed.pull()?
+            ""
+        } catch {
+            RarStop.Bad { reason } => reason,
+            _ => "unexpected EOF",
+        }
+        a.flow = std.mem.replace(mut feed.flow, Flow {})
+        return (from, from, end)
+    }
+    let to = std.num.min(std.num.min(f.to, len), from.saturating_add(limit))
+    if a.flow.gap_before(to) is .Some(gap) {
+        end.fault = a.flow.gaps[a.flow.gap].1.clone()
+        return (from, std.num.max(gap, from), end)
+    }
+    if to > a.most { end.most = std.num.max(a.most, std.num.max(from, a.flow.ahead)) - from }
+    if to > a.most && to > a.flow.ahead { end.fault = cut_short(a.fault) } else if to - from == limit { end.fault = f.verdict(a.text[from..to]) } else if to < f.to { end.fault = cut_short(a.fault) } else if !f.is_last {
+        let (what, again) = a.look_after(f)
+        end.fault = what
+        end.again = again
+    } else {
+        end.fault = f.ended(limit, a.text[from..to])
+    }
+    if to < f.to {
+        end.again = a.again.clone()
+        if a.sure < std.u64.MAX { end.sure = std.num.max(a.sure, std.num.max(from, a.flow.ahead)) - from }
+        end.holders = [h for h in a.holders]
+        end.start = a.begin
+        end.before = a.text[from.saturating_sub(8)..from].to_vec()
+    }
+    (from, to, end)
+}
+
+/// Read headers up to that of a file. Fails with `Eof` at the end of the archive.
+priv fn Rar.next_part(mut a: Rar) -> RarFile fails { RarStop } {
+    while true { if (if a.is_new { a.header_50()? } else { a.header_15()? }) is .Some(f) { return f } }
+    fail RarStop.Eof
+}
+
+/// Reads the fields of a header, from the lowest byte to the highest.
+priv struct RarFields {
+    b: [u8]
+    at: u64 = 0
+}
+
+priv fn RarFields.left(f: RarFields) -> u64 { f.b.len() - f.at }
+
+priv fn RarFields.bytes(mut f: RarFields, n: u64) -> [u8] fails { RarStop } {
+    if f.left() < n { fail rar_error("corrupt file header") }
+    f.at += n
+    f.b[f.at - n..f.at]
+}
+
+priv fn RarFields.number(mut f: RarFields, n: u64) -> u64 fails { RarStop } {
+    let v: u64 = 0
+    let b = f.bytes(n)?
+    for i in 0..n { v |= b[i].to_u64() << i * 8 }
+    v
+}
+
+/// A number with seven bits in each byte. It is 0 when it has no end.
+priv fn RarFields.varied(mut f: RarFields) -> u64 {
+    let v: u64 = 0
+    let shift: u64 = 0
+    while f.at < f.b.len() {
+        let c = f.b[f.at]
+        f.at += 1
+        if shift < 64 { v |= (c & 0x7f).to_u64() << shift }
+        if c < 0x80 { return v }
+        shift += 7
+    }
+    0
+}
+
+/// Read a header of RAR 1.5 to 4. Returns the file if it is about one.
+priv fn Rar.header_15(mut a: Rar) -> Option<RarFile> fails { RarStop } {
+    if a.locked { fail rar_error("archive encrypted, password required") }
+    if !a.flow.peek_raw(7) {
+        let why = a.short()
+        // The archive may just end here, but then the original looks for the next volume.
+        fail if why is .Eof { rar_error(NEED_NAME) } else { why }
+    }
+    let at = a.flow.at
+    let kind = a.text[at + 2]
+    let flags = std.bytes.load_u16_le(a.text, at + 3).to_u64()
+    let size = std.bytes.load_u16_le(a.text, at + 5).to_u64()
+    if kind == 0x73 && flags & 2 != 0 {
+        if size < 13 { fail rar_error("corrupt block header") }
+        size = 13
+    } else if size < 7 { fail rar_error("corrupt block header") }
+    let b = a.take(size)?
+    let summed: u64 = if kind == 0x75 { 13 } else { size }
+    if size < summed { fail rar_error("corrupt block header") }
+    if std.hash.crc32(b[2..summed]) & 0xffff != std.bytes.load_u16_le(b, 0).to_u32() { fail rar_error("bad header crc") }
+    let h = RarFields { b, at: 7 }
+    let len: u64 = if flags & 0x8000 != 0 { h.number(4)? } else { 0 }
+    if (kind == 0x7a || kind == 0x74) && flags & 0x100 != 0 {
+        // The upper half is further back.
+        let again = RarFields { b, at: h.at + 21 }
+        if h.left() < 25 { fail rar_error("corrupt block header") }
+        len |= again.number(4)? << 32
+    }
+    if len > std.i64.MAX.to_u64() { fail rar_error("corrupt block header") }
+    match kind {
+        0x74 => return .Some(a.file_15(mut h, flags, len)?),
+        0x73 => {
+            a.locked = flags & 0x80 != 0
+            a.volumes = flags & 1 != 0
+            a.solid = flags & 8 != 0
+        },
+        0x7b => fail if flags & 1 == 0 || !a.volumes { RarStop.Eof } else { rar_error(NEED_NAME) },
+        _ => a.skip_to(a.flow.at.saturating_add(len))?,
+    }
+    .None
+}
+
+priv fn Rar.file_15(a: Rar, mut h: RarFields, flags: u64, len: u64) -> RarFile fails { RarStop } {
+    let f = RarFile { is_first: flags & 1 == 0, is_last: flags & 2 == 0, follows: flags & 0x10 != 0, in_solid: a.solid, folder: flags & 0xe0 == 0xe0, known: true }
+    if !f.folder { f.window = 0x10000 << ((flags & 0xe0) >> 5) }
+    if h.left() < 21 { fail rar_error("corrupt file header") }
+    let size = h.number(4)?
+    let _ = h.number(1)?
+    let sum = h.number(4)?.to_u32()
+    let _ = h.number(4)?
+    let version = h.number(1)?
+    let method = h.number(1)?
+    let name_len = h.number(2)?
+    let _ = h.number(4)?
+    if flags & 0x100 != 0 {
+        let _ = h.number(4)?
+        size |= h.number(4)? << 32
+        f.size = size.to_i64()
+        f.known = f.size != -1
+    } else if size == 0xffff_ffff { f.known = false } else { f.size = size.to_i64() }
+    let name = h.bytes(name_len)?
+    f.name = if flags & 0x200 == 0 { name.to_vec() } else { wide_name(name) }
+    for i in 0..f.name.len() { if f.name[i] == '\\' { f.name[i] = '/' } }
+    if flags & 0x800 != 0 { cut_version(mut f.name) }
+    let salted = flags & 0x400 != 0
+    if salted { let _ = h.bytes(8)? }
+    f.from = a.flow.at
+    f.to = f.from.saturating_add(len)
+    if !f.is_first { return f }
+    f.locked = flags & 4 != 0 && salted
+    f.sum = .Some(sum)
+    if method != 0x30 {
+        f.version = match version {
+            15 => fail rar_error("unsupported decoder version"),
+            20 | 26 => 20,
+            29 => 29,
+            _ => fail rar_error("unknown decoder version"),
+        }
+    }
+    f
+}
+
+/// Old versions of a file have `;n` at the end of the name.
+priv fn cut_version(mut name: Vec<u8>) {
+    let i = name.len()
+    while i > 0 && name[i - 1] != ';' { i -= 1 }
+    if i < 2 { return }
+    let at = i
+    if at < name.len() && (name[at] == '+' || name[at] == '-') { at += 1 }
+    if at == name.len() { return }
+    let v: u64 = 0
+    for c in name[at..name.len()] {
+        if c < '0' || c > '9' || v > std.i64.MAX.to_u64() / 10 { return }
+        v = v * 10 + (c - '0').to_u64()
+    }
+    if v > std.i64.MAX.to_u64() || (name[i] == '-' && v > 0) { return }
+    name.truncate(i - 1)
+}
+
+/// A name with a second form after it, which tells how the letters of the first one differ.
+@overflow(wrap)
+priv fn wide_name(b: [u8]) -> Vec<u8> {
+    let len = std.bytes.find_byte(b, 0, b.len(), 0)
+    if len == b.len() { return b.to_vec() }
+    if b.len() - len < 3 { return [] }
+    let high = b[len + 1].to_u32() << 8
+    let flags = b[len + 2]
+    let left: u64 = 4
+    let at = len + 3
+    let out: Vec<u32> = []
+    while out.len() < len && at < b.len() {
+        if left == 0 {
+            flags = b[at]
+            left = 4
+            at += 1
+            if at == b.len() { break }
+        }
+        match flags >> 6 {
+            0 => {
+                out.push(b[at].to_u32())
+                at += 1
+            },
+            1 => {
+                out.push(b[at].to_u32() | high)
+                at += 1
+            },
+            2 => if b.len() - at >= 2 {
+                out.push(std.bytes.load_u16_le(b, at).to_u32())
+                at += 2
+            },
+            _ => {
+                let n = b[at]
+                at += 1
+                let from = out.len()
+                let to = std.num.min(len, from + (n & 0x7f).to_u64() + 2)
+                if n & 0x80 == 0 { for c in b[from..to] { out.push(c.to_u32()) } } else if at < b.len() {
+                    for c in b[from..to] { out.push((c + b[at]).to_u32() | high) }
+                    at += 1
+                }
+            },
+        }
+        flags <<= 2
+        left -= 1
+    }
+    from_wide(out)
+}
+
+/// Turn UTF-16 into UTF-8, with `U+FFFD` for halves of a pair.
+priv fn from_wide(units: Vec<u32>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < units.len() {
+        let c = units[i]
+        i += 1
+        if c >= 0xd800 && c < 0xe000 {
+            if c < 0xdc00 && i < units.len() && units[i] >= 0xdc00 && units[i] < 0xe000 {
+                c = 0x10000 + ((c - 0xd800) << 10) + units[i] - 0xdc00
+                i += 1
+            } else { c = 0xfffd }
+        }
+        if c < 0x80 {
+            out.push(c.to_u8())
+            continue
+        }
+        if c < 0x800 { out.push((0xc0 | c >> 6).to_u8()) } else {
+            if c < 0x10000 { out.push((0xe0 | c >> 12).to_u8()) } else {
+                out.push((0xf0 | c >> 18).to_u8())
+                out.push((0x80 | c >> 12 & 63).to_u8())
+            }
+            out.push((0x80 | c >> 6 & 63).to_u8())
+        }
+        out.push((0x80 | c & 63).to_u8())
+    }
+    out
+}
+
+/// Read a header of RAR 5 and later. Returns the file if it is about one.
+priv fn Rar.header_50(mut a: Rar) -> Option<RarFile> fails { RarStop } {
+    if !a.flow.peek_raw(7) { fail RarStop.Bad { reason: cut_short(a.why()) } }
+    let at = a.flow.at
+    let start = RarFields { b: a.text[at..at + 7], at: 4 }
+    let size = start.varied()
+    let b = try { a.take(start.at + size)? } catch { _ => fail RarStop.Bad { reason: cut_short(a.why()) } }
+    if std.hash.crc32(b[4..b.len()]) != std.bytes.load_u32_le(b, 0) { fail rar_error("bad header crc") }
+    let h = RarFields { b, at: start.at }
+    let kind = h.varied()
+    let flags = h.varied()
+    let extra = if flags & 1 != 0 { h.varied() } else { 0 }
+    let len = if flags & 2 != 0 { h.varied() } else { 0 }
+    if h.left() < extra || len > std.i64.MAX.to_u64() { fail rar_error("corrupt block header") }
+    let end = b.len() - extra
+    let extras: Vec<(u64, u64, u64)> = []
+    let e = RarFields { b, at: end }
+    while e.left() > 0 {
+        let n = e.varied()
+        if e.left() < n { fail rar_error("corrupt block header") }
+        let to = e.at + n
+        let inner = RarFields { b: b[0..to], at: e.at }
+        let what = inner.varied()
+        extras.push((what, inner.at, to))
+        e.at = to
+    }
+    let h = RarFields { b: b[0..end], at: h.at }
+    match kind {
+        1 => {
+            let flags = h.varied()
+            a.volumes = flags & 1 != 0
+            a.solid = flags & 4 != 0
+        },
+        2 => {
+            let f = a.file_50(mut h, flags, len)?
+            for (what, from, to) in extras {
+                let e = RarFields { b: b[0..to], at: from }
+                if what == 1 { a.lock_50(mut f, mut e)? }
+                if what == 3 { check_times(mut e)? }
+            }
+            return .Some(f)
+        },
+        4 => fail rar_error("archive encrypted, password required"),
+        5 => fail if h.varied() & 1 == 0 || !a.volumes { RarStop.Eof } else { rar_error(NEED_NAME) },
+        _ => a.skip_to(a.flow.at.saturating_add(len))?,
+    }
+    .None
+}
+
+priv fn Rar.file_50(a: Rar, mut h: RarFields, flags: u64, len: u64) -> RarFile fails { RarStop } {
+    let f = RarFile { is_first: flags & 8 == 0, is_last: flags & 16 == 0, in_solid: a.solid, from: a.flow.at }
+    f.to = f.from.saturating_add(len)
+    let flags = h.varied()
+    f.folder = flags & 1 != 0
+    f.known = flags & 8 == 0
+    f.size = h.varied().to_i64()
+    let _ = h.varied()
+    if flags & 2 != 0 { let _ = h.number(4)? }
+    if flags & 4 != 0 {
+        let sum = h.number(4)?.to_u32()
+        if f.is_first { f.sum = .Some(sum) }
+    }
+    let packing = h.varied()
+    f.follows = packing & 0x40 != 0
+    if f.is_first && packing >> 7 & 7 != 0 {
+        match packing & 63 {
+            0 => {
+                f.version = 50
+                f.window = 0x20000 << (packing >> 10 & 15)
+            },
+            1 => {
+                f.version = if packing & 0x100000 != 0 { 50 } else { 70 }
+                f.window = 0x20000 << (packing >> 10 & 31)
+                f.window += f.window / 32 * (packing >> 15 & 31)
+                if f.window > MOST_RAR_WINDOW { fail rar_error("decode dictionary too large") }
+            },
+            _ => fail rar_error("unknown decoder version"),
+        }
+    }
+    let _ = h.varied()
+    let n = h.varied()
+    f.name = h.bytes(n)?.to_vec()
+    f
+}
+
+/// Read how a file is encrypted.
+priv fn Rar.lock_50(a: Rar, mut f: RarFile, mut e: RarFields) fails { RarStop } {
+    if e.varied() != 0 { fail rar_error("unknown encryption method") }
+    let flags = e.varied()
+    if e.left() < 33 || (flags & 1 != 0 && e.left() < 45) { fail rar_error("corrupt encryption data") }
+    if f.is_first || (f.is_last && flags & 2 != 0) { f.locked = true }
+}
+
+/// The times don't matter, but an archive ends at a wrong one.
+priv fn check_times(mut e: RarFields) fails { RarStop } {
+    let flags = e.varied()
+    let unix = flags & 1 != 0
+    for bit in [2u64, 4, 8] { if flags & bit != 0 { let _ = e.number(if unix { 4 } else { 8 })? } }
+    if !unix || flags & 16 == 0 { return }
+    for bit in [2u64, 4, 8] { if flags & bit != 0 && e.number(4)? & 0x3fff_ffff >= 1_000_000_000 { fail rar_error("corrupt file header") } }
+}

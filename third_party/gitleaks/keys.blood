@@ -1,0 +1,167 @@
+/// Private keys: the ones that report templates make, how Go writes them, and how they sign.
+namespace gitleaks
+
+// DER, and the text around it.
+
+fn der(tag: u8, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [tag]
+    let len = body.len()
+    if len < 128 { out.push(len.to_u8()) } else {
+        let size = big_bytes(std.bigint.BigInt.from_u64(len), 1)
+        out.push(0x80 | size.len().to_u8())
+        out.push_bytes(size)
+    }
+    out.push_bytes(body)
+    out
+}
+
+fn der_all(tag: u8, parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let body: Vec<u8> = []
+    for p in parts { body.push_bytes(p) }
+    der(tag, body)
+}
+
+fn der_big(n: std.bigint.BigInt) -> Vec<u8> {
+    // A positive number starts with a zero bit.
+    der(2, big_bytes(n, n.bit_len() / 8 + 1))
+}
+
+fn pem_text(kind: str, body: [u8]) -> str {
+    let text = std.enc.base64_str(body, .Standard)
+    let out = "-----BEGIN $kind-----\n"
+    let at: u64 = 0
+    while at < text.len() {
+        let to = std.num.min(at + 64, text.len())
+        out = "$out${text[at..to]}\n"
+        at = to
+    }
+    "$out-----END $kind-----\n"
+}
+
+// Keys.
+
+struct GoRsa {
+    n: std.bigint.BigInt
+    e: std.bigint.BigInt
+    d: std.bigint.BigInt
+    primes: Vec<std.bigint.BigInt>
+    /// `d` modulo one less than each of the first two primes, and the inverse of the second one modulo the first.
+    dp: std.bigint.BigInt
+    dq: std.bigint.BigInt
+    inverse: std.bigint.BigInt
+    /// The same for further primes.
+    more: Vec<(std.bigint.BigInt, std.bigint.BigInt)>
+}
+
+enum GoKey {
+    Rsa(GoRsa),
+    Dsa { p: std.bigint.BigInt, q: std.bigint.BigInt, g: std.bigint.BigInt, y: std.bigint.BigInt, x: std.bigint.BigInt },
+    Ec { curve: str, d: std.bigint.BigInt },
+    Ed { seed: Vec<u8> },
+    /// One that can only agree on secrets.
+    X25519,
+}
+
+priv fn random_prime(bits: u64, small: [u64]) -> std.bigint.BigInt needs { std.sys.Random } fails { BadTemplate } {
+    while true {
+        let b = random_bytes(bits / 8)?
+        b[0] |= 0xc0
+        b[b.len() - 1] |= 1
+        if is_large_prime(b, small)? { return big_of(b) }
+    }
+    std.bigint.BigInt.zero()
+}
+
+fn make_rsa(bits: u64) -> GoKey needs { std.sys.Random } fails { BadTemplate } {
+    let small = small_primes()
+    let e = std.bigint.BigInt.from_u64(65_537)
+    while true {
+        let (p, q) = (random_prime(bits / 2, small)?, random_prime(bits / 2, small)?)
+        let (a, b) = (p.sub(std.bigint.BigInt.one()), q.sub(std.bigint.BigInt.one()))
+        if big_inverse(e, big_div(a.mul(b), big_gcd(a, b))) is .Some(d) && !big_same(p, q) {
+            return .Rsa(GoRsa { n: p.mul(q), e, dp: big_mod(d, a), dq: big_mod(d, b), inverse: big_inverse(q, p) ?? std.bigint.BigInt.zero(), d, primes: [p, q], more: [] })
+        }
+    }
+    fail flaw("no prime")
+}
+
+priv fn make_dsa() -> GoKey needs { std.sys.Random } fails { BadTemplate } {
+    let small = small_primes()
+    while true {
+        let b = random_bytes(32)?
+        b[0] |= 0x80
+        b[31] |= 1
+        if !is_large_prime(b, small)? { continue }
+        let q = big_of(b)
+        for _ in 0..8192 {
+            let b = random_bytes(256)?
+            b[0] |= 0x80
+            b[255] |= 1
+            let p = big_of(b)
+            p = p.sub(big_mod(p, q)).add(std.bigint.BigInt.one())
+            if p.bit_len() < 2048 || p.to_u64_wrapping() & 1 == 0 || !is_large_prime(big_bytes(p, 256), small)? { continue }
+            let m = Modulus.new(p)
+            let e = big_div(p.sub(std.bigint.BigInt.one()), q)
+            let h = std.bigint.BigInt.from_u64(2)
+            let g = m.pow(h, e)
+            while big_same(g, std.bigint.BigInt.one()) {
+                h = h.add(std.bigint.BigInt.one())
+                g = m.pow(h, e)
+            }
+            let x = random_scalar(q)?
+            let y = m.pow(g, x)
+            return .Dsa { p, q, g, y, x }
+        }
+    }
+    fail flaw("no prime")
+}
+
+/// The public point of a key on a curve, as it is written.
+fn ec_public(c: GoCurve, d: std.bigint.BigInt) -> Vec<u8> {
+    let out: Vec<u8> = [4]
+    if c.times(.Some((c.x.clone(), c.y.clone())), d) is .Some((x, y)) {
+        out.push_bytes(big_bytes(x, c.size))
+        out.push_bytes(big_bytes(y, c.size))
+    }
+    out
+}
+
+/// The kind of block for a key, and what is in it.
+fn GoKey.block(k: GoKey) -> (str, Vec<u8>) {
+    let zero = der_big(std.bigint.BigInt.zero())
+    match k {
+        .Rsa(key) => {
+            let version = der_big(if key.more.is_empty() { std.bigint.BigInt.zero() } else { std.bigint.BigInt.one() })
+            let parts: Vec<Vec<u8>> = [version, der_big(key.n), der_big(key.e), der_big(key.d), der_big(key.primes[0]), der_big(key.primes[1]), der_big(key.dp), der_big(key.dq), der_big(key.inverse)]
+            let more = [der_all(0x30, [der_big(key.primes[i + 2]), der_big(key.more[i].0), der_big(key.more[i].1)]) for i in 0..key.more.len()]
+            if !more.is_empty() { parts.push(der_all(0x30, more)) }
+            ("RSA PRIVATE KEY", der_all(0x30, parts))
+        },
+        .Dsa { p, q, g, y, x } => ("DSA PRIVATE KEY", der_all(0x30, [zero, der_big(p), der_big(q), der_big(g), der_big(y), der_big(x)])),
+        .Ec { curve, d } => {
+            let c = go_curve(curve)
+            let bits: Vec<u8> = [0]
+            bits.push_bytes(ec_public(c, d))
+            ("EC PRIVATE KEY", der_all(0x30, [der_big(std.bigint.BigInt.one()), der(4, big_bytes(d, c.size)), der(0xa0, der(6, c.oid)), der(0xa1, der(3, bits))]))
+        },
+        .Ed { seed } => ("PRIVATE KEY", der_all(0x30, [zero, der(0x30, der(6, OID_ED25519)), der(4, der(4, seed))])),
+        .X25519 => ("PRIVATE KEY", []),
+    }
+}
+
+fn GoKey.pem(k: GoKey) -> str {
+    let (kind, body) = k.block()
+    pem_text(kind, body)
+}
+
+/// Make a key of a kind and write it.
+fn make_key_text(kind: [u8]) -> Vec<u8> needs { std.sys.Random } fails { BadTemplate } {
+    let key = if kind.is_empty() || kind == b"rsa" { make_rsa(4096)? } else if kind == b"dsa" { make_dsa()? } else if kind == b"ecdsa" {
+        GoKey.Ec { curve: "P-256", d: random_scalar(go_curve("P-256").n)? }
+    } else if kind == b"ed25519" { GoKey.Ed { seed: random_bytes(32)? } } else {
+        let out = b"Unknown type ".to_vec()
+        out.push_bytes(kind)
+        return out
+    }
+    std.bytes.of_str(key.pem())
+}

@@ -1,0 +1,11 @@
+Package {
+    name: "cmd"
+    version: "0.2.0"
+    entry: "cmd.main"
+    src: "."
+    deps: [
+        Dep { name: "bitter_logs", caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "proto", source: .Blood }
+    ]
+    ffi: .Some { value: Ffi {} }
+}

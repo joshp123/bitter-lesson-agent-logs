@@ -1,0 +1,1136 @@
+/// The parts of Sprig that other Go packages do: patterns, addresses, versions, JSON, exact numbers.
+namespace gitleaks
+
+priv fn flaw(move message: str) -> BadTemplate { BadTemplate { message } }
+
+fn shown_bytes(text: [u8]) -> str { goregexp.lossy(text) }
+
+/// A compiled pattern and what a search needs. `strict` ones give the message of `regexp.MustCompile`.
+priv fn compile_pattern(pattern: [u8], strict: bool) -> goregexp.Regexp fails { BadTemplate } {
+    let made: Result<goregexp.Regexp, goregexp.BadPattern> = try goregexp.Regexp.compile_bytes(pattern)
+    let problem = match made {
+        .Ok(r) => { return r },
+        .Err(e) => e.message(),
+    }
+    if !strict { fail flaw(problem) }
+    let shown = if can_backquote(pattern) { "`${shown_bytes(pattern)}`" } else { quoted(pattern) }
+    fail flaw("regexp: Compile($shown): $problem")
+}
+
+/// The `regex` functions. The ones that start with `must` say less about a pattern that is wrong.
+fn regex_function(mut h: GoHeap, name: str, a: Vec<Vec<u8>>, most: i64) -> GoValue fails { BadTemplate } {
+    let short = if name.starts_with("must") { name[9..].clone() } else { name[5..].clone() }
+    if short == "QuoteMeta" {
+        let out: Vec<u8> = []
+        for b in a[0] {
+            if std.bytes.of_str("\\.+*?()|[]{}^$$").contains(b) { out.push('\\') }
+            out.push(b)
+        }
+        return GoValue.Str(out)
+    }
+    let compiled: Result<goregexp.Regexp, BadTemplate> = try compile_pattern(a[0], name.starts_with("regex"))
+    let r = match compiled {
+        .Ok(good) => good,
+        .Err(e) => {
+            if name == "regexMatch" { return GoValue.Bool(false) }
+            fail e
+        },
+    }
+    let text = a[1].clone()
+    let seen = goregexp.readable(text) ?? text.clone()
+    let c = goregexp.Cache.new(r)
+    match short {
+        "Match" => GoValue.Bool(r.is_match(mut c, seen)),
+        "Find" => GoValue.Str(if r.find_from(mut c, seen, 0) is .Some((from, to)) { text[from..to].to_vec() } else { [] }),
+        "FindAll" => {
+            let found = r.find_all(mut c, seen)
+            let count = if most < 0 { found.len() } else { std.num.min(most.to_u64(), found.len()) }
+            if count == 0 { return GoValue.List { kind: .Text, id: NO_ID, from: 0, to: 0 } }
+            h.grown_list(.Text, [GoValue.Str(text[found[i].0..found[i].1].to_vec()) for i in 0..count], 10)
+        },
+        "Split" => {
+            if most == 0 { return GoValue.List { kind: .Text, id: NO_ID, from: 0, to: 0 } }
+            if !a[0].is_empty() && text.is_empty() { return h.new_list(.Text, [GoValue.Str([])]) }
+            let found = r.find_all(mut c, seen)
+            let count = if most < 0 { found.len() } else { std.num.min(most.to_u64(), found.len()) }
+            let parts: Vec<GoValue> = []
+            let (from, end): (u64, u64) = (0, 0)
+            for i in 0..count {
+                if most > 0 && parts.len().to_i64() == most - 1 { break }
+                end = found[i].0
+                if found[i].1 != 0 { parts.push(GoValue.Str(text[from..end].to_vec())) }
+                from = found[i].1
+            }
+            if end != text.len() { parts.push(GoValue.Str(text[from..text.len()].to_vec())) }
+            h.grown_list(.Text, parts, count)
+        },
+        _ => {
+            let plain = short == "ReplaceAllLiteral"
+            let out: Vec<u8> = []
+            let last: u64 = 0
+            for (from, to) in r.find_all(mut c, seen) {
+                out.push_bytes(text[last..from])
+                if plain { out.push_bytes(a[2]) } else { push_expanded(mut out, r, a[2], text, seen, (from, to)) }
+                last = to
+            }
+            out.push_bytes(text[last..text.len()])
+            GoValue.Str(out)
+        },
+    }
+}
+
+/// Add `template` with its `$1` and `${name}` filled in.
+priv fn push_expanded(mut out: Vec<u8>, r: goregexp.Regexp, template: [u8], text: [u8], seen: [u8], found: (u64, u64)) {
+    let n = template.len()
+    let at: u64 = 0
+    let groups: Vec<Option<(u64, u64)>> = []
+    while at < n {
+        if template[at] != '$' {
+            out.push(template[at])
+            at += 1
+            continue
+        }
+        at += 1
+        if at < n && template[at] == '$' {
+            out.push('$')
+            at += 1
+            continue
+        }
+        let braced = at < n && template[at] == '{'
+        let from = if braced { at + 1 } else { at }
+        let to = from
+        while to < n {
+            let len = goregexp.valid_len(template, to)
+            let c: u32 = if len == 0 { 0xfffd } else { rune_at(template, to, len) }
+            let fits = if c < 128 { is_word(c.to_u8()) } else { in_group(c, "L") || in_group(c, "Nd") }
+            if !fits { break }
+            to += len
+        }
+        if to == from || (braced && (to == n || template[to] != '}')) {
+            out.push('$')
+            continue
+        }
+        let name = template[from..to]
+        at = if braced { to + 1 } else { to }
+        let number: i64 = 0
+        for b in name { number = if number < 0 || b < '0' || b > '9' || number >= 100_000_000 { -1 } else { number * 10 + (b - '0').to_i64() } }
+        if name[0] == '0' && name.len() > 1 { number = -1 }
+        if groups.is_empty() { groups = r.groups_of(seen, found) }
+        if number >= 0 {
+            if number.to_u64() < groups.len() { if groups[number.to_u64()] is .Some((a, b)) { out.push_bytes(text[a..b]) } }
+            continue
+        }
+        for i in 0..r.names.len() {
+            if std.bytes.of_str(r.names[i]) == name { if groups[i + 1] is .Some((a, b)) {
+                out.push_bytes(text[a..b])
+                break
+            } }
+        }
+    }
+}
+
+/// Go's base64 decoder. Gives the message as the text when it fails, like Sprig.
+fn go_base64(text: [u8]) -> Result<Vec<u8>, str> {
+    let out: Vec<u8> = []
+    let n = text.len()
+    let at: u64 = 0
+    while at < n {
+        let word: u32 = 0
+        let count: u64 = 0
+        let ended = false
+        while count < 4 {
+            if at == n {
+                if count == 0 { return .Ok(out) }
+                return .Err("illegal base64 data at input byte ${at - count}")
+            }
+            let b = text[at]
+            at += 1
+            let v: u32 = if b >= 'A' && b <= 'Z' { (b - 'A').to_u32() } else if b >= 'a' && b <= 'z' { (b - 'a').to_u32() + 26 } else if b >= '0' && b <= '9' { (b - '0').to_u32() + 52 } else if b == '+' { 62 } else if b == '/' { 63 } else { 64 }
+            if v < 64 {
+                word = word << 6 | v
+                count += 1
+                continue
+            }
+            if b == '\n' || b == '\r' { continue }
+            if b != '=' || count < 2 { return .Err("illegal base64 data at input byte ${at - 1}") }
+            if count == 2 {
+                while at < n && (text[at] == '\n' || text[at] == '\r') { at += 1 }
+                if at == n { return .Err("illegal base64 data at input byte $n") }
+                if text[at] != '=' { return .Err("illegal base64 data at input byte ${at - 1}") }
+                at += 1
+            }
+            while at < n && (text[at] == '\n' || text[at] == '\r') { at += 1 }
+            if at < n { return .Err("illegal base64 data at input byte $at") }
+            ended = true
+            break
+        }
+        word = word << (6 * (4 - count).to_u32())
+        out.push((word >> 16 & 255).to_u8())
+        if count > 2 { out.push((word >> 8 & 255).to_u8()) }
+        if count > 3 { out.push((word & 255).to_u8()) }
+        if ended { break }
+    }
+    .Ok(out)
+}
+
+/// Go's base32 decoder.
+fn go_base32(given: [u8]) -> Result<Vec<u8>, str> {
+    let text = [b for b in given if b != '\n' && b != '\r']
+    let out: Vec<u8> = []
+    let n = text.len()
+    let at: u64 = 0
+    let ended = false
+    while at < n && !ended {
+        let word: u64 = 0
+        let count: u64 = 0
+        while count < 8 {
+            if at == n { return .Err("illegal base32 data at input byte ${n - count}") }
+            let b = text[at]
+            at += 1
+            let left = n - at
+            if b == '=' && count >= 2 && left < 8 {
+                if left + count < 7 { return .Err("illegal base32 data at input byte $n") }
+                for k in 0..7 - count { if left > k && text[at + k] != '=' { return .Err("illegal base32 data at input byte ${at + k - 1}") } }
+                if count == 3 || count == 6 { return .Err("illegal base32 data at input byte ${at - 1}") }
+                ended = true
+                break
+            }
+            let v: u64 = if b >= 'A' && b <= 'Z' { (b - 'A').to_u64() } else if b >= '2' && b <= '7' { (b - '2').to_u64() + 26 } else { 32 }
+            if v == 32 { return .Err("illegal base32 data at input byte ${at - 1}") }
+            word = word << 5 | v
+            count += 1
+        }
+        word = word << (5 * (8 - count).to_u32())
+        for i in 0..count * 5 / 8 { out.push((word >> (32 - 8 * i.to_u32()) & 255).to_u8()) }
+    }
+    .Ok(out)
+}
+
+@derive(Copy, Eq)
+priv enum UrlPart { Path, User, Host, Zone, Fragment }
+
+struct GoUrl { scheme: Vec<u8>, opaque: Vec<u8>, user: Option<Vec<u8>>, secret: Option<Vec<u8>>, host: Vec<u8>, path: Vec<u8>, query: Vec<u8>, fragment: Vec<u8> }
+
+priv fn must_escape(c: u8, part: UrlPart) -> bool {
+    if is_word(c) || c == '-' || c == '.' || c == '~' { return false }
+    if part == .Host || part == .Zone { return !std.bytes.of_str("!$$&'()*+,;=:[]<>\"").contains(c) }
+    if std.bytes.of_str("$$&+,/:;=?@").contains(c) { return match part { .Path => c == '?', .User => c == '@' || c == '/' || c == '?' || c == ':', _ => false } }
+    !(part == .Fragment && std.bytes.of_str("!()*").contains(c))
+}
+
+priv fn url_escape(text: [u8], part: UrlPart) -> Vec<u8> {
+    let upper = std.bytes.of_str("0123456789ABCDEF")
+    let out: Vec<u8> = []
+    for b in text {
+        if must_escape(b, part) {
+            out.push('%')
+            out.push(upper[(b >> 4).to_u64()])
+            out.push(upper[(b & 15).to_u64()])
+        } else { out.push(b) }
+    }
+    out
+}
+
+fn hex_value(b: u8) -> Option<u8> { if b >= '0' && b <= '9' { .Some(b - '0') } else if (b | 32) >= 'a' && (b | 32) <= 'f' { .Some((b | 32) - 'a' + 10) } else { .None } }
+
+priv fn url_unescape(text: [u8], part: UrlPart) -> Vec<u8> fails { BadTemplate } {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text[at]
+        if b == '%' {
+            let end = std.num.min(at + 3, text.len())
+            let value: Option<u8> = .None
+            if at + 3 <= text.len() { if hex_value(text[at + 1]) is .Some(x) { if hex_value(text[at + 2]) is .Some(y) { value = .Some(x << 4 | y) } } }
+            let is_percent = value is .Some(v) && v == '%'
+            let good = match value {
+                .None => false,
+                .Some(v) => match part { .Host => v >= 128 || is_percent, .Zone => is_percent || v == ' ' || !must_escape(v, .Host), _ => true },
+            }
+            if !good { fail flaw("invalid URL escape ${quoted(text[at..end])}") }
+            out.push(value ?? 0)
+            at = end
+            continue
+        }
+        if (part == .Host || part == .Zone) && b < 128 && must_escape(b, part) { fail flaw("invalid character ${quoted(text[at..at + 1])} in host name") }
+        out.push(b)
+        at += 1
+    }
+    out
+}
+
+priv fn last_of(text: [u8], b: u8) -> Option<u64> {
+    let at = text.len()
+    while at > 0 {
+        at -= 1
+        if text[at] == b { return .Some(at) }
+    }
+    .None
+}
+
+fn first_of(text: [u8], b: u8) -> Option<u64> {
+    let at = std.bytes.find_byte(text, 0, text.len(), b)
+    if at == text.len() { .None } else { .Some(at) }
+}
+
+priv fn is_port(text: [u8]) -> bool {
+    if text.is_empty() { return true }
+    if text[0] != ':' { return false }
+    for i in 1..text.len() { if text[i] < '0' || text[i] > '9' { return false } }
+    true
+}
+
+/// Go's `url.Parse`.
+fn go_url(whole: [u8]) -> GoUrl fails { BadTemplate } {
+    let cut = first_of(whole, '#') ?? whole.len()
+    let first: Result<GoUrl, BadTemplate> = try read_url(whole[0..cut])
+    let u = match first { .Ok(good) => good, .Err(e) => fail flaw("parse ${quoted(whole[0..cut])}: ${e.message}") }
+    if cut + 1 < whole.len() {
+        let after: Result<Vec<u8>, BadTemplate> = try url_unescape(whole[cut + 1..whole.len()], .Fragment)
+        match after { .Ok(good) => u.fragment = good, .Err(e) => fail flaw("parse ${quoted(whole)}: ${e.message}") }
+    }
+    u
+}
+
+priv fn read_url(text: [u8]) -> GoUrl fails { BadTemplate } {
+    for b in text { if b < 32 || b == 127 { fail flaw("net/url: invalid control character in URL") } }
+    let u = GoUrl { scheme: [], opaque: [], user: .None, secret: .None, host: [], path: [], query: [], fragment: [] }
+    if text == b"*" {
+        u.path = b"*".to_vec()
+        return u
+    }
+    let at: u64 = 0
+    for i in 0..text.len() {
+        let b = text[i]
+        if (b | 32) >= 'a' && (b | 32) <= 'z' { continue }
+        if (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.' { if i == 0 { break } else { continue } }
+        if b == ':' {
+            if i == 0 { fail flaw("missing protocol scheme") }
+            u.scheme = lower_bytes(text[0..i])
+            at = i + 1
+        }
+        break
+    }
+    let mark = first_of(text[at..text.len()], '?')
+    let rest = text[at..if mark is .Some(m) { at + m } else { text.len() }].to_vec()
+    if mark is .Some(m) { u.query = text[at + m + 1..text.len()].to_vec() }
+    if rest.is_empty() || rest[0] != '/' {
+        if !u.scheme.is_empty() {
+            u.opaque = rest
+            return u
+        }
+        let segment = first_of(rest, '/') ?? rest.len()
+        if first_of(rest[0..segment], ':').is_some() { fail flaw("first path segment in URL cannot contain colon") }
+    }
+    let doubled = rest.len() >= 2 && rest[0] == '/' && rest[1] == '/'
+    let tripled = doubled && rest.len() > 2 && rest[2] == '/'
+    if doubled && (!u.scheme.is_empty() || !tripled) {
+        let end = 2 + (first_of(rest[2..rest.len()], '/') ?? (rest.len() - 2))
+        let authority = rest[2..end].to_vec()
+        rest = rest[end..rest.len()].to_vec()
+        let at_sign = last_of(authority, '@')
+        u.host = read_host(authority[if at_sign is .Some(i) { i + 1 } else { 0 }..authority.len()])?
+        if at_sign is .Some(i) {
+            let who = authority[0..i]
+            for b in who { if !is_word(b) && !std.bytes.of_str("-._:~!$$&'()*+,;=%@").contains(b) { fail flaw("net/url: invalid userinfo") } }
+            let colon = first_of(who, ':')
+            u.user = .Some(url_unescape(who[0..colon ?? who.len()], .User)?)
+            if colon is .Some(c) { u.secret = .Some(url_unescape(who[c + 1..who.len()], .User)?) }
+        }
+    }
+    u.path = url_unescape(rest, .Path)?
+    u
+}
+
+priv fn read_host(host: [u8]) -> Vec<u8> fails { BadTemplate } {
+    if last_of(host, '[') is .Some(open) {
+        let .Some(close) = last_of(host, ']') else { fail flaw("missing ']' in host") }
+        let port = host[close + 1..host.len()]
+        if !is_port(port) { fail flaw("invalid port ${quoted(port)} after host") }
+        // Go fails in another way when the brackets are the wrong way round.
+        if close < open + 1 { fail flaw("runtime error: slice bounds out of range [${open + 1}:$close]") }
+        let name = host[open + 1..close]
+        let zone = index_of(name, b"%25") ?? name.len()
+        let inner = url_unescape(name[0..zone], .Host)?
+        inner.push_bytes(url_unescape(name[zone..name.len()], .Zone)?)
+        if address_problem(inner) is .Some(what) { fail flaw(what) }
+        let out = b"[".to_vec()
+        out.push_bytes(inner)
+        out.push(']')
+        out.push_bytes(port)
+        return out
+    }
+    if last_of(host, ':') is .Some(i) { if !is_port(host[i..host.len()]) { fail flaw("invalid port ${quoted(host[i..host.len()])} after host") } }
+    url_unescape(host, .Host)?
+}
+
+/// What Go says about the text between brackets when it is no IPv6 address.
+fn address_problem(text: [u8]) -> Option<str> {
+    let end = first_of(text, '%') ?? text.len()
+    let none = text.len()
+    for b in text {
+        if b == '.' { return if four_problem(text, 0, text.len()) is .Some((what, at)) { said_to(text, what, at, text.len()) } else { .Some("invalid IP-literal") } }
+        if b == ':' { break }
+        if b == '%' { return said_to(text, "missing IPv6 address", none, text.len()) }
+    }
+    if first_of(text, ':').is_none() { return said_to(text, "unable to parse IP", none, text.len()) }
+    if end + 1 == text.len() { return said_to(text, "zone must be a non-empty string", none, text.len()) }
+    let at: u64 = 0
+    let gap = false
+    if end >= 2 && text[0] == ':' && text[1] == ':' {
+        gap = true
+        at = 2
+        if at == end { return .None }
+    }
+    let i: u64 = 0
+    while i < 16 {
+        let from = at
+        let value: u64 = 0
+        while at < end && hex_value(text[at]).is_some() {
+            value = value * 16 + (hex_value(text[at]) ?? 0).to_u64()
+            if at - from > 3 { return said_to(text, "each group must have 4 or less digits", from, end) }
+            at += 1
+        }
+        if at == from { return said_to(text, "each colon-separated field must have at least one digit", from, end) }
+        if at < end && text[at] == '.' {
+            if !gap && i != 12 { return said_to(text, "embedded IPv4 address must replace the final 2 fields of the address", from, end) }
+            if i + 4 > 16 { return said_to(text, "too many hex fields to fit an embedded IPv4 at the end of the address", from, end) }
+            if four_problem(text, from, end) is .Some((what, place)) { return said_to(text, what, place, text.len()) }
+            at = end
+            i += 4
+            break
+        }
+        i += 2
+        if at == end { break }
+        if text[at] != ':' { return said_to(text, "unexpected character, want colon", at, end) }
+        if at + 1 == end { return said_to(text, "colon must be followed by more characters", at, end) }
+        at += 1
+        if text[at] == ':' {
+            if gap { return said_to(text, "multiple :: in address", at, end) }
+            gap = true
+            at += 1
+            if at == end { break }
+        }
+    }
+    if at < end { return said_to(text, "trailing garbage after address", at, end) }
+    if i < 16 { if !gap { return said_to(text, "address string too short", none, text.len()) } } else if gap { return said_to(text, "the :: must expand to at least one field of zeros", none, text.len()) }
+    .None
+}
+
+priv fn said_to(text: [u8], what: str, at: u64, end: u64) -> Option<str> {
+    let place = if at < end { " (at ${quoted(text[at..end])})" } else { "" }
+    .Some("invalid host: ParseAddr(${quoted(text)}): $what$place")
+}
+
+fn four_problem(text: [u8], from: u64, end: u64) -> Option<(str, u64)> {
+    let none = text.len()
+    let (value, digits, fields): (u64, u64, u64) = (0, 0, 0)
+    for i in from..end {
+        let b = text[i]
+        if b >= '0' && b <= '9' {
+            if digits == 1 && value == 0 { return .Some(("IPv4 field has octet with leading zero", none)) }
+            value = value * 10 + (b - '0').to_u64()
+            digits += 1
+            if value > 255 { return .Some(("IPv4 field has value >255", none)) }
+        } else if b == '.' {
+            if i == from || i + 1 == end || text[i - 1] == '.' { return .Some(("IPv4 field must have at least one digit", i)) }
+            if fields == 3 { return .Some(("IPv4 address too long", none)) }
+            fields += 1
+            value = 0
+            digits = 0
+        } else { return .Some(("unexpected character", i)) }
+    }
+    if fields < 3 { .Some(("IPv4 address too short", none)) } else { .None }
+}
+
+/// Sprig's `urlParse`.
+fn url_to_dict(mut h: GoHeap, text: [u8]) -> GoValue fails { BadTemplate } {
+    let read: Result<GoUrl, BadTemplate> = try go_url(text)
+    let u = match read { .Ok(good) => good, .Err(e) => fail flaw("unable to parse url: ${e.message}") }
+    let name = u.host.clone()
+    if last_of(name, ':') is .Some(i) { if is_port(name[i..name.len()]) { name.truncate(i) } }
+    if name.len() >= 2 && name[0] == '[' && name[name.len() - 1] == ']' { name = name[1..name.len() - 1].to_vec() }
+    let info = shown_user(u)
+    h.new_dict([
+        (b"scheme".to_vec(), GoValue.Str(u.scheme.clone())), (b"host".to_vec(), GoValue.Str(u.host.clone())), (b"hostname".to_vec(), GoValue.Str(name)), (b"path".to_vec(), GoValue.Str(u.path.clone())),
+        (b"query".to_vec(), GoValue.Str(u.query.clone())), (b"opaque".to_vec(), GoValue.Str(u.opaque.clone())), (b"fragment".to_vec(), GoValue.Str(u.fragment.clone())), (b"userinfo".to_vec(), GoValue.Str(info)),
+    ])
+}
+
+priv fn shown_user(u: GoUrl) -> Vec<u8> {
+    let .Some(user) = u.user else { return [] }
+    let out = url_escape(user, .User)
+    if u.secret is .Some(secret) {
+        out.push(':')
+        out.push_bytes(url_escape(secret, .User))
+    }
+    out
+}
+
+/// Sprig's `urlJoin`.
+fn dict_to_url(h: GoHeap, id: u64) -> Vec<u8> fails { BadTemplate } {
+    let parts: Vec<Vec<u8>> = []
+    for key in ["scheme", "host", "path", "query", "opaque", "fragment", "userinfo"] {
+        parts.push(match h.entry(id, std.bytes.of_str(key)) {
+            .None => [],
+            .Some(v) => match v {
+                .Str(text) => text.clone(),
+                .None => fail flaw("runtime error: invalid memory address or nil pointer dereference"),
+                _ => fail flaw("unable to parse $key key, must be of type string, but ${v.kind_name()} found"),
+            },
+        })
+    }
+    let (scheme, host, path) = (parts[0].clone(), parts[1].clone(), parts[2].clone())
+    let user: Option<Vec<u8>> = .None
+    if !parts[6].is_empty() {
+        let probe = b"proto://".to_vec()
+        probe.push_bytes(parts[6])
+        probe.push_bytes(b"@host")
+        let read: Result<GoUrl, BadTemplate> = try go_url(probe)
+        match read { .Ok(u) => if u.user.is_some() { user = .Some(shown_user(u)) }, .Err(e) => fail flaw("unable to parse userinfo in dict: ${e.message}") }
+    }
+    let out: Vec<u8> = []
+    if !scheme.is_empty() {
+        out.push_bytes(scheme)
+        out.push(':')
+    }
+    if !parts[4].is_empty() { out.push_bytes(parts[4]) } else {
+        if !scheme.is_empty() || !host.is_empty() || user.is_some() {
+            if !host.is_empty() || !path.is_empty() || user.is_some() { out.push_bytes(b"//") }
+            if user is .Some(who) {
+                out.push_bytes(who)
+                out.push('@')
+            }
+            out.push_bytes(url_escape(host, .Host))
+        }
+        let shown = if path == b"*".to_vec() { path } else { url_escape(path, .Path) }
+        if !shown.is_empty() && shown[0] != '/' && !host.is_empty() { out.push('/') }
+        if out.is_empty() && first_of(shown[0..first_of(shown, '/') ?? shown.len()], ':').is_some() { out.push_bytes(b"./") }
+        out.push_bytes(shown)
+    }
+    if !parts[3].is_empty() {
+        out.push('?')
+        out.push_bytes(parts[3])
+    }
+    if !parts[5].is_empty() {
+        out.push('#')
+        out.push_bytes(url_escape(parts[5], .Fragment))
+    }
+    out
+}
+
+/// A `semver.Version`.
+struct GoVersion {
+    major: u64
+    minor: u64
+    patch: u64
+    pre: str
+    build: str
+    original: str
+    /// Whether Go has a pointer to it.
+    pointed: bool
+    /// Tells pointers apart.
+    place: u64 = 0
+}
+
+priv const VERSION_PATTERN: str = r"([0-9]+)(\.[0-9]+)?(\.[0-9]+)?(-([0-9A-Za-z\-]+(\.[0-9A-Za-z\-]+)*))?(\+([0-9A-Za-z\-]+(\.[0-9A-Za-z\-]+)*))?"
+priv const WANTED: str = r"v?([0-9|x|X|\*]+)(\.[0-9|x|X|\*]+)?(\.[0-9|x|X|\*]+)?(-([0-9A-Za-z\-]+(\.[0-9A-Za-z\-]+)*))?(\+([0-9A-Za-z\-]+(\.[0-9A-Za-z\-]+)*))?"
+priv const SIGNS: str = r"=||!=|>|<|>=|=>|<=|=<|~|~>|\^"
+
+/// Every match of a pattern of ours, with the texts of its groups.
+priv fn matches_of(pattern: str, text: str) -> Vec<Vec<str>> {
+    let .Ok(r) = try goregexp.Regexp.compile(pattern) else { return [] }
+    let c = goregexp.Cache.new(r)
+    let bytes = std.bytes.of_str(text)
+    let out: Vec<Vec<str>> = []
+    for found in r.find_all(mut c, bytes) {
+        out.push([if g is .Some((from, to)) { text[from..to].clone() } else { "" } for g in r.groups_of(bytes, found)])
+    }
+    out
+}
+
+priv fn version_number(text: str) -> u64 fails { BadTemplate } {
+    let digits = if text.starts_with(".") { text[1..].clone() } else { text.clone() }
+    if digits.is_empty() { return 0 }
+    let n: u64 = 0
+    for b in std.bytes.of_str(digits) {
+        let v = (b - '0').to_u64()
+        if n > (18_446_744_073_709_551_615 - v) / 10 { fail flaw("Error parsing version segment: strconv.ParseUint: parsing ${quoted(std.bytes.of_str(digits))}: value out of range") }
+        n = n * 10 + v
+    }
+    n
+}
+
+priv fn is_digits(text: str) -> bool {
+    for b in std.bytes.of_str(text) { if b < '0' || b > '9' { return false } }
+    true
+}
+
+fn go_version(text: str) -> GoVersion fails { BadTemplate } {
+    let found = matches_of("^v?$VERSION_PATTERN$$", text)
+    if found.is_empty() { fail flaw("Invalid Semantic Version") }
+    let m = found[0]
+    let v = GoVersion { major: version_number(m[1])?, minor: version_number(m[2])?, patch: version_number(m[3])?, pre: m[5].clone(), build: m[8].clone(), original: text.clone(), pointed: true }
+    check_pre(v.pre)?
+    v
+}
+
+priv fn check_pre(pre: str) fails { BadTemplate } {
+    if pre.is_empty() { return }
+    for part in pre.split(".") {
+        for b in std.bytes.of_str(part) { if !(is_word(b) && b != '_') && b != '-' { fail flaw("Invalid Prerelease string") } }
+        if part.len() > 1 && part.starts_with("0") && is_digits(part) { fail flaw("Version segment starts with 0") }
+    }
+}
+
+priv fn check_build(build: str) fails { BadTemplate } {
+    for b in std.bytes.of_str(build) { if !(is_word(b) && b != '_') && b != '-' && b != '.' { fail flaw("Invalid Metadata string") } }
+}
+
+fn GoVersion.shown(v: GoVersion) -> str { "${v.major}.${v.minor}.${v.patch}${if v.pre.is_empty() { "" } else { "-${v.pre}" }}${if v.build.is_empty() { "" } else { "+${v.build}" }}" }
+
+priv fn order(a: u64, b: u64) -> i64 { if a < b { -1 } else if a > b { 1 } else { 0 } }
+
+fn GoVersion.compare(v: GoVersion, w: GoVersion) -> i64 {
+    for d in [order(v.major, w.major), order(v.minor, w.minor), order(v.patch, w.patch)] { if d != 0 { return d } }
+    if v.pre.is_empty() || w.pre.is_empty() { return if v.pre == w.pre { 0 } else if v.pre.is_empty() { 1 } else { -1 } }
+    compare_pre(v.pre, w.pre)
+}
+
+priv fn compare_pre(v: str, w: str) -> i64 {
+    let (a, b) = (v.split("."), w.split("."))
+    for i in 0..std.num.max(a.len(), b.len()) {
+        let x = if i < a.len() { a[i].clone() } else { "" }
+        let y = if i < b.len() { b[i].clone() } else { "" }
+        if x == y { continue }
+        if x.is_empty() { return -1 }
+        if y.is_empty() { return 1 }
+        let m: Result<u64, BadTemplate> = if is_digits(x) { try version_number(x) } else { .Err(flaw("")) }
+        let n: Result<u64, BadTemplate> = if is_digits(y) { try version_number(y) } else { .Err(flaw("")) }
+        if m is .Ok(p) { return if n is .Ok(q) { if p > q { 1 } else { -1 } } else { -1 } }
+        if n.is_ok() { return 1 }
+        return if x > y { 1 } else { -1 }
+    }
+    0
+}
+
+/// A step up from a version: `Patch`, `Minor` or `Major`.
+fn GoVersion.next(v: GoVersion, what: str) -> GoVersion {
+    let (major, minor, patch) = match what {
+        "Patch" => (v.major, v.minor, if v.pre.is_empty() { v.patch.wrapping_add(1) } else { v.patch }),
+        "Minor" => (v.major, v.minor.wrapping_add(1), 0u64),
+        _ => (v.major.wrapping_add(1), 0u64, 0u64),
+    }
+    v.with(major, minor, patch, "", "")
+}
+
+priv fn GoVersion.with(v: GoVersion, major: u64, minor: u64, patch: u64, pre: str, build: str) -> GoVersion {
+    let out = GoVersion { major, minor, patch, pre: pre.clone(), build: build.clone(), original: "", pointed: false }
+    out.original = "${if v.original.starts_with("v") { "v" } else { "" }}${out.shown()}"
+    out
+}
+
+fn GoVersion.with_pre(v: GoVersion, pre: str) -> GoVersion fails { BadTemplate } {
+    check_pre(pre)?
+    v.with(v.major, v.minor, v.patch, pre, v.build)
+}
+
+fn GoVersion.with_build(v: GoVersion, build: str) -> GoVersion fails { BadTemplate } {
+    check_build(build)?
+    v.with(v.major, v.minor, v.patch, v.pre, build)
+}
+
+/// Sprig's `semverCompare`.
+fn version_fits(wanted: str, text: str) -> bool fails { BadTemplate } {
+    let rules = wanted.clone()
+    for m in matches_of("\\s*($WANTED)\\s+-\\s+($WANTED)\\s*", wanted) {
+        let (from, to) = (rules.find(m[0]) ?? 0, ">= ${m[1]}, <= ${m[11]} ")
+        rules = "${rules[0..from]}$to${rules[from + m[0].len()..]}"
+    }
+    let groups: Vec<Vec<(str, GoVersion, u64)>> = []
+    let valid = "^(\\s*($SIGNS)\\s*($WANTED)\\s*)((?:\\s+|,\\s*)($SIGNS)\\s*($WANTED)\\s*)*$$"
+    for part in rules.split("||") {
+        if matches_of(valid, part).is_empty() { fail flaw("improper constraint: $part") }
+        let group: Vec<(str, GoVersion, u64)> = []
+        for m in matches_of("($SIGNS)\\s*($WANTED)", part) { group.push(read_rule(m[0])?) }
+        groups.push(group)
+    }
+    let v = go_version(text)?
+    for group in groups {
+        let good = true
+        for (sign, w, open) in group { if good && !rule_holds(v, sign, w, open) { good = false } }
+        if good { return true }
+    }
+    false
+}
+
+/// The sign, the version and how many of its parts are given, up to 3.
+priv fn read_rule(text: str) -> (str, GoVersion, u64) fails { BadTemplate } {
+    let found = matches_of("^\\s*($SIGNS)\\s*($WANTED)\\s*$$", text)
+    if found.is_empty() { fail flaw("improper constraint: $text") }
+    let m = found[0]
+    let (version, given): (str, u64) = if is_open(m[3]) { ("0.0.0${m[6]}", 0) } else if is_open(m[4]) { ("${m[3]}.0.0${m[6]}", 1) } else if is_open(m[5]) { ("${m[3]}${m[4]}.0${m[6]}", 2) } else { (m[2].clone(), 3) }
+    let v: Result<GoVersion, BadTemplate> = try go_version(version)
+    match v { .Ok(good) => (m[1].clone(), good, given), .Err(_) => fail flaw("constraint Parser Error") }
+}
+
+priv fn is_open(s: str) -> bool { match s { "" | "x" | "*" | "X" | ".x" | ".*" | ".X" => true, _ => false } }
+
+priv fn rule_holds(v: GoVersion, sign: str, w: GoVersion, given: u64) -> bool {
+    // The original marks only one part as open: `1.x` leaves the minor open, `1.2.x` the patch.
+    let (dirty, minor_open, patch_open) = (given < 3, given == 1, given == 2)
+    let d = v.compare(w)
+    if !v.pre.is_empty() && w.pre.is_empty() && (sign != "!=" || dirty) { return false }
+    match sign {
+        "!=" => {
+            if dirty {
+                if v.major != w.major { return true }
+                if v.minor != w.minor && !minor_open { return true }
+                if minor_open { return false }
+                if v.patch != w.patch && !patch_open { return true }
+                if patch_open { return (!v.pre.is_empty() || !w.pre.is_empty()) && compare_pre(v.pre, w.pre) != 0 }
+            }
+            d != 0
+        },
+        ">" => {
+            if !dirty { return d == 1 }
+            if v.major != w.major { return v.major > w.major }
+            if minor_open { return false }
+            if patch_open { return v.minor > w.minor }
+            d == 1
+        },
+        "<" => d < 0,
+        ">=" | "=>" => d >= 0,
+        "<=" | "=<" => {
+            if !dirty { return d <= 0 }
+            !(v.major > w.major || (v.major == w.major && v.minor > w.minor && !minor_open))
+        },
+        "^" => {
+            if d < 0 { return false }
+            if w.major > 0 || minor_open { return v.major == w.major }
+            if v.major > 0 { return false }
+            if w.minor > 0 || patch_open { return v.minor == w.minor }
+            if v.minor > 0 { return false }
+            v.patch == w.patch
+        },
+        _ => {
+            if (sign == "" || sign == "=") && !dirty { return d == 0 }
+            if d < 0 { return false }
+            if w.major == 0 && w.minor == 0 && w.patch == 0 && !minor_open && !patch_open { return true }
+            v.major == w.major && (v.minor == w.minor || minor_open)
+        },
+    }
+}
+
+/// Reads JSON like Go's `encoding/json` reads it into an `interface {}`.
+priv struct JsonReader {
+    text: Vec<u8>
+    at: u64
+    depth: u64
+    /// The first number that is too big. Everything else is still read.
+    problem: Option<str>
+}
+
+/// The value of a JSON text and what is wrong with it. A text that isn't valid gives nothing at all.
+fn read_json(mut h: GoHeap, text: [u8]) -> (GoValue, Option<str>) {
+    let r = JsonReader { text: text.to_vec(), at: 0, depth: 0, problem: .None }
+    let first: Result<GoValue, BadTemplate> = try r.whole(mut h)
+    match first {
+        .Err(e) => (GoValue.None, .Some(e.message)),
+        .Ok(v) => (v, r.problem.clone()),
+    }
+}
+
+priv fn JsonReader.whole(mut r: JsonReader, mut h: GoHeap) -> GoValue fails { BadTemplate } {
+    r.skip_space()
+    let v = r.value(mut h)?
+    r.skip_space()
+    if r.at < r.text.len() { fail r.unexpected("after top-level value") }
+    v
+}
+
+priv fn JsonReader.skip_space(mut r: JsonReader) { while r.at < r.text.len() && (r.text[r.at] == ' ' || (r.text[r.at] >= 9 && r.text[r.at] <= 13 && r.text[r.at] != 11 && r.text[r.at] != 12)) { r.at += 1 } }
+
+priv fn JsonReader.unexpected(r: JsonReader, what: str) -> BadTemplate {
+    // At the end Go goes on with a space, which some places can't take.
+    let needs_more = what.is_empty() || what.starts_with("looking") || what.starts_with("after object") || what.starts_with("after array") || what == "in string literal"
+    if r.at >= r.text.len() && needs_more { return flaw("unexpected end of JSON input") }
+    let b: u8 = if r.at < r.text.len() { r.text[r.at] } else { ' ' }
+    let one: Vec<u8> = []
+    push_rune(mut one, b.to_u32())
+    let shown = quoted(one)
+    let inside = if b == '\'' { "'\\''" } else if b == '"' { "'\"'" } else { "'${shown[1..shown.len() - 1]}'" }
+    flaw("invalid character $inside $what")
+}
+
+priv fn JsonReader.value(mut r: JsonReader, mut h: GoHeap) -> GoValue fails { BadTemplate } {
+    if r.at >= r.text.len() { fail r.unexpected("") }
+    match r.text[r.at] {
+        '"' => GoValue.Str(r.string()?),
+        '{' | '[' => {
+            r.depth += 1
+            if r.depth > 10_000 {
+                r.at += 1
+                fail flaw("exceeded max depth")
+            }
+            let v = if r.text[r.at] == '{' { r.object(mut h)? } else { r.array(mut h)? }
+            r.depth -= 1
+            v
+        },
+        't' => {
+            r.word("true")?
+            GoValue.Bool(true)
+        },
+        'f' => {
+            r.word("false")?
+            GoValue.Bool(false)
+        },
+        'n' => {
+            r.word("null")?
+            GoValue.None
+        },
+        '-' | '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => r.number()?,
+        _ => fail r.unexpected("looking for beginning of value"),
+    }
+}
+
+priv fn JsonReader.word(mut r: JsonReader, word: str) fails { BadTemplate } {
+    let letters = std.bytes.of_str(word)
+    for i in 0..letters.len() {
+        if r.at >= r.text.len() || r.text[r.at] != letters[i] { fail r.unexpected("in literal $word (expecting '${word[i..i + 1]}')") }
+        r.at += 1
+    }
+}
+
+priv fn JsonReader.digits(mut r: JsonReader, what: str) fails { BadTemplate } {
+    if !(r.at < r.text.len() && r.text[r.at] >= '0' && r.text[r.at] <= '9') { fail r.unexpected(what) }
+    while r.at < r.text.len() && r.text[r.at] >= '0' && r.text[r.at] <= '9' { r.at += 1 }
+}
+
+priv fn JsonReader.number(mut r: JsonReader) -> GoValue fails { BadTemplate } {
+    let from = r.at
+    if r.text[r.at] == '-' { r.at += 1 }
+    if r.at < r.text.len() && r.text[r.at] == '0' { r.at += 1 } else { r.digits("in numeric literal")? }
+    if r.at < r.text.len() && r.text[r.at] == '.' {
+        r.at += 1
+        r.digits("after decimal point in numeric literal")?
+    }
+    if r.at < r.text.len() && (r.text[r.at] | 32) == 'e' {
+        r.at += 1
+        if r.at < r.text.len() && (r.text[r.at] == '+' || r.text[r.at] == '-') { r.at += 1 }
+        r.digits("in exponent of numeric literal")?
+    }
+    let written = r.text[from..r.at]
+    let .Some(f) = go_parse_float(written) else {
+        if r.problem.is_none() { r.problem = .Some("json: cannot unmarshal number ${shown_bytes(written)} into Go value of type float64") }
+        return GoValue.None
+    }
+    GoValue.F64(f)
+}
+
+priv fn JsonReader.array(mut r: JsonReader, mut h: GoHeap) -> GoValue fails { BadTemplate } {
+    r.at += 1
+    let out: Vec<GoValue> = []
+    r.skip_space()
+    if r.at < r.text.len() && r.text[r.at] == ']' {
+        r.at += 1
+        return h.new_list(.Any, out)
+    }
+    while true {
+        r.skip_space()
+        out.push(r.value(mut h)?)
+        r.skip_space()
+        if r.at >= r.text.len() || (r.text[r.at] != ',' && r.text[r.at] != ']') { fail r.unexpected("after array element") }
+        r.at += 1
+        if r.text[r.at - 1] == ']' { break }
+    }
+    h.grown_list(.Any, out, 0)
+}
+
+priv fn JsonReader.object(mut r: JsonReader, mut h: GoHeap) -> GoValue fails { BadTemplate } {
+    r.at += 1
+    let made = h.new_dict([])
+    let .Dict(id) = made else { return made }
+    r.skip_space()
+    if r.at < r.text.len() && r.text[r.at] == '}' {
+        r.at += 1
+        return made
+    }
+    while true {
+        r.skip_space()
+        if r.at >= r.text.len() || r.text[r.at] != '"' { fail r.unexpected("looking for beginning of object key string") }
+        let key = r.string()?
+        r.skip_space()
+        if r.at >= r.text.len() || r.text[r.at] != ':' { fail r.unexpected("after object key") }
+        r.at += 1
+        r.skip_space()
+        let v = r.value(mut h)?
+        h.put(id, key, v)
+        r.skip_space()
+        if r.at >= r.text.len() || (r.text[r.at] != ',' && r.text[r.at] != '}') { fail r.unexpected("after object key:value pair") }
+        r.at += 1
+        if r.text[r.at - 1] == '}' { break }
+    }
+    made
+}
+
+priv fn JsonReader.string(mut r: JsonReader) -> Vec<u8> fails { BadTemplate } {
+    r.at += 1
+    let out: Vec<u8> = []
+    while true {
+        if r.at >= r.text.len() || r.text[r.at] < 32 { fail r.unexpected("in string literal") }
+        let b = r.text[r.at]
+        if b == '"' {
+            r.at += 1
+            break
+        }
+        if b != '\\' {
+            let len = goregexp.valid_len(r.text, r.at)
+            if len == 0 { push_rune(mut out, 0xfffd) } else { out.push_bytes(r.text[r.at..r.at + len]) }
+            r.at += std.num.max(len, 1)
+            continue
+        }
+        r.at += 1
+        let e: u8 = if r.at < r.text.len() { r.text[r.at] } else { 0 }
+        if e == 'u' {
+            r.at += 1
+            let c = r.code()?
+            if c >= 0xd800 && c < 0xe000 {
+                let hold = r.at
+                let pair = false
+                if c < 0xdc00 && r.at + 1 < r.text.len() && r.text[r.at] == '\\' && r.text[r.at + 1] == 'u' {
+                    r.at += 2
+                    let d = r.code()?
+                    if d >= 0xdc00 && d < 0xe000 {
+                        c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00)
+                        pair = true
+                    }
+                }
+                if !pair {
+                    r.at = hold
+                    c = 0xfffd
+                }
+            }
+            push_rune(mut out, c)
+            continue
+        }
+        let plain: u8 = match e { '"' | '\\' | '/' => e, 'b' => 8, 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9, _ => 0 }
+        if plain == 0 { fail r.unexpected("in string escape code") }
+        out.push(plain)
+        r.at += 1
+    }
+    out
+}
+
+priv fn JsonReader.code(mut r: JsonReader) -> u32 fails { BadTemplate } {
+    let out: u32 = 0
+    for _ in 0..4u64 {
+        let v: Option<u8> = if r.at < r.text.len() { hex_value(r.text[r.at]) } else { .None }
+        let .Some(d) = v else { fail r.unexpected("in \\u hexadecimal character escape") }
+        out = out << 4 | d.to_u32()
+        r.at += 1
+    }
+    out
+}
+
+/// A number with exact decimal digits: `value` times ten to the power of `power`.
+priv struct Decimal { value: std.bigint.BigInt, power: i64 }
+
+priv fn tens(n: i64) -> std.bigint.BigInt { std.bigint.BigInt.from_u64(10).pow(n.to_u32()) }
+
+priv fn decimal_of(f: f64) -> Decimal fails { BadTemplate } {
+    if f.is_nan() || f.is_infinite() { fail flaw("Cannot create a Decimal from ${shown_bytes(format_float(f, 'g', .None, false))}") }
+    if f == 0.0 { return Decimal { value: std.bigint.BigInt.zero(), power: 0 } }
+    // The shortest digits, written like `-1.25e+03`.
+    let text = format_float(f, 'e', .None, false)
+    let mark = first_of(text, 'e') ?? text.len()
+    let digits: i64 = 0
+    let point: i64 = 0
+    let dotted = false
+    for i in 0..mark {
+        if text[i] == '.' { dotted = true } else if text[i] != '-' {
+            digits = digits * 10 + (text[i] - '0').to_i64()
+            if dotted { point += 1 }
+        }
+    }
+    let power: i64 = 0
+    for i in mark + 2..text.len() { power = power * 10 + (text[i] - '0').to_i64() }
+    if text[mark + 1] == '-' { power = 0 - power }
+    Decimal { value: std.bigint.BigInt.from_i64(if f < 0.0 { 0 - digits } else { digits }), power: power - point }
+}
+
+priv fn Decimal.add(a: Decimal, b: Decimal, negated: bool) -> Decimal {
+    let power = std.num.min(a.power, b.power)
+    let (x, y) = (a.value.mul(tens(a.power - power)), b.value.mul(tens(b.power - power)))
+    Decimal { value: if negated { x.sub(y) } else { x.add(y) }, power }
+}
+
+/// Divided with 16 digits after the point, the last one rounded.
+priv fn Decimal.over(a: Decimal, b: Decimal) -> Decimal fails { BadTemplate } {
+    let zero = "decimal division by 0"
+    if b.value.is_zero() { fail flaw(zero) }
+    let e = a.power - b.power + 16
+    let top = if e < 0 { a.value.clone() } else { a.value.mul(tens(e)) }
+    let bottom = if e < 0 { b.value.mul(tens(0 - e)) } else { b.value.clone() }
+    let .Ok((q, rest)) = try top.div_rem(bottom) else { fail flaw(zero) }
+    let twice = rest.abs().add(rest.abs())
+    if !twice.sub(bottom.abs()).is_neg() {
+        let one = std.bigint.BigInt.one()
+        q = if a.value.is_neg() != b.value.is_neg() && !a.value.is_zero() { q.sub(one) } else { q.add(one) }
+    }
+    Decimal { value: q, power: -16 }
+}
+
+/// Sprig's `add1f`, `addf`, `subf`, `mulf` and `divf`.
+fn exact_math(name: str, numbers: Vec<f64>) -> GoValue fails { BadTemplate } {
+    let sum = decimal_of(if name == "addf" { 0.0 } else { numbers[0] })?
+    for i in (if name == "addf" { 0u64 } else { 1u64 })..numbers.len() {
+        let n = decimal_of(numbers[i])?
+        sum = match name {
+            "subf" => sum.add(n, true),
+            "mulf" => Decimal { value: sum.value.mul(n.value), power: sum.power + n.power },
+            "divf" => sum.over(n)?,
+            _ => sum.add(n, false),
+        }
+    }
+    let f: Result<f64, std.Malformed> = try std.num.parse_f64("${sum.value.to_str()}e${sum.power}")
+    GoValue.F64(match f { .Ok(x) => if x == 0.0 { 0.0 } else { x }, .Err(_) => 0.0 })
+}
+
+/// Go's `mergo.Merge` for two maps: `from` fills what `into` lacks, or replaces it too.
+fn GoHeap.merge(mut h: GoHeap, into: u64, from: u64, replace: bool) fails { BadTemplate } {
+    for key in h.keys(from) {
+        let theirs = h.entry(from, key) ?? GoValue.None
+        let ours = h.entry(into, key)
+        if theirs is .None {
+            if replace { h.put(into, key, GoValue.None) }
+            continue
+        }
+        let filled = if ours is .Some(v) { !is_blank_value(h, v) } else { false }
+        if filled {
+            if ours is .Some(v) {
+                if theirs is .List { .. } {
+                    if replace { h.put(into, key, theirs) }
+                    continue
+                }
+                if theirs is .Dict(b) && v is .Dict(a) {
+                    if a != b { h.merge(a, b, replace)? }
+                    continue
+                }
+                if theirs.kind_name() == "map" && v.kind_name() == "map" { continue }
+                if v is .Finding { .. } && theirs.kind_name() == "map" { fail flaw("reflect: call of reflect.Value.Field on map Value") }
+            }
+        } else if ours is .Some(v) && v is .Dict(a) && a != NO_ID && theirs is .Dict(b) {
+            // The original fills the empty map before it puts theirs in its place.
+            h.merge(a, b, replace)?
+        }
+        if replace || !filled { h.put(into, key, theirs) }
+    }
+}
+
+priv fn is_blank_value(h: GoHeap, v: GoValue) -> bool { if v is .Complex { .. } { false } else { !go_true(h, v) } }
+
+/// Go's `copystructure.Copy`.
+fn GoHeap.copy_all(mut h: GoHeap, v: GoValue) -> GoValue {
+    match v {
+        .List { kind, id, from, to } => {
+            if id == NO_ID { return v.clone() }
+            let items = [h.copy_all(one) for one in h.items(id, from, to)]
+            h.new_list(kind, items)
+        },
+        .Dict(id) => {
+            if id == NO_ID { return v.clone() }
+            let made = h.new_dict([])
+            if made is .Dict(new) {
+                for key in h.keys(id) {
+                    let one = h.copy_all(h.entry(id, key) ?? GoValue.None)
+                    h.put(new, key, one)
+                }
+            }
+            made
+        },
+        // The original can't copy the parts of a version.
+        .Version(version) => {
+            h.places += 1
+            GoValue.Version(GoVersion { major: 0, minor: 0, patch: 0, pre: "", build: "", original: "", pointed: version.pointed, place: if version.pointed { h.places } else { 0 } })
+        },
+        _ => v.clone(),
+    }
+}
+
+/// `math.Pow(10, n)`, which isn't always the closest number.
+fn go_power_of_ten(n: i64) -> f64 {
+    if n == 0 { return 1.0 }
+    // The square of `part`, which is at least a half, and the power of two that goes with it.
+    let (made, two): (f64, i64) = (1.0, 0)
+    let (part, power): (f64, i64) = (0.625, 4)
+    let left = n.unsigned_abs()
+    while left != 0 {
+        if power > 4096 {
+            two += power
+            break
+        }
+        if left & 1 == 1 {
+            made *= part
+            two += power
+        }
+        part *= part
+        power *= 2
+        if part < 0.5 {
+            part += part
+            power -= 1
+        }
+        left = left >> 1
+    }
+    if n < 0 {
+        made = 1.0 / made
+        two = 0 - two
+    }
+    go_scale(made, two)
+}
+
+/// `math.Ldexp` for a number between 0.5 and 2.
+priv fn go_scale(f: f64, two: i64) -> f64 {
+    if two > 1100 { return 1.0 / 0.0 }
+    if two < -1200 { return 0.0 }
+    let out = f
+    // All but the last step are exact.
+    let left = two
+    while left > 0 {
+        out *= 2.0
+        left -= 1
+    }
+    while left < -1000 {
+        out /= 2.0
+        left += 1
+    }
+    let small: f64 = 1.0
+    while left < 0 {
+        small /= 2.0
+        left += 1
+    }
+    out * small
+}
+
+/// `n` letters out of `from`.
+fn random_text(n: i64, from: str) -> GoValue needs { std.sys.Random } fails { BadTemplate } {
+    let letters = std.bytes.of_str(from)
+    let out: Vec<u8> = []
+    for _ in 0..std.num.max(n, 0) { out.push(letters[random_below(letters.len())?]) }
+    GoValue.Str(out)
+}
+
+fn random_below(n: u64) -> u64 needs { std.sys.Random } fails { BadTemplate } {
+    // Numbers past the last whole multiple of `n` would make small ones more likely.
+    let most = 0xffff_ffff_ffff_ffffu64 - 0xffff_ffff_ffff_ffffu64 % n
+    while true {
+        let v = std.bytes.load_u64_be(random_bytes(8)?, 0)
+        if v < most { return v % n }
+    }
+    0
+}
+
+fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { BadTemplate } {
+    let made: Result<Vec<u8>, std.os.Errno> = try std.sys.Random.bytes(n)
+    match made { .Ok(bytes) => bytes, .Err(e) => fail flaw(go_errno(e.code)) }
+}

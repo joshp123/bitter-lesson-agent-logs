@@ -1,0 +1,157 @@
+/// AES-256 in CBC mode. It isn't safe against someone who can measure how long it
+/// takes, which doesn't matter as there is no secret in it.
+namespace gitleaks
+
+priv const SUB: [u8; 256] = sub_table()
+priv const UNSUB: [u8; 256] = unsub_table()
+/// What a byte adds to its column on the way back, for the first row.
+priv const UNMIX: [u32; 256] = unmix_table()
+
+priv fn times(a: u8, b: u8) -> u8 {
+    let (x, y, out): (u32, u32, u32) = (a.to_u32(), b.to_u32(), 0)
+    while y > 0 {
+        if y & 1 == 1 { out ^= x }
+        x <<= 1
+        if x > 255 { x ^= 0x11b }
+        y >>= 1
+    }
+    out.to_u8()
+}
+
+priv fn sub_table() -> [u8; 256] {
+    let out: [u8; 256] = [0; 256]
+    // `p` goes through all bytes, and `q` is what gives 1 with it.
+    let (p, q): (u8, u8) = (1, 1)
+    while true {
+        p = times(p, 3)
+        q = times(q, 0xf6)
+        let v = q.to_u32() * 0x101
+        out[p.to_u64()] = ((v ^ v >> 7 ^ v >> 6 ^ v >> 5 ^ v >> 4) & 255).to_u8() ^ 0x63
+        if p == 1 { break }
+    }
+    out[0] = 0x63
+    out
+}
+
+priv fn unsub_table() -> [u8; 256] {
+    let out: [u8; 256] = [0; 256]
+    let sub = sub_table()
+    for i in 0u64..256u64 { out[sub[i].to_u64()] = i.to_u8() }
+    out
+}
+
+priv fn unmix_table() -> [u32; 256] {
+    let out: [u32; 256] = [0; 256]
+    for i in 0u64..256u64 {
+        let b = i.to_u8()
+        out[i] = times(b, 14).to_u32() << 24 | times(b, 9).to_u32() << 16 | times(b, 13).to_u32() << 8 | times(b, 11).to_u32()
+    }
+    out
+}
+
+priv fn sub_word(v: u32) -> u32 { SUB[(v >> 24).to_u64()].to_u32() << 24 | SUB[(v >> 16 & 255).to_u64()].to_u32() << 16 | SUB[(v >> 8 & 255).to_u64()].to_u32() << 8 | SUB[(v & 255).to_u64()].to_u32() }
+
+priv fn turn_right(v: u32, n: u32) -> u32 { v >> n | v << (32 - n) }
+
+@inline(always)
+priv fn unmix(a: u8, b: u8, c: u8, d: u8) -> u32 { UNMIX[a.to_u64()] ^ turn_right(UNMIX[b.to_u64()], 8) ^ turn_right(UNMIX[c.to_u64()], 16) ^ turn_right(UNMIX[d.to_u64()], 24) }
+
+@overflow(wrap)
+priv fn round_keys(key: [u8; 32]) -> [u32; 60] {
+    let keys: [u32; 60] = [0; 60]
+    for i in 0u64..8u64 { keys[i] = std.bytes.load_u32_be(key, 4 * i) }
+    let round: u8 = 1
+    for i in 8u64..60u64 {
+        let v = keys[i - 1]
+        if i % 8 == 0 {
+            v = sub_word(v << 8 | v >> 24) ^ round.to_u32() << 24
+            round = times(round, 2)
+        } else if i % 8 == 4 { v = sub_word(v) }
+        keys[i] = keys[i - 8] ^ v
+    }
+    keys
+}
+
+priv fn mix_column(v: u32) -> u32 {
+    let out: u32 = 0
+    for (shift, twice, thrice, one, more) in [(24u32, 24u32, 16u32, 8u32, 0u32), (16, 16, 8, 0, 24), (8, 8, 0, 24, 16), (0, 0, 24, 16, 8)] {
+        let b = times((v >> twice & 255).to_u8(), 2) ^ times((v >> thrice & 255).to_u8(), 3) ^ (v >> one & 255).to_u8() ^ (v >> more & 255).to_u8()
+        out |= b.to_u32() << shift
+    }
+    out
+}
+
+/// Encrypt whole blocks onto the end of `out`.
+fn encrypt_blocks(key: [u8; 32], first: [u8; 16], input: [u8], mut out: Vec<u8>) {
+    let keys = round_keys(key)
+    let s: [u32; 4] = [0; 4]
+    for i in 0u64..4u64 { s[i] = std.bytes.load_u32_be(first, 4 * i) }
+    let at: u64 = 0
+    while at + 16 <= input.len() {
+        for i in 0u64..4u64 { s[i] = s[i] ^ std.bytes.load_u32_be(input, at + 4 * i) ^ keys[i] }
+        for r in 1u64..15u64 {
+            let t: [u32; 4] = [0; 4]
+            for i in 0u64..4u64 {
+                let v = sub_word(s[i] & 0xff00_0000 | s[(i + 1) % 4] & 0xff_0000 | s[(i + 2) % 4] & 0xff00 | s[(i + 3) % 4] & 0xff)
+                t[i] = (if r < 14 { mix_column(v) } else { v }) ^ keys[4 * r + i]
+            }
+            s = t
+        }
+        for v in s { push_u32(mut out, v) }
+        at += 16
+    }
+}
+
+/// Decrypt whole blocks onto the end of `out`.
+@overflow(wrap)
+fn decrypt_blocks(key: [u8; 32], first: [u8; 16], input: [u8], mut out: Vec<u8>) {
+    let keys = round_keys(key)
+    for i in 4u64..56u64 {
+        let v = keys[i]
+        keys[i] = unmix((v >> 24).to_u8(), (v >> 16 & 255).to_u8(), (v >> 8 & 255).to_u8(), (v & 255).to_u8())
+    }
+    let before: [u32; 4] = [0; 4]
+    for i in 0u64..4u64 { before[i] = std.bytes.load_u32_be(first, 4 * i) }
+    let at: u64 = 0
+    while at + 16 <= input.len() {
+        let block: [u32; 4] = [0; 4]
+        let s: [u32; 4] = [0; 4]
+        for i in 0u64..4u64 {
+            block[i] = std.bytes.load_u32_be(input, at + 4 * i)
+            s[i] = block[i] ^ keys[56 + i]
+        }
+        let r: u64 = 13
+        while r > 0 {
+            let t: [u32; 4] = [0; 4]
+            for i in 0u64..4u64 { t[i] = unmix(unsub_byte(s[i], 24), unsub_byte(s[(i + 3) % 4], 16), unsub_byte(s[(i + 2) % 4], 8), unsub_byte(s[(i + 1) % 4], 0)) ^ keys[4 * r + i] }
+            s = t
+            r -= 1
+        }
+        for i in 0u64..4u64 {
+            let v = unsub_byte(s[i], 24).to_u32() << 24 | unsub_byte(s[(i + 3) % 4], 16).to_u32() << 16 | unsub_byte(s[(i + 2) % 4], 8).to_u32() << 8 | unsub_byte(s[(i + 1) % 4], 0).to_u32()
+            v = v ^ keys[i] ^ before[i]
+            for k in 0u32..4u32 { out.push((v >> (24 - 8 * k) & 255).to_u8()) }
+        }
+        before = block
+        at += 16
+    }
+}
+
+@inline(always)
+priv fn unsub_byte(v: u32, shift: u32) -> u8 { UNSUB[(v >> shift & 255).to_u64()] }
+
+test "encrypts the example of the standard" {
+    let key: [u8; 32] = [0; 32]
+    for i in 0u64..32u64 { key[i] = i.to_u8() }
+    let out: Vec<u8> = []
+    encrypt_blocks(key, [0; 16], b"\x00\x11\x22\x33\x44\x55\x66\x77\x88\x99\xaa\xbb\xcc\xdd\xee\xff", mut out)
+    assert out == b"\x8e\xa2\xb7\xca\x51\x67\x45\xbf\xea\xfc\x49\x90\x4b\x49\x60\x89"
+}
+
+test "decrypts the example of the standard" {
+    let key: [u8; 32] = [0; 32]
+    for i in 0u64..32u64 { key[i] = i.to_u8() }
+    let out: Vec<u8> = []
+    decrypt_blocks(key, [0; 16], b"\x8e\xa2\xb7\xca\x51\x67\x45\xbf\xea\xfc\x49\x90\x4b\x49\x60\x89", mut out)
+    assert out == b"\x00\x11\x22\x33\x44\x55\x66\x77\x88\x99\xaa\xbb\xcc\xdd\xee\xff"
+}

@@ -1,0 +1,354 @@
+/// Unpacks bzip2, with the messages of `dsnet/compress`.
+namespace gitleaks
+
+const BLOCK_MAGIC: u64 = 0x3141_5926_5359
+const END_MAGIC: u64 = 0x1772_4538_5090
+/// The longest word of a code, and how much of one is looked up at once.
+priv const LONGEST: u64 = 20
+priv const QUICK: u64 = 10
+
+/// Unpack `input`. Every block is a read of its own.
+fn bunzip2(input: [u8], fault: str) -> Stream {
+    let s = Stream {}
+    let bits = BigBits.new(input, fault)
+    s.end.fault = try {
+        bits.read_streams(mut s)?
+        ""
+    } catch { Broken { reason } => reason }
+    s
+}
+
+/// Why something can't be unpacked.
+struct Broken { reason: str }
+
+priv fn corrupted(what: str) -> Broken { Broken { reason: "bzip2: corrupted input: $what" } }
+priv fn deprecated(what: str) -> Broken { Broken { reason: "bzip2: deprecated format: $what" } }
+
+/// Reads bits from the highest to the lowest.
+struct BigBits {
+    input: [u8]
+    fault: str
+    at: u64
+    bits: u64
+    count: u64
+}
+
+fn BigBits.new(input: [u8], fault: str) -> BigBits { BigBits { input, fault: fault.clone(), at: 0, bits: 0, count: 0 } }
+
+/// Have at least 32 bits, as long as there are any.
+@overflow(wrap)
+fn BigBits.fill(mut b: BigBits) {
+    while b.count <= 56 && b.at < b.input.len() {
+        b.bits |= b.input[b.at].to_u64() << (56 - b.count)
+        b.at += 1
+        b.count += 8
+    }
+}
+
+fn BigBits.read(mut b: BigBits, n: u64) -> u64 fails { Broken } {
+    if n == 0 { return 0 }
+    if b.count < n {
+        b.fill()
+        if b.count < n { fail Broken { reason: cut_short(b.fault) } }
+    }
+    let v = b.bits >> (64 - n)
+    b.bits <<= n
+    b.count -= n
+    v
+}
+
+priv fn BigBits.read_streams(mut b: BigBits, mut s: Stream) fails { Broken } {
+    let first = true
+    let links: Vec<u32> = []
+    while true {
+        b.fill()
+        if b.count == 0 && !first && b.fault.is_empty() { return }
+        if b.read(16)? != 0x425a { fail corrupted("invalid stream magic") }
+        let version = b.read(8)?
+        if version == 0x30 { fail deprecated("bzip1 format is not supported") }
+        if version != 0x68 { fail corrupted("invalid version: ${go_quoted_char(version.to_u8())}") }
+        let level = b.read(8)?.to_i64() - 48
+        if level < 1 || level > 9 { fail corrupted("invalid block size: ${level * 100_000}") }
+        first = false
+        let total: u32 = 0
+        while true {
+            let magic = b.read(24)? << 24 | b.read(24)?
+            if magic == END_MAGIC {
+                if b.read(32)?.to_u32() != total { fail corrupted("mismatching stream checksum") }
+                let _ = b.read(b.count % 8)?
+                break
+            }
+            if magic != BLOCK_MAGIC { fail corrupted("invalid block or footer magic") }
+            let sum = b.read(32)?.to_u32()
+            let from = s.text.len()
+            let whole = b.block(level.to_u64() * 100_000, mut links, mut s.text)?
+            s.cuts.push(s.text.len())
+            if !whole { fail corrupted("missing terminating run-length repeater") }
+            if checksum(s.text[from..s.text.len()]) != sum { fail corrupted("mismatching block checksum") }
+            total = (total << 1 | total >> 31) ^ sum
+        }
+    }
+}
+
+/// How Go's `%q` writes a byte.
+priv fn go_quoted_char(b: u8) -> str {
+    let hex = b"0123456789abcdef"
+    let v = b.to_u64()
+    if b == '\'' || b == '\\' { return "'\\${std.text.from_utf8_lossy([b])}'" }
+    if b >= 0x20 && b < 0x7f { return "'${std.text.from_utf8_lossy([b])}'" }
+    match b {
+        7 => "'\\a'", 8 => "'\\b'", 9 => "'\\t'", 10 => "'\\n'", 11 => "'\\v'", 12 => "'\\f'", 13 => "'\\r'",
+        _ => if b >= 0xa1 && b != 0xad { "'${std.text.from_utf8_lossy([0xc0 | b >> 6, 0x80 | b & 0x3f])}'" } else if b < 0x80 { "'\\x${std.text.from_utf8_lossy([hex[v >> 4], hex[v & 15]])}'" } else { "'\\u00${std.text.from_utf8_lossy([hex[v >> 4], hex[v & 15]])}'" },
+    }
+}
+
+priv struct Prefixes {
+    /// `symbol << 5 | length` for words of up to `QUICK` bits, by the next bits.
+    quick: Vec<u32>
+    least: u64
+    most: u64
+    /// The last word of each length, and what to take off to get a place in `symbols`.
+    limits: [i64; 22]
+    bases: [i64; 22]
+    symbols: Vec<u16>
+}
+
+priv fn Prefixes.new(lengths: [u8]) -> Prefixes {
+    let w = Prefixes { quick: Vec.filled(1 << QUICK, 0u32), least: LONGEST, most: 0, limits: [0; 22], bases: [0; 22], symbols: [] }
+    for n in lengths {
+        w.least = std.num.min(w.least, n.to_u64())
+        w.most = std.num.max(w.most, n.to_u64())
+        w.bases[n.to_u64() + 1] += 1
+    }
+    for n in w.least..w.most + 1 { for i in 0..lengths.len() { if lengths[i].to_u64() == n { w.symbols.push(i.to_u16()) } } }
+    for i in 1u64..22u64 { w.bases[i] += w.bases[i - 1] }
+    let vec: i64 = 0
+    for i in w.least..w.most + 1 {
+        vec += w.bases[i + 1] - w.bases[i]
+        w.limits[i] = vec - 1
+        vec <<= 1
+    }
+    for i in w.least + 1..w.most + 1 { w.bases[i] = (w.limits[i - 1] + 1 << 1) - w.bases[i] }
+    for i in 0u64..1 << QUICK {
+        let (symbol, n) = w.look(i << (64 - QUICK))
+        if n > 0 && n <= QUICK { w.quick[i] = (symbol << 5 | n).to_u32() }
+    }
+    w
+}
+
+/// The symbol that `bits` start with and the length of its word, 0 if there is none.
+priv fn Prefixes.look(w: Prefixes, bits: u64) -> (u64, u64) {
+    for n in w.least..w.most + 1 {
+        let word = (bits >> (64 - n)).to_i64()
+        if word > w.limits[n] { continue }
+        let place = word - w.bases[n]
+        if place < 0 || place >= w.symbols.len().to_i64() { return (258, 0) }
+        return (w.symbols[place.to_u64()].to_u64(), n)
+    }
+    (258, 0)
+}
+
+/// The number and length of the word that means nothing which `bits` start with. The original numbers
+/// them in the order in which it comes across them in the tree. Tells whether there are words below
+/// `word`, which has `n` bits.
+priv fn Prefixes.name(w: Prefixes, bits: u64, word: i64, n: u64, mut next: u64, mut found: (u64, u64)) -> bool {
+    if n > w.most { return false }
+    let here = n == 0 || (bits >> (64 - n)).to_i64() == word
+    if n >= w.least && word <= w.limits[n] {
+        let place = word - w.bases[n]
+        if place < 0 || place >= w.symbols.len().to_i64() {
+            if here { found = (next, n) }
+            next += 1
+        }
+        return true
+    }
+    let left = w.name(bits, word << 1, n + 1, mut next, mut found)
+    let right = w.name(bits, word << 1 | 1, n + 1, mut next, mut found)
+    if left != right {
+        if here && (bits >> (63 - n) & 1 == 1) == left { found = (next, n + 1) }
+        next += 1
+    }
+    left || right
+}
+
+/// Unpack a block. `false` when it stops where the length of a run should be.
+@overflow(wrap)
+priv fn BigBits.block(mut b: BigBits, size: u64, mut links: Vec<u32>, mut out: Vec<u8>) -> bool fails { Broken } {
+    if b.read(1)? != 0 { fail deprecated("block randomization is not supported") }
+    let origin = b.read(24)?
+    let front: [u8; 256] = [0; 256]
+    let kinds: u64 = 0
+    let high = b.read(16)?
+    for i in 0u64..16u64 {
+        if high >> (15 - i) & 1 == 0 { continue }
+        let low = b.read(16)?
+        for j in 0u64..16u64 {
+            if low >> (15 - j) & 1 == 0 { continue }
+            front[kinds] = (i * 16 + j).to_u8()
+            kinds += 1
+        }
+    }
+    let count = kinds + 2
+    if count < 3 { fail corrupted("not enough prefix symbols: $count") }
+
+    let trees = b.read(3)?
+    if trees < 2 || trees > 6 { fail corrupted("invalid number of prefix trees: $trees") }
+    let picks = b.read(15)?
+    let recent: [u8; 6] = [0, 1, 2, 3, 4, 5]
+    let chosen: Vec<u8> = []
+    for _ in 0..picks {
+        let n: u64 = 0
+        while n < 6 && b.read(1)? == 1 { n += 1 }
+        if n >= trees { fail corrupted("invalid prefix tree selector: $n") }
+        chosen.push(n.to_u8())
+    }
+    for i in 0..picks {
+        let n = chosen[i].to_u64()
+        let tree = recent[n]
+        while n > 0 {
+            recent[n] = recent[n - 1]
+            n -= 1
+        }
+        recent[0] = tree
+        chosen[i] = tree
+    }
+    let words: Vec<Prefixes> = []
+    for _ in 0..trees {
+        let lengths: [u8; 258] = [0; 258]
+        let n = b.read(5)?
+        for i in 0..count {
+            while true {
+                if n < 1 || n > LONGEST { fail corrupted("invalid prefix bit-length: ${n.to_i64()}") }
+                if b.read(1)? == 0 { break }
+                if b.read(1)? == 0 { n += 1 } else { n -= 1 }
+            }
+            lengths[i] = n.to_u8()
+        }
+        words.push(Prefixes.new(lengths[0..count]))
+    }
+
+    // The symbols first. What is wrong with them is told before what is wrong with the text.
+    let symbols: Vec<u16> = Vec.with_capacity(size)
+    let group: u64 = 0
+    let done = false
+    while !done {
+        if group == picks { fail corrupted("not enough prefix tree selectors") }
+        let w = words[chosen[group].to_u64()]
+        group += 1
+        for _ in 0u64..50u64 {
+            if b.count < LONGEST { b.fill() }
+            let entry = w.quick[b.bits >> (64 - QUICK)].to_u64()
+            let symbol = entry >> 5
+            let n = entry & 31
+            if n == 0 {
+                let (far, len) = w.look(b.bits)
+                if len == 0 {
+                    let next: u64 = 258
+                    let found: (u64, u64) = (0, 64)
+                    let _ = w.name(b.bits, 0, 0, mut next, mut found)
+                    if found.1 <= b.count { fail corrupted("invalid prefix symbol: ${found.0}") }
+                }
+                symbol = far
+                n = if len == 0 { 64 } else { len }
+            }
+            if n > b.count { fail Broken { reason: cut_short(b.fault) } }
+            b.bits <<= n
+            b.count -= n
+            if symbol == count - 1 {
+                done = true
+                break
+            }
+            if symbols.len() >= size { fail corrupted("number of prefix symbols exceeds block size") }
+            symbols.push(symbol.to_u16())
+        }
+    }
+
+    // Runs, and places in the list of recent bytes. The low byte of a link is a byte of the block.
+    links.clear()
+    let shift: u64 = 0
+    let run: u64 = 0
+    let counts: [u32; 256] = [0; 256]
+    symbols.push(count.to_u16())
+    for symbol in symbols {
+        let symbol = symbol.to_u64()
+        if symbol < 2 {
+            if shift < 32 { run |= symbol << shift }
+            shift += 1
+            continue
+        }
+        if shift > 0 {
+            let times = (1 << std.num.min(shift, 32) | run) - 1
+            if shift > 24 || links.len() + times > size { fail corrupted("run-length decoding exceeded block size") }
+            let v = front[0]
+            counts[v.to_u64()] += times.to_u32()
+            for _ in 0..times { links.push(v.to_u32()) }
+            shift = 0
+            run = 0
+        }
+        if symbol == count { break }
+        let n = symbol - 1
+        let v = front[n]
+        while n > 0 {
+            front[n] = front[n - 1]
+            n -= 1
+        }
+        front[0] = v
+        if links.len() >= size { fail corrupted("run-length decoding exceeded block size") }
+        counts[v.to_u64()] += 1
+        links.push(v.to_u32())
+    }
+    let len = links.len()
+    if origin >= len { fail corrupted("origin pointer (0x${hex6(origin)}) exceeds block size: $len") }
+
+    // The bytes come in the order of what follows them. Link each to the next one.
+    let sum: u32 = 0
+    for i in 0u64..256u64 {
+        let n = counts[i]
+        counts[i] = sum
+        sum += n
+    }
+    for i in 0..len {
+        let v = (links[i] & 0xff).to_u64()
+        let to = counts[v].to_u64()
+        counts[v] += 1
+        links[to] |= i.to_u32() << 8
+    }
+    let next = (links[origin] >> 8).to_u64()
+    let last: u32 = 256
+    let same: u64 = 0
+    for _ in 0..len {
+        let link = links[next]
+        next = (link >> 8).to_u64()
+        let v = link & 0xff
+        if same == 4 {
+            for _ in 0..v { out.push(last.to_u8()) }
+            same = 0
+            last = 256
+            continue
+        }
+        same = if v == last { same + 1 } else { 1 }
+        last = v
+        out.push(v.to_u8())
+    }
+    same < 4
+}
+
+priv fn hex6(n: u64) -> str {
+    let digits = b"0123456789abcdef"
+    let out: Vec<u8> = []
+    for i in 0u64..6u64 { out.push(digits[n >> (20 - 4 * i) & 15]) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// CRC-32 with the bits the other way around.
+fn checksum(text: [u8]) -> u32 {
+    let table: [u32; 256] = [0; 256]
+    for i in 0u64..256u64 {
+        let v = i.to_u32() << 24
+        for _ in 0u64..8u64 { v = if v & 0x8000_0000 != 0 { v << 1 ^ 0x04c1_1db7 } else { v << 1 } }
+        table[i] = v
+    }
+    let sum: u32 = 0xffff_ffff
+    for b in text { sum = sum << 8 ^ table[(sum >> 24 ^ b.to_u32()).to_u64()] }
+    sum ^ 0xffff_ffff
+}

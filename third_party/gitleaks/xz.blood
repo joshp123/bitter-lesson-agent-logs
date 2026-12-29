@@ -1,0 +1,438 @@
+/// Unpacks xz. What a broken file still gives, and what is said about it, is the same as with
+/// `therootcompany/xz`.
+namespace gitleaks
+
+/// How much is read at once, and how many bytes one step of LZMA may need.
+const XZ_INPUT: u64 = 8192
+priv const MOST_NEEDED: u64 = 21
+priv const XZ_MAX_REACH: u64 = 1 << 26
+
+priv struct Unxz {
+    at: u64
+    /// Where the reads end, and which one is next.
+    edges: Vec<u64>
+    next: u64
+    edge: u64
+    /// How much was unpacked when all before `edge` was read.
+    known: u64
+    /// Whether the input ended too early, and whether nothing is unpacked yet. What is wrong with the
+    /// first read before that means that the file can't be opened.
+    short: bool
+    closed: bool
+    seen: u64
+    fault: str
+    out: Vec<u8>
+    /// Up to here the output was handed out, when that isn't all of it.
+    sure: u64
+    holders: Vec<Filter>
+    start: u64
+    raw: Vec<u8>
+    raw_from: u64
+    kind: u8
+    /// The sizes of the blocks so far.
+    blocks: Vec<(u64, u64)>
+}
+
+/// `edges` tells where the reads of the input end.
+fn unxz(all: [u8], move edges: Vec<u64>, source: End) -> Option<Stream> {
+    let input = all
+    let n = edges.len()
+    let last: u64 = if n < 2 { 0 } else { edges[n - 2] }
+    // The original throws away what comes along with a mistake.
+    if n > 0 && source.late && !source.fault.is_empty() && input.len() - last < XZ_INPUT {
+        input = input[0..last]
+        edges.truncate(n - 1)
+    }
+    let x = Unxz { at: 0, edges, next: 0, edge: 0, known: 0, short: false, closed: true, seen: 0, fault: source.fault.clone(), out: [], sure: std.u64.MAX, holders: [], start: 0, raw: [], raw_from: 0, kind: 0, blocks: [] }
+    try { x.head(input)? } catch { Broken { .. } => return .None }
+    let wrong = try {
+        while true {
+            x.stream(input)?
+            x.closed = false
+            let from = x.at
+            while x.at < input.len() && input[x.at] == 0 { x.at += 1 }
+            if x.at == input.len() && !x.fault.is_empty() { fail x.ended() }
+            if (x.at - from) % 4 != 0 { fail unxz_error("data is corrupt") }
+            // When the end comes with the last read, the original drops the streams that start in it.
+            let n = x.edges.len()
+            if x.at == input.len() || (source.late && x.fault.is_empty() && (n < 2 || x.at >= x.edges[n - 2])) { break }
+            x.head(input)?
+        }
+        ""
+    } catch { Broken { reason } => reason }
+    if !wrong.is_empty() && x.closed && !x.short {
+        let first: u64 = 0
+        for e in x.edges {
+            first = e
+            if e >= 12 { break }
+        }
+        if std.num.max(x.at, x.seen) <= first { return .None }
+    }
+    // It reads on after a mistake of what it reads from.
+    let again = if x.short && !source.fault.is_empty() { source.again.clone() } else { "" }
+    let Unxz { out, sure, holders, start, raw, raw_from, .. } = move x
+    .Some(Stream { text: out, cuts: [], end: End { fault: wrong, again, late: true, if_short: true, sure, holders, start, raw, raw_from } })
+}
+
+priv fn unxz_error(what: str) -> Broken { Broken { reason: "xz: $what" } }
+
+priv fn Unxz.ended(mut x: Unxz) -> Broken {
+    x.short = true
+    if x.fault.is_empty() { unxz_error("data is truncated or corrupt") } else { Broken { reason: x.fault.clone() } }
+}
+
+/// Note that all up to `at` was read, when the last byte before it gave the last byte of the output.
+priv fn Unxz.pass(mut x: Unxz, at: u64, len: u64) {
+    while x.edge < at || (x.next == 0 && x.edges.len() > 0) {
+        x.known = x.out.len() - std.num.min(at - x.edge, len)
+        x.edge = x.edges[x.next]
+        x.next += 1
+    }
+}
+
+priv fn Unxz.take(mut x: Unxz, input: [u8], n: u64) -> u64 fails { Broken } {
+    if input.len() - x.at < n { fail x.ended() }
+    x.at += n
+    x.seen = std.num.max(x.seen, x.at)
+    x.at - n
+}
+
+/// Read the start of a stream.
+priv fn Unxz.head(mut x: Unxz, input: [u8]) fails { Broken } {
+    let at = x.take(input, 12)?
+    if input[at..at + 6] != b"\xfd7zXZ\0" { fail unxz_error("file format not recognized") }
+    if std.hash.crc32(input[at + 6..at + 8]) != std.bytes.load_u32_le(input, at + 8) { fail unxz_error("data is corrupt") }
+    x.kind = input[at + 7]
+    if input[at + 6] != 0 || x.kind > 15 { fail unxz_error("compression options not supported") }
+    if x.kind != 0 && x.kind != 1 && x.kind != 4 && x.kind != 10 { fail unxz_error("integrity check type not supported") }
+    x.blocks = []
+}
+
+/// Read the rest of a stream.
+priv fn Unxz.stream(mut x: Unxz, input: [u8]) fails { Broken } {
+    let index = x.at
+    while true {
+        index = x.take(input, 1)?
+        if input[index] == 0 { break }
+        x.at = index
+        x.block(input)?
+    }
+    let wrong = false
+    if x.number(input, input.len())? != x.blocks.len() { fail unxz_error("data is corrupt") }
+    for i in 0..x.blocks.len() {
+        let packed = x.number(input, input.len())?
+        let size = x.number(input, input.len())?
+        if (packed, size) != x.blocks[i] { wrong = true }
+    }
+    x.zeros(input, index)?
+    if wrong { fail unxz_error("data is corrupt") }
+    let size = x.at - index
+    let sum = std.hash.crc32(input[index..x.at])
+    x.check(input, [(sum & 255).to_u8(), (sum >> 8 & 255).to_u8(), (sum >> 16 & 255).to_u8(), (sum >> 24).to_u8()])?
+    let foot = x.take(input, 12)?
+    if input[foot + 10..foot + 12] != b"YZ" || std.hash.crc32(input[foot + 4..foot + 10]) != std.bytes.load_u32_le(input, foot)
+        || size / 4 != std.bytes.load_u32_le(input, foot + 4).to_u64() || input[foot + 8] != 0 || input[foot + 9] != x.kind { fail unxz_error("data is corrupt") }
+}
+
+/// Skip the zeros that fill up what starts at `from`.
+priv fn Unxz.zeros(mut x: Unxz, input: [u8], from: u64) fails { Broken } {
+    while (x.at - from) % 4 != 0 { if input[x.take(input, 1)?] != 0 { fail unxz_error("data is corrupt") } }
+}
+
+priv fn Unxz.check(mut x: Unxz, input: [u8], sum: [u8]) fails { Broken } {
+    for b in sum { if input[x.take(input, 1)?] != b { fail unxz_error("data is corrupt") } }
+}
+
+priv fn Unxz.number(mut x: Unxz, input: [u8], end: u64) -> u64 fails { Broken } {
+    let v: u64 = 0
+    for i in 0u64..9u64 {
+        if x.at >= end { fail x.ended() }
+        let b = input[x.at]
+        x.at += 1
+        v |= (b & 127).to_u64() << (7 * i)
+        if b < 128 {
+            if b == 0 && i > 0 { break }
+            return v
+        }
+    }
+    fail unxz_error("data is corrupt")
+}
+
+priv fn Unxz.block(mut x: Unxz, input: [u8]) fails { Broken } {
+    let head = 4 * (input[x.at].to_u64() + 1)
+    let from = x.take(input, head)?
+    let after = x.at
+    let end = after - 4
+    if std.hash.crc32(input[from..end]) != std.bytes.load_u32_le(input, end) { fail unxz_error("data is corrupt") }
+    let flags = input[from + 1]
+    if flags & 0x3c != 0 { fail unxz_error("compression options not supported") }
+    x.at = from + 2
+    let packed = std.u64.MAX
+    let size = std.u64.MAX
+    // In here a number can't be cut short, only wrong.
+    try {
+        if flags & 0x40 != 0 {
+            packed = x.number(input, end)?
+            if packed == 0 || packed >= (1 << 63) - 8 { fail unxz_error("") }
+        }
+        if flags & 0x80 != 0 { size = x.number(input, end)? }
+    } catch { Broken { .. } => fail unxz_error("data is corrupt") }
+    // Each filter has a kind and a number: a distance or an address.
+    let filters: Vec<(u8, u32)> = []
+    for _ in 0..flags & 3 {
+        if end - x.at < 2 { fail unxz_error("data is corrupt") }
+        let kind = input[x.at]
+        let len = input[x.at + 1]
+        x.at += 2
+        if kind == 3 {
+            if len != 1 { fail unxz_error("compression options not supported") }
+            if x.at == end { fail unxz_error("data is corrupt") }
+            filters.push((kind, input[x.at].to_u32() + 1))
+            x.at += 1
+        } else if kind >= 4 && kind <= 9 {
+            if len != 0 && len != 4 { fail unxz_error("compression options not supported") }
+            if len == 4 && end - x.at < 4 { fail unxz_error("data is corrupt") }
+            filters.push((kind, if len == 4 { std.bytes.load_u32_le(input, x.at) } else { 0 }))
+            x.at += len.to_u64()
+        } else { fail unxz_error("compression options not supported") }
+    }
+    if end - x.at < 2 { fail unxz_error("data is corrupt") }
+    if input[x.at] != 0x21 || input[x.at + 1] != 1 { fail unxz_error("compression options not supported") }
+    if end - x.at < 3 { fail unxz_error("data is corrupt") }
+    let bits = input[x.at + 2].to_u64()
+    if bits > 40 { fail unxz_error("compression options not supported") }
+    let reach = if bits == 40 { 0xffff_ffffu64 } else { (2 | bits & 1) << (bits / 2 + 11) }
+    if reach > XZ_MAX_REACH { fail unxz_error("LZMA2 dictionary size exceeds max") }
+    for (kind, n) in filters { if jumps(kind) is .Some(f) && n % f.step() != 0 { fail unxz_error("compression options not supported") } }
+    for i in x.at + 3..end { if input[i] != 0 { fail unxz_error("compression options not supported") } }
+
+    x.at = after
+    let start = x.out.len()
+    let wrong: Option<Broken> = try {
+        x.unpack(input, reach)?
+        .None
+    } catch { Broken { reason } => .Some(Broken { reason }) }
+    // A read that goes wrong gives what it has without turning it back, and one that ends too early
+    // keeps what it can't turn back yet.
+    if !(wrong is .None) && !x.short {
+        x.start = start
+        for (kind, _) in filters { if jumps(kind) is .Some(f) { x.holders.push(f) } }
+        x.raw_from = std.num.max(x.known, start)
+        if !x.holders.is_empty() && x.sure > x.raw_from && x.raw_from < x.out.len() {
+            let raw = x.out.clone()
+            let _ = turn_back(mut raw, filters, start, x.raw_from, true)
+            x.raw = raw[x.raw_from..raw.len()].to_vec()
+        }
+    }
+    let good = turn_back(mut x.out, filters, start, x.out.len(), !(wrong is .None))
+    if x.short { x.out.truncate(good) }
+    let used = x.at - after
+    let given = x.out.len() - start
+    if used > packed || given > size { fail unxz_error("data is corrupt") }
+    if wrong is .Some(Broken { reason }) { fail Broken { reason: reason.clone() } }
+    if (packed < std.u64.MAX && used != packed) || (size < std.u64.MAX && given != size) { fail unxz_error("data is corrupt") }
+    x.zeros(input, after)?
+    match x.kind {
+        1 => {
+            let sum = std.hash.crc32(x.out[start..x.out.len()])
+            x.check(input, [(sum & 255).to_u8(), (sum >> 8 & 255).to_u8(), (sum >> 16 & 255).to_u8(), (sum >> 24).to_u8()])?
+        },
+        4 => {
+            let sum = crc64(x.out[start..x.out.len()])
+            let bytes: [u8; 8] = [0; 8]
+            for i in 0u64..8u64 { bytes[i] = (sum >> (8 * i) & 255).to_u8() }
+            x.check(input, bytes)?
+        },
+        10 => x.check(input, std.crypto.sha256(x.out[start..x.out.len()]))?,
+        _ => {},
+    }
+    let check: u64 = if x.kind == 0 { 0 } else if x.kind == 1 { 4 } else if x.kind == 4 { 8 } else { 32 }
+    x.blocks.push((head + used + check, given))
+}
+
+/// Undo the filters from `start` to `end`. Returns how far that went, if what comes next is missing.
+priv fn turn_back(mut out: Vec<u8>, filters: Vec<(u8, u32)>, start: u64, end: u64, missing: bool) -> u64 {
+    let good = end
+    let i = filters.len()
+    while i > 0 {
+        i -= 1
+        let (kind, n) = filters[i]
+        if jumps(kind) is .Some(f) {
+            let done = unfilter(f, mut out, start, good, n)
+            if missing { good = done }
+        } else { undelta(mut out, start, n.to_u64()) }
+    }
+    good
+}
+
+/// How many bytes the filters have ready after a read that ended at `at`, where `text` starts at
+/// `base` in the whole.
+fn End.ready(e: End, text: [u8], at: u64, base: u64) -> u64 {
+    if base + at <= e.start { return 0 }
+    let to = at
+    for f in e.holders {
+        let done = base + to - e.start
+        let i = std.num.min(to, text.len())
+        let rest = match f {
+            .X86 => {
+                let n = std.num.min(done, 4)
+                for k in 5u64..9 { if e.back(text, i, k) & 0xfe == 0xe8 && (e.back(text, i, k - 4) == 0 || e.back(text, i, k - 4) == 255) { n = k - 5 } }
+                n
+            },
+            .Thumb => if done < 4 { done } else if done % 2 == 0 && e.back(text, i, 3) & 0xf8 == 0xf0 && e.back(text, i, 1) & 0xf8 == 0xf8 { 0 } else { 2 + done % 2 },
+            .Itanium => done % 16,
+            _ => done % 4,
+        }
+        if rest > 0 { to += 16 - rest }
+    }
+    to - at
+}
+
+/// The byte that many places before `at`, or 0.
+priv fn End.back(e: End, text: [u8], at: u64, places: u64) -> u8 {
+    if places <= at { return text[at - places] }
+    let n = e.before.len() + at
+    if places <= n { e.before[n - places] } else { 0 }
+}
+
+priv fn jumps(kind: u8) -> Option<Filter> {
+    match kind { 4 => .Some(.X86), 5 => .Some(.PowerPc), 6 => .Some(.Itanium), 7 => .Some(.Arm), 8 => .Some(.Thumb), 9 => .Some(.Sparc), _ => .None }
+}
+
+/// Unpack the LZMA2 of a block.
+priv fn Unxz.unpack(mut x: Unxz, input: [u8], reach: u64) fails { Broken } {
+    let l = Lzma.new(93, x.out.len()) ?? return
+    l.reach = reach
+    let fresh = true
+    let bare = true
+    while true {
+        let kind = input[x.take(input, 1)?].to_u64()
+        if kind == 0 { return }
+        if kind == 1 || kind >= 0xe0 {
+            fresh = false
+            bare = true
+            l.base = x.out.len()
+        } else if fresh { fail unxz_error("data is corrupt") }
+        if kind < 0x80 {
+            if kind > 2 { fail unxz_error("data is corrupt") }
+            let len = std.bytes.load_u16_be(input, x.take(input, 2)?).to_u64() + 1
+            let n = std.num.min(len, input.len() - x.at)
+            x.out.push_bytes(input[x.at..x.at + n])
+            x.at += n
+            x.closed = false
+            x.pass(x.at, n)
+            if n < len { fail x.ended() }
+            continue
+        }
+        if kind < 0xc0 && bare { fail unxz_error("data is corrupt") }
+        if kind >= 0xa0 && kind < 0xc0 { l.reset() }
+        let sizes = x.take(input, 4)?
+        let size = ((kind & 31) << 16 | std.bytes.load_u16_be(input, sizes).to_u64()) + 1
+        let packed = std.bytes.load_u16_be(input, sizes + 2).to_u64() + 1
+        if kind >= 0xc0 {
+            bare = false
+            let p = input[x.take(input, 1)?]
+            if p > 224 || p % 9 + p / 9 % 5 > 4 || !l.setup(p) { fail unxz_error("data is corrupt") }
+        }
+        if packed < 5 { fail unxz_error("data is corrupt") }
+        l.range = 0xffff_ffff
+        l.code = std.bytes.load_u32_be(input, x.take(input, 5)? + 1)
+        l.at = x.at
+        x.chunk(input, mut l, x.at + packed - 5, x.out.len() + size)?
+    }
+}
+
+/// Unpack a chunk of LZMA that ends at `stop` and fills the output up to `limit`. The original hands
+/// out what it has whenever a read ends or its buffer is full, so what is lost when a chunk is
+/// broken depends on that.
+priv fn Unxz.chunk(mut x: Unxz, input: [u8], mut l: Lzma, stop: u64, limit: u64) fails { Broken } {
+    let sure = x.out.len()
+    // How much of the input was taken, which may be more than was used.
+    let fed = l.at
+    x.closed = false
+    x.pass(fed, 0)
+    let good = true
+    while true {
+        let done = false
+        if fed > l.at || l.at == stop {
+            let end = std.num.min(std.num.min(l.at + 2 * MOST_NEEDED, stop), x.edge)
+            if end < stop && end - l.at < MOST_NEEDED {
+                fed = end
+                done = true
+            } else {
+                good = l.advance(input, if end == stop { end } else { end - MOST_NEEDED }, limit, mut sure, mut x.out) && l.at <= end
+                if good && l.at < fed { done = true } else { fed = l.at }
+            }
+        }
+        if good && !done {
+            if x.edge - fed >= MOST_NEEDED {
+                good = l.advance(input, if x.edge - fed >= stop - l.at + MOST_NEEDED { stop } else { x.edge - MOST_NEEDED }, limit, mut sure, mut x.out) && l.at <= stop
+                fed = l.at
+            }
+            if good && x.edge - fed < MOST_NEEDED { fed = std.num.min(x.edge, stop) }
+        }
+        if !good {
+            x.sure = sure
+            fail unxz_error("data is corrupt")
+        }
+        sure = x.out.len()
+        if x.out.len() >= limit {
+            x.at = l.at
+            // A copy that goes on after the chunk leaves its mark in the length.
+            let over = x.out.len() > limit
+            x.out.truncate(limit)
+            if over || l.at != stop || l.code != 0 { fail unxz_error("data is corrupt") }
+            return
+        }
+        if fed == x.edge && fed < stop {
+            if x.next == x.edges.len() {
+                x.at = input.len()
+                fail x.ended()
+            }
+            x.edge = x.edges[x.next]
+            x.next += 1
+            x.known = x.out.len()
+        }
+    }
+}
+
+/// Unpack while no more than `most` bytes are used. Tells whether all is well.
+priv fn Lzma.advance(mut l: Lzma, input: [u8], most: u64, limit: u64, mut sure: u64, mut out: Vec<u8>) -> bool {
+    while out.len() < limit && l.at <= most {
+        if !(l.step(input, std.u64.MAX, mut out) is .Full) { return false }
+        let full = l.base + (out.len() - l.base) / l.reach * l.reach
+        if full > sure && full < limit { sure = full }
+    }
+    let _ = l.settle(input)
+    true
+}
+
+/// Tables for the sum of eight bytes at once. Table `n` moves a byte through `n` more zero bytes.
+priv const CRC64: [u64; 2048] = crc64_tables()
+
+priv fn crc64_tables() -> [u64; 2048] {
+    let out: [u64; 2048] = [0; 2048]
+    for i in 0u64..256u64 {
+        let c = i
+        for _ in 0..8 { c = if c & 1 != 0 { c >> 1 ^ 0xc96c_5795_d787_0f42 } else { c >> 1 } }
+        out[i] = c
+    }
+    for i in 256u64..2048u64 { out[i] = out[i - 256] >> 8 ^ out[out[i - 256] & 255] }
+    out
+}
+
+priv fn crc64(b: [u8]) -> u64 {
+    let c = std.u64.MAX
+    let i: u64 = 0
+    while i + 8 <= b.len() {
+        c ^= std.bytes.load_u64_le(b, i)
+        c = CRC64[1792 + (c & 255)] ^ CRC64[1536 + (c >> 8 & 255)] ^ CRC64[1280 + (c >> 16 & 255)] ^ CRC64[1024 + (c >> 24 & 255)]
+            ^ CRC64[768 + (c >> 32 & 255)] ^ CRC64[512 + (c >> 40 & 255)] ^ CRC64[256 + (c >> 48 & 255)] ^ CRC64[c >> 56]
+        i += 8
+    }
+    while i < b.len() {
+        c = c >> 8 ^ CRC64[(c ^ b[i].to_u64()) & 255]
+        i += 1
+    }
+    ~c
+}

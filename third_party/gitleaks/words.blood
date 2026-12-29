@@ -1,0 +1,111 @@
+/// Finds all keywords of all rules in one pass.
+namespace gitleaks
+
+/// Looks up four letters at every place in a text, and goes through the words that start like that.
+struct Words {
+    /// For three letters of this hash, one bit for each kind of letter that a word can go on with.
+    gate: [u8; 32768]
+    classes: Vec<u8>
+    /// `next[(state << shift) + class]`, or 0 when no word goes on like that.
+    next: Vec<u32>
+    shift: u32
+    /// For every state the words that end there, as a place in `lists`, which starts with an empty one.
+    ends: Vec<u32>
+    lists: Vec<Vec<u32>>
+}
+
+priv const GATE_BITS: u32 = 15
+
+/// Where the first three of four letters are in the gate. Each must have the bit set that makes a letter lowercase.
+@inline(always) @overflow(wrap)
+priv fn gate_slot(letters: u32) -> u64 { (letters * 0x9e37_7900 >> (32 - GATE_BITS)).to_u64() }
+
+/// 1 when some word may start with the four letters from byte `at` of `letters`.
+@inline(always)
+priv fn passes_gate(gate: [u8; 32768], letters: u64, at: u64) -> u64 {
+    gate[gate_slot((letters >> (8 * at) & 0xffff_ffff).to_u32())].to_u64() >> (letters >> (8 * at + 24) & 7)
+}
+
+/// `list` must be lowercase.
+fn Words.new(list: Vec<str>) -> Words {
+    let classes: Vec<u8> = Vec.filled(256, 0u8)
+    let width: u64 = 1
+    for word in list {
+        for b in std.bytes.of_str(word) {
+            if classes[b.to_u64()] == 0 {
+                classes[b.to_u64()] = width.to_u8()
+                width += 1
+            }
+        }
+    }
+    for b in 65..91u64 { classes[b] = classes[b + 32] }
+    let shift: u32 = 0
+    while (1u64 << shift.to_u64()) < width { shift += 1 }
+    let row = 1u64 << shift.to_u64()
+
+    let w = Words { gate: [0u8; 32768], classes, next: Vec.filled(row, 0u32), shift, ends: [0], lists: [[]] }
+    for number in 0..list.len() {
+        let word = std.bytes.of_str(list[number])
+        let s: u64 = 0
+        for b in word {
+            let slot = s * row + w.classes[b.to_u64()].to_u64()
+            if w.next[slot] == 0 {
+                w.next[slot] = w.ends.len().to_u32()
+                w.ends.push(0)
+                for _ in 0..row { w.next.push(0) }
+            }
+            s = w.next[slot].to_u64()
+        }
+        if w.ends[s] == 0 {
+            w.ends[s] = w.lists.len().to_u32()
+            w.lists.push([])
+        }
+        w.lists[w.ends[s].to_u64()].push(number.to_u32())
+        w.open_gate(word, 0, 0)
+    }
+    w
+}
+
+/// Let everything through that starts with the first three bytes of `word`.
+priv fn Words.open_gate(mut w: Words, word: [u8], at: u64, letters: u32) {
+    if at == 3 {
+        let slot = gate_slot(letters | 0x2020_2020)
+        w.gate[slot] = w.gate[slot] | if word.len() > 3 { 1u8 << (word[3] & 7) } else { 255u8 }
+        return
+    }
+    let shift = (8 * at).to_u32()
+    if at < word.len() { w.open_gate(word, at + 1, letters | word[at].to_u32() << shift) } else {
+        for b in 0..256u32 { w.open_gate(word, at + 1, letters | b << shift) }
+    }
+}
+
+/// Add every word in `text` to `out`, as its number and where it starts, in the order of the places.
+fn Words.find(w: Words, text: [u8], mut out: Vec<(u32, u32)>) {
+    let at: u64 = 0
+    while at + 8 <= text.len() {
+        // The same for a letter in any case.
+        let letters = std.bytes.load_u64_le(text, at) | 0x2020_2020_2020_2020
+        let some = passes_gate(w.gate, letters, 0) | passes_gate(w.gate, letters, 1) | passes_gate(w.gate, letters, 2)
+            | passes_gate(w.gate, letters, 3) | passes_gate(w.gate, letters, 4)
+        if some & 1 != 0 { for i in 0u64..5u64 { if passes_gate(w.gate, letters, i) & 1 != 0 { w.follow(text, at + i, mut out) } } }
+        at += 5
+    }
+    while at < text.len() {
+        w.follow(text, at, mut out)
+        at += 1
+    }
+}
+
+/// Add the words that start at `at`.
+@inline(never)
+priv fn Words.follow(w: Words, text: [u8], at: u64, mut out: Vec<(u32, u32)>) {
+    let s: u64 = 0
+    let i = at
+    while true {
+        if w.ends[s] != 0 { for word in w.lists[w.ends[s].to_u64()] { out.push((word, at.to_u32())) } }
+        if i == text.len() { return }
+        s = w.next[(s << w.shift.to_u64()) + w.classes[text[i].to_u64()].to_u64()].to_u64()
+        if s == 0 { return }
+        i += 1
+    }
+}

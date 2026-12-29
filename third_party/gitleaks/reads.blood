@@ -1,0 +1,105 @@
+/// How much is read at once by what unpacks a compressed file. That matters for what holds the file,
+/// as it may have read ahead when the next file starts.
+namespace gitleaks
+
+/// How large the reads are. Nothing for what reads just what it needs.
+fn Squeeze.step(kind: Squeeze) -> Option<u64> {
+    match kind {
+        .Zstd | .Lz4 | .Snappy | .MinLz => .None,
+        .Xz => .Some(XZ_INPUT),
+        .Brotli => .Some(BROTLI_INPUT),
+        _ => .Some(READ_AHEAD),
+    }
+}
+
+/// Read a whole file, which starts at `base`, to unpack it.
+fn Flow.feed(mut f: Flow, kind: Squeeze, text: [u8], base: u64) {
+    if kind.step() is .Some(step) {
+        f.go_to(base + text.len(), step)
+        return
+    }
+    let p = Parts { text, base, at: 0 }
+    match kind {
+        .Zstd => p.zstd(mut f),
+        .Lz4 => p.lz4(mut f),
+        _ => p.chunks(mut f),
+    }
+}
+
+priv struct Parts {
+    text: [u8]
+    base: u64
+    at: u64
+}
+
+/// Read a part and tell whether all of it was there.
+priv fn Parts.take(mut p: Parts, mut f: Flow, n: u64) -> bool {
+    let end = std.num.min(p.at.saturating_add(n), p.text.len())
+    f.go_to(p.base + end, n)
+    let whole = end - p.at == n
+    p.at = end
+    whole
+}
+
+/// Read a number of 4 bytes.
+priv fn Parts.word(mut p: Parts, mut f: Flow) -> Option<u32> {
+    if p.take(mut f, 4) { .Some(std.bytes.load_u32_le(p.text, p.at - 4)) } else { .None }
+}
+
+/// Snappy, S2 and MinLZ.
+priv fn Parts.chunks(mut p: Parts, mut f: Flow) {
+    while p.word(mut f) is .Some(head) {
+        let len = (head >> 8).to_u64()
+        // What isn't packed goes to its place without a detour.
+        let sum: u64 = if head & 255 == 1 { std.num.min(len, 4) } else { 0 }
+        if !p.take(mut f, sum) || !p.take(mut f, len - sum) { return }
+    }
+}
+
+priv fn Parts.lz4(mut p: Parts, mut f: Flow) {
+    let magic = p.word(mut f) ?? return
+    while magic >> 8 == 0x18_4d2a {
+        let len = p.word(mut f) ?? return
+        f.go_to(p.base + std.num.min(p.at + len.to_u64(), p.text.len()), SKIP_SIZE)
+        p.at = std.num.min(p.at + len.to_u64(), p.text.len())
+        magic = p.word(mut f) ?? return
+    }
+    let old = magic == 0x184c_2102
+    let flags: u8 = 0
+    if !old {
+        if !p.take(mut f, 3) { return }
+        flags = p.text[p.at - 3]
+        if flags & 8 != 0 && !p.take(mut f, 8) { return }
+    }
+    while p.word(mut f) is .Some(len) {
+        if old && len == magic { continue }
+        if !old && len == 0 { break }
+        if !p.take(mut f, (len & 0x7fff_ffff).to_u64()) || (flags & 16 != 0 && !p.take(mut f, 4)) { return }
+    }
+    if flags & 4 != 0 { let _ = p.take(mut f, 4) }
+}
+
+priv fn Parts.zstd(mut p: Parts, mut f: Flow) {
+    while p.take(mut f, 1) && p.take(mut f, 3) {
+        if p.text[p.at - 4] & 0xf0 == 0x50 && p.text[p.at - 3] == 0x2a {
+            let len = p.word(mut f) ?? return
+            f.go_to(p.base + std.num.min(p.at + len.to_u64(), p.text.len()), SKIP_SIZE)
+            p.at = std.num.min(p.at + len.to_u64(), p.text.len())
+            continue
+        }
+        if !p.take(mut f, 1) { return }
+        let flags = p.text[p.at - 1]
+        let single = flags & 0x20 != 0
+        if !single && !p.take(mut f, 1) { return }
+        let name: u64 = match flags & 3 { 0 => 0, 1 => 1, 2 => 2, _ => 4 }
+        let size: u64 = match flags >> 6 { 0 => if single { 1 } else { 0 }, 1 => 2, 2 => 4, _ => 8 }
+        if !p.take(mut f, name) || !p.take(mut f, size) { return }
+        while true {
+            if !p.take(mut f, 3) { return }
+            let head = std.bytes.load_u24_le(p.text, p.at - 3)
+            if !p.take(mut f, if head >> 1 & 3 == 1 { 1 } else { (head >> 3).to_u64() }) { return }
+            if head & 1 != 0 { break }
+        }
+        if flags & 4 != 0 && !p.take(mut f, 4) { return }
+    }
+}

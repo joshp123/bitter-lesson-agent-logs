@@ -1,0 +1,183 @@
+/// Reads zip archives like `klauspost/compress/zip`.
+namespace gitleaks
+
+/// Something in a zip archive, as its directory tells.
+struct ZipEntry {
+    name: Vec<u8>
+    folder: bool
+    method: u16
+    /// Whether the sum and the sizes come after the text.
+    follows: bool
+    sum: u32
+    packed: u64
+    size: u64
+    /// Where its own header is.
+    at: u64
+}
+
+/// Everything in the archive. Nothing if it is broken.
+fn read_zip(text: [u8]) -> Option<Vec<ZipEntry>> {
+    let (at, base, count) = zip_directory(text)?
+    let out: Vec<ZipEntry> = []
+    let clean = false
+    while true {
+        match zip_entry(text, mut at) {
+            .Entry { entry } => {
+                let entry = move entry
+                entry.at = add_wrapping(entry.at, base)
+                out.push(move entry)
+            },
+            .Done => {
+                clean = true
+                break
+            },
+            .Broken => break,
+        }
+    }
+    // Reading right up to the end of the file is an error even when all is there.
+    if clean || out.len() & 0xffff != count & 0xffff { return .None }
+    .Some(out)
+}
+
+@overflow(wrap)
+priv fn add_wrapping(a: u64, b: u64) -> u64 { a + b }
+
+/// Where the directory starts, what to add to the places it tells, and how many entries it has.
+@overflow(wrap)
+priv fn zip_directory(text: [u8]) -> Option<(u64, u64, u64)> {
+    let size = text.len()
+    let end = size
+    for look in [1024u64, 65 * 1024] {
+        let len = std.num.min(look, size)
+        if len >= 22 {
+            let i = size - 22
+            while true {
+                if std.bytes.load_u32_le(text, i) == 0x0605_4b50 {
+                    // A comment that is cut off ends this search.
+                    if i + 22 + std.bytes.load_u16_le(text, i + 20).to_u64() <= size { end = i }
+                    break
+                }
+                if i == size - len { break }
+                i -= 1
+            }
+        }
+        if end < size { break }
+        if len == size { return .None }
+    }
+    if end == size { return .None }
+    let count = std.bytes.load_u16_le(text, end + 10).to_u64()
+    let len = std.bytes.load_u32_le(text, end + 12).to_u64()
+    let from = std.bytes.load_u32_le(text, end + 16).to_u64()
+    if count == 0xffff || len == 0xffff || from == 0xffff_ffff {
+        if end >= 20 && std.bytes.load_u32_le(text, end - 20) == 0x0706_4b50 && std.bytes.load_u32_le(text, end - 16) == 0 && std.bytes.load_u32_le(text, end - 4) == 1 {
+            end = std.bytes.load_u64_le(text, end - 12)
+            if end > size || size - end < 56 || std.bytes.load_u32_le(text, end) != 0x0606_4b50 { return .None }
+            count = std.bytes.load_u64_le(text, end + 32)
+            len = std.bytes.load_u64_le(text, end + 40)
+            from = std.bytes.load_u64_le(text, end + 48)
+        }
+    }
+    if len >> 63 != 0 || from >> 63 != 0 { return .None }
+    // Something may be in front of the archive.
+    let base = end - len - from
+    let at = base + from
+    if at >> 63 != 0 || at >= size { return .None }
+    if base != 0 && base >> 63 == 0 {
+        let probe = from
+        if probe < size && zip_entry(text, mut probe) is .Entry { .. } {
+            base = 0
+            at = from
+        }
+    }
+    .Some((at, base, count))
+}
+
+priv enum ZipStep { Entry { entry: ZipEntry }, Done, Broken }
+
+/// Read an entry of the directory. `Done` when nothing is left.
+priv fn zip_entry(text: [u8], mut at: u64) -> ZipStep {
+    let left = text.len() - at
+    if left == 0 { return .Done }
+    if left < 46 || std.bytes.load_u32_le(text, at) != 0x0201_4b50 { return .Broken }
+    let b: [u8] = text[at..text.len()]
+    let name = std.bytes.load_u16_le(b, 28).to_u64()
+    let extra = std.bytes.load_u16_le(b, 30).to_u64()
+    let more = name + extra + std.bytes.load_u16_le(b, 32).to_u64()
+    if left - 46 < more { return if left == 46 { .Done } else { .Broken } }
+    at += 46 + more
+    let e = ZipEntry {
+        name: b[46..46 + name].to_vec(), folder: false, method: std.bytes.load_u16_le(b, 10), follows: std.bytes.load_u16_le(b, 8) & 8 != 0, sum: std.bytes.load_u32_le(b, 16),
+        packed: std.bytes.load_u32_le(b, 20).to_u64(), size: std.bytes.load_u32_le(b, 24).to_u64(), at: std.bytes.load_u32_le(b, 42).to_u64(),
+    }
+    let maker = b[5]
+    let rights = std.bytes.load_u32_le(b, 38)
+    if maker == 3 || maker == 19 { e.folder = rights >> 28 == 4 } else if maker == 0 || maker == 11 || maker == 14 { e.folder = rights & 16 != 0 }
+    if name > 0 && e.name[name - 1] == '/' { e.folder = true }
+
+    // Large numbers are in an extra field.
+    let needs = [e.size == 0xffff_ffff, e.packed == 0xffff_ffff, e.at == 0xffff_ffff]
+    let i = 46 + name
+    let end = i + extra
+    while end - i >= 4 {
+        let tag = std.bytes.load_u16_le(b, i)
+        let len = std.bytes.load_u16_le(b, i + 2).to_u64()
+        i += 4
+        if end - i < len { break }
+        if tag == 1 {
+            let from = i
+            for k in 0u64..3u64 {
+                if !needs[k] { continue }
+                needs[k] = false
+                if i + len - from < 8 { return .Broken }
+                let v = std.bytes.load_u64_le(b, from)
+                from += 8
+                if k == 0 { e.size = v } else if k == 1 { e.packed = v } else { e.at = v }
+            }
+        }
+        i += len
+    }
+    if needs[1] || needs[2] { return .Broken }
+    .Entry { entry: e }
+}
+
+/// Unpack an entry. `path` is where the archive is, for messages.
+fn ZipEntry.open(e: ZipEntry, text: [u8], path: [u8]) -> Stream fails { Broken } {
+    if e.at > text.len() || text.len() - e.at < 30 { fail Broken { reason: if e.at >> 63 != 0 { "readat ${goregexp.lossy(path)}: negative offset" } else { "EOF" } } }
+    if std.bytes.load_u32_le(text, e.at) != 0x0403_4b50 { fail Broken { reason: "zip: not a valid zip file" } }
+    let from = std.num.min(e.at + 30 + std.bytes.load_u16_le(text, e.at + 26).to_u64() + std.bytes.load_u16_le(text, e.at + 28).to_u64(), text.len())
+    if e.name.len() > 0 && e.name[e.name.len() - 1] == '/' { return Stream { text: [], cuts: [], end: End { fault: if e.size != 0 { "zip: not a valid zip file" } else { "" } } } }
+    let to = from + std.num.min(e.packed, text.len() - from)
+    let input = text[from..to]
+    let s = Stream {}
+    match e.method {
+        0 => { s.text = input.to_vec() },
+        8 => {
+            let at: u64 = 0
+            inflate(input, mut at, "", mut s)
+        },
+        12 => { s = bunzip2(input, "") },
+        93 => { s = unzstd(input, "") },
+        95 => { s = unxz(input, read_ends(Flow {}, [], 0, input.len(), .None, XZ_INPUT), End {}) ?? fail Broken { reason: "xz: invalid header magic bytes" } },
+        _ => fail Broken { reason: "zip: unsupported compression algorithm" },
+    }
+    let len = s.text.len()
+    if len > e.size { s.end = End { fault: "zip: not a valid zip file", most: e.size } } else if s.end.fault.is_empty() {
+        if len < e.size {
+            s.end = End { fault: "unexpected EOF", most: if s.end.late { len - 1 } else { std.u64.MAX } }
+        } else { s.end.fault = e.check(text, to, std.hash.crc32(s.text)) }
+    }
+    s
+}
+
+/// What is wrong with the sum of an entry.
+priv fn ZipEntry.check(e: ZipEntry, text: [u8], to: u64, sum: u32) -> str {
+    if e.follows {
+        let left = std.num.min(text.len() - to, 16)
+        if left < 4 { return "unexpected EOF" }
+        let at = if std.bytes.load_u32_le(text, to) == 0x0807_4b50 { 0u64 } else { 4u64 }
+        if left - 4 < 12 - at { return "unexpected EOF" }
+        let told = if at == 0 { to + 4 } else { to }
+        if std.bytes.load_u32_le(text, told) != e.sum || sum != e.sum { return "zip: checksum error" }
+    } else if e.sum != 0 && sum != e.sum { return "zip: checksum error" }
+    ""
+}

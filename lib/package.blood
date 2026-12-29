@@ -1,0 +1,21 @@
+Package {
+    name: "bitter_logs"
+    version: "0.2.0"
+    src: "."
+    deps: [
+        Dep { name: "proto", source: .Blood }
+        Dep { name: "verify", source: .Blood }
+        Dep { name: "gitleaks", caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler], allow_ffi: true }
+    ]
+    ffi: .Some {
+        value: Ffi {
+            symbols: [
+                "bl_*",
+            ]
+            common: Link {
+                c_sources: ["native/sys.c"]
+                libs: ["zstd", "sqlite3"]
+            }
+        }
+    }
+}

@@ -1,0 +1,2135 @@
+namespace bitter_logs
+
+// Zero-polling incremental search projection primitive in pure Blood.
+//
+// Consumes committed generations from a durable Protobuf cursor (`.projection-cursor.pb`)
+// without walking any directory tree. Decodes `.jsonl` and `.jsonl.zst` (keeping canonical
+// packs byte-exact untouched), masks secrets with pure-Blood `gitleaks` (v8.30.1 rules),
+// and writes `conversation/` + `tool-output-and-context/` plain text for `rg`.
+// Unknown non-JSONL binary formats stay privately archived with projection withheld
+// (fail-closed on privacy).
+
+pub const MASKED_SECRET_TEXT: str = "[secret]"
+
+@derive(Copy, Eq, Show)
+pub struct ProjectSummary {
+    pub streams_processed: u64
+    pub batches_processed: u64
+    pub files_projected: u64
+    pub files_withheld_unknown: u64
+    pub secrets_masked: u64
+}
+
+pub struct SecretMasker {
+    priv detector: gitleaks.Detector
+}
+
+pub fn create_secret_masker() -> SecretMasker needs { std.sys.Fs } fails { Error } {
+    let logs = gitleaks.Logs.new(.Error)
+    let cfg = gitleaks.Config.default(mut logs) catch {
+        gitleaks.BadConfig { .. } => fail error(.Projection, "failed to load default gitleaks rules")
+    }
+    // Disable inline `gitleaks:allow` directives so untrusted transcript content
+    // (code snippets, prompts, tool outputs) can NEVER suppress secret masking.
+    let detector = gitleaks.Detector.new(move cfg, gitleaks.Options { ignore_gitleaks_allow: true })
+    SecretMasker { detector: detector }
+}
+
+priv fn replace_lines_masked(text: str, first: i64, last: i64) -> str {
+    let lines = text.split("\n")
+    let lo: u64 = if first < 0i64 { 0u64 } else { first.to_u64() }
+    let hi: u64 = if last < 0i64 { 0u64 } else { last.to_u64() }
+    let out: Vec<str> = []
+    for idx in 0u64..lines.len() {
+        if idx >= lo && idx <= hi {
+            out.push(MASKED_SECRET_TEXT.clone())
+        } else {
+            out.push(lines[idx].clone())
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+// Multi-pass gitleaks masking matching Go secret_masking.go semantics:
+// replaces every finding's secret/match verbatim (or whole lines when decoded from base64)
+// until gitleaks reports zero findings.
+pub fn mask_secrets(
+    masker: SecretMasker,
+    input: str,
+) -> (str, u64) {
+    let text = input.clone()
+    let masked_count: u64 = 0
+    let scanner = masker.detector.scanner(.Error)
+    for _pass in 0u64..5u64 {
+        let findings = masker.detector.detect(
+            mut scanner,
+            std.bytes.of_str(text).view_of(),
+            gitleaks.Origin {},
+            0i64,
+        )
+        if findings.is_empty() {
+            return (text, masked_count)
+        }
+        masked_count += findings.len()
+        for f in findings {
+            let sec_opt = (try std.text.from_utf8(f.secret)).ok()
+            let mat_opt = (try std.text.from_utf8(f.matched)).ok()
+            let sec_str = match sec_opt {
+                .Some(s) => s
+                .None => ""
+            }
+            let mat_str = match mat_opt {
+                .Some(s) => s
+                .None => ""
+            }
+            if !sec_str.is_empty() && text.contains(sec_str) {
+                text = text.replace(sec_str, MASKED_SECRET_TEXT)
+            } else if !mat_str.is_empty() && text.contains(mat_str) {
+                text = text.replace(mat_str, MASKED_SECRET_TEXT)
+            } else {
+                text = replace_lines_masked(text, f.start_line, f.end_line)
+            }
+        }
+    }
+    let rem = masker.detector.detect(
+        mut scanner,
+        std.bytes.of_str(text).view_of(),
+        gitleaks.Origin {},
+        0i64,
+    )
+    if !rem.is_empty() {
+        masked_count += rem.len()
+        for f in rem {
+            text = replace_lines_masked(text, f.start_line, f.end_line)
+        }
+    }
+    let final_check = masker.detector.detect(
+        mut scanner,
+        std.bytes.of_str(text).view_of(),
+        gitleaks.Origin {},
+        0i64,
+    )
+    if !final_check.is_empty() {
+        return (MASKED_SECRET_TEXT, masked_count + final_check.len())
+    }
+    (text, masked_count)
+}
+
+priv fn short_path_tag(raw: str) -> str {
+    blake3_hex(std.bytes.of_str(raw).view_of())[0..8].clone()
+}
+
+// Bounds any single path component below POSIX NAME_MAX (255B) using an ASCII-safe
+// prefix plus a deterministic 8-hex hash tag so long thread IDs or filenames never
+// fail with ENAMETOOLONG or collide.
+priv fn bound_filename_component(s: str, raw_key: str, max_len: u64) -> str {
+    if s.len() <= max_len {
+        return s.clone()
+    }
+    let keep = if max_len > 24u64 { max_len - 20u64 } else { 16u64 }
+    let raw_bytes = std.bytes.of_str(s)
+    let prefix_buf = Vec.with_capacity<u8>(keep)
+    for i in 0u64..raw_bytes.len() {
+        if prefix_buf.len() >= keep {
+            break
+        }
+        let b = raw_bytes[i]
+        if b >= 0x20u8 && b < 0x7fu8 && b != 0x2fu8 {
+            prefix_buf.push(b)
+        }
+    }
+    let pfx = match (try std.text.from_utf8(prefix_buf)).ok() {
+        .Some(t) => t
+        .None => "item"
+    }
+    let tag = short_path_tag(raw_key)
+    if s.ends_with(".jsonl.zst") {
+        "${pfx}_${tag}.jsonl.zst"
+    } else if s.ends_with(".jsonl") {
+        "${pfx}_${tag}.jsonl"
+    } else {
+        "${pfx}_${tag}"
+    }
+}
+
+// Converts a raw relative path into an `rg`-visible, secret-masked, collision-free
+// projected relative path:
+// - Ordinary segments without leading dots or secrets stay verbatim (capped <= 180B).
+// - Leading-dot DIRECTORY segments (e.g. `.system_generated`, `.claude`) drop their
+//   leading dots cleanly (`system_generated`, `claude`) so projected trees match Go
+//   `visibleRelativePath` with zero duplicates on live cutover.
+// - Leading-dot LEAF filenames (e.g. `.one.jsonl`) become `dot_<rest>_<8hex>` so
+//   `.one.jsonl` and `one.jsonl` NEVER merge into the same projected file.
+// - Any segment containing a gitleaks-detectable secret has the secret replaced with
+//   `secret` plus a hash tag so secrets NEVER leak into searchable filenames.
+priv fn safe_projected_rel_path(rel: str, masker: SecretMasker) -> (str, u64) {
+    let parts = rel.split("/")
+    let out: Vec<str> = []
+    let total_masked: u64 = 0
+    for idx in 0u64..parts.len() {
+        let p = parts[idx]
+        let is_leaf = idx + 1u64 == parts.len()
+        let had_dot = p.starts_with(".")
+        let (masked_p, mc) = mask_secrets(masker, p)
+        total_masked += mc
+        let s = if mc > 0u64 {
+            masked_p.replace(MASKED_SECRET_TEXT, "secret").replace("/", "_")
+        } else {
+            p.clone()
+        }
+        while s.starts_with(".") && s.len() > 1u64 {
+            s = s[1..s.len()].clone()
+        }
+        let deg = s.is_empty() || s == "." || s == ".."
+        if deg {
+            s = "dot"
+        }
+        if mc > 0u64 || deg || (had_dot && is_leaf) {
+            let tag = short_path_tag(p)
+            let pfx = if had_dot { "dot_" } else { "" }
+            if s.ends_with(".jsonl.zst") && s.len() > 10u64 {
+                let stem = s[0..s.len() - 10u64]
+                s = "${pfx}${stem}_${tag}.jsonl.zst"
+            } else if s.ends_with(".jsonl") && s.len() > 6u64 {
+                let stem = s[0..s.len() - 6u64]
+                s = "${pfx}${stem}_${tag}.jsonl"
+            } else {
+                s = "${pfx}${s}_${tag}"
+            }
+        }
+        s = bound_filename_component(s, p, 180u64)
+        out.push(s)
+    }
+    (std.text.join(out, "/"), total_masked)
+}
+
+priv fn format_timestamp_for_output(raw_ts: str, masker: SecretMasker) -> (str, u64) needs { Native } {
+    if raw_ts.is_empty() {
+        return ("", 0u64)
+    }
+    if format_local_rfc3339(raw_ts) is .Some(local_ts) {
+        return (local_ts, 0u64)
+    }
+    mask_secrets(masker, clean_block_text(raw_ts))
+}
+
+priv struct JsonlProjState {
+    line_no: u64
+    last_ts: str
+    last_cwd: str
+    seen_hashes: Set<str>
+    codex_awaiting: Map<str, u64>
+    unreadable_lines: Vec<u64>
+}
+
+priv fn project_one_jsonl_line(
+    raw_line: str,
+    masker: SecretMasker,
+    mut st: JsonlProjState,
+    mut conv: std.bytes.Bytes,
+    mut ctx: std.bytes.Bytes,
+) -> u64 needs { Native } {
+    st.line_no += 1
+    let line_no = st.line_no
+    let trimmed = raw_line.trim()
+    if trimmed.is_empty() {
+        return 0u64
+    }
+    let parsed = std.json.decode<std.json.Value>(trimmed) catch {
+        std.json.Bad { .. } => {
+            if st.unreadable_lines.len() < 32u64 {
+                st.unreadable_lines.push(line_no)
+            }
+            return 0u64
+        }
+    }
+    if !parsed.is_object() {
+        if st.unreadable_lines.len() < 32u64 {
+            st.unreadable_lines.push(line_no)
+        }
+        return 0u64
+    }
+    // Keep dedup state strictly O(1) RAM even on multi-GiB logs (~4 MiB cap
+    // because we store 32-char BLAKE3 prefixes instead of raw text strings).
+    if st.seen_hashes.len() > 131_072u64 {
+        st.seen_hashes = Set.new()
+    }
+    if st.codex_awaiting.len() > 32_768u64 {
+        st.codex_awaiting.clear()
+    }
+
+    let total_masked: u64 = 0
+    let ts_primary = json_field_str(parsed, "timestamp")
+    let ts_audit = if !ts_primary.is_empty() { ts_primary } else { json_field_str(parsed, "_audit_timestamp") }
+    let ts_raw = if !ts_audit.is_empty() { ts_audit } else { json_field_str(parsed, "created_at") }
+    if !ts_raw.is_empty() {
+        let (fts, mc_ts) = format_timestamp_for_output(ts_raw, masker)
+        total_masked += mc_ts
+        st.last_ts = fts
+    }
+    let last_ts = st.last_ts.clone()
+
+    let cwd_top = json_field_str(parsed, "cwd")
+    let cwd = if !cwd_top.is_empty() {
+        cwd_top
+    } else {
+        match parsed.get_view("payload") {
+            .Some(p) => json_field_str(p, "cwd")
+            .None => ""
+        }
+    }
+    if !cwd.is_empty() && cwd != st.last_cwd {
+        st.last_cwd = cwd.clone()
+        let (mcwd, mc) = mask_secrets(masker, clean_block_text(cwd))
+        total_masked += mc
+        conv.push_str("${last_ts} working-folder L${line_no}: ${mcwd}\n")
+    }
+
+    if is_compaction_record(parsed) {
+        conv.push_str("${last_ts} compaction L${line_no}: [compaction]\n")
+    }
+
+    let rec_type = json_field_str(parsed, "type")
+    let payload_type = match parsed.get_view("payload") {
+        .Some(p) => json_field_str(p, "type")
+        .None => ""
+    }
+    if is_record_type_with_no_text(rec_type) || is_record_type_with_no_text(payload_type) {
+        return total_masked
+    }
+
+    let is_replay = is_record_type_replay(rec_type)
+    let is_codex_event = is_codex_event_echo(parsed)
+    let is_codex_response_item = rec_type == "response_item"
+
+    let blocks = text_blocks_of_record(parsed)
+    for blk in blocks {
+        let segs = split_t3_quotations(blk.text)
+        for seg in segs {
+            let cleaned = clean_block_text(seg.text)
+            if cleaned.is_empty() {
+                continue
+            }
+            let role = if seg.is_quote {
+                "quoted-by-${blk.role}"
+            } else {
+                blk.role
+            }
+            let bhash = blake3_hex(std.bytes.of_str(cleaned).view_of())[0..32].clone()
+            if (is_replay || blk.is_echo) && st.seen_hashes.contains(bhash) {
+                continue
+            }
+            // A Codex response item whose progress event came first is the second copy;
+            // each event cancels one response item, so a genuinely repeated message stays twice.
+            if is_codex_response_item {
+                if st.codex_awaiting.lookup(bhash) is .Some(cnt) {
+                    if cnt > 0u64 {
+                        if cnt == 1u64 {
+                            let _ = st.codex_awaiting.remove(bhash)
+                        } else {
+                            st.codex_awaiting.insert(bhash, cnt - 1u64)
+                        }
+                        continue
+                    }
+                }
+            }
+            if is_codex_event {
+                let prev = match st.codex_awaiting.lookup(bhash) {
+                    .Some(v) => v
+                    .None => 0u64
+                }
+                st.codex_awaiting.insert(bhash.clone(), prev + 1u64)
+            }
+            let _ = st.seen_hashes.insert(bhash)
+
+            let (masked, mc) = if cleaned == "[image]" {
+                (cleaned, 0u64)
+            } else {
+                mask_secrets(masker, cleaned)
+            }
+            let (mrole, rmc) = mask_secrets(masker, clean_block_text(role))
+            total_masked += mc + rmc
+            let to_conv = is_conversation_role(role)
+            for tl in masked.split("\n") {
+                if tl.trim().is_empty() {
+                    continue
+                }
+                let formatted = "${last_ts} ${mrole} L${line_no}: ${tl}\n"
+                if to_conv {
+                    conv.push_str(formatted)
+                } else {
+                    ctx.push_str(formatted)
+                }
+            }
+        }
+    }
+    total_masked
+}
+
+priv fn utf8_complete_prefix_len(buf: [u8]) -> u64 {
+    let n = buf.len
+    if n == 0u64 {
+        return 0u64
+    }
+    let back: u64 = 0
+    while back < 4u64 && back < n {
+        let idx = n - 1u64 - back
+        let b = buf[idx]
+        if (b & 0xc0u8) != 0x80u8 {
+            let need: u64 = if b < 0x80u8 {
+                1u64
+            } else if (b & 0xe0u8) == 0xc0u8 {
+                2u64
+            } else if (b & 0xf0u8) == 0xe0u8 {
+                3u64
+            } else if (b & 0xf8u8) == 0xf0u8 {
+                4u64
+            } else {
+                return n
+            }
+            if back + 1u64 < need {
+                return idx
+            }
+            return n
+        }
+        back += 1u64
+    }
+    n
+}
+
+priv fn write_stream_output_bytes(
+    tmp_path: str,
+    compress: bool,
+    mut zout_h: u64,
+    data: [u8],
+) -> u64 needs { Native } fails { Error } {
+    if data.len == 0u64 {
+        return zout_h
+    }
+    if !compress {
+        append_file_private(tmp_path, data)?
+        return 0u64
+    }
+    if zout_h == 0u64 {
+        zout_h = Native.zstd_cstream_open(std.bytes.of_str(tmp_path).view_of(), 3i32)
+        if zout_h == 0u64 {
+            fail error(.Compress, "zstd_cstream_open failed for ${tmp_path}")
+        }
+    }
+    if Native.zstd_cstream_write(zout_h, data) != 0i32 {
+        fail error(.Compress, "zstd_cstream_write failed for ${tmp_path}")
+    }
+    zout_h
+}
+
+priv fn flush_masked_stream_buf(
+    mut buf: std.bytes.Bytes,
+    tmp_path: str,
+    compress: bool,
+    mut zout_h: u64,
+    keep_overlap_bytes: u64,
+    masker: SecretMasker,
+    mut telemetry: TelemetryRun,
+) -> (bool, u64) needs { Native } fails { Error } {
+    if buf.is_empty() {
+        return (false, 0u64)
+    }
+    let raw = match (try buf.to_str()).ok() {
+        .Some(s) => s
+        .None => ""
+    }
+    if raw.is_empty() {
+        buf = std.bytes.Bytes.new()
+        return (false, 0u64)
+    }
+    let (masked, mc) = mask_secrets(masker, raw)
+    if keep_overlap_bytes > 0u64 && masked.len() > keep_overlap_bytes {
+        // Keep a trailing sliding overlap window (aligned on a newline boundary)
+        // in `buf` so multiline secrets (e.g. PEM private keys) spanning the 256 KiB
+        // flush boundary are ALWAYS scanned whole before their first byte is written!
+        let target_split = masked.len() - keep_overlap_bytes
+        let mbytes = std.bytes.of_str(masked)
+        let split_pos: u64 = 0
+        let si = target_split
+        while si > 0u64 {
+            si -= 1u64
+            if mbytes[si] == 0x0au8 {
+                split_pos = si + 1u64
+                break
+            }
+        }
+        if split_pos == 0u64 {
+            // Single gigantic line exceeding 256 KiB without newlines: keep in buf until next newline/EOF.
+            let next_buf = std.bytes.Bytes.new()
+            next_buf.push_str(masked)
+            buf = next_buf
+            return (false, mc)
+        }
+        let emit_part = masked[0..split_pos]
+        let keep_part = masked[split_pos..masked.len()]
+        zout_h = write_stream_output_bytes(tmp_path, compress, mut zout_h, std.bytes.of_str(emit_part).view_of())?
+        telemetry.logical_bytes_written += emit_part.len()
+        let next_buf = std.bytes.Bytes.new()
+        next_buf.push_str(keep_part)
+        buf = next_buf
+        return (true, mc)
+    }
+    buf = std.bytes.Bytes.new()
+    zout_h = write_stream_output_bytes(tmp_path, compress, mut zout_h, std.bytes.of_str(masked).view_of())?
+    telemetry.logical_bytes_written += masked.len()
+    (true, mc)
+}
+
+priv fn feed_jsonl_chunk_bytes(
+    data: [u8],
+    masker: SecretMasker,
+    ctmp: str,
+    xtmp: str,
+    compress_tool_output: bool,
+    mut x_zout: u64,
+    mut pending: std.bytes.Bytes,
+    mut st: JsonlProjState,
+    mut conv: std.bytes.Bytes,
+    mut ctx: std.bytes.Bytes,
+    mut wrote_conv: bool,
+    mut wrote_ctx: bool,
+    mut total_masked: u64,
+    mut telemetry: TelemetryRun,
+) -> bool needs { Native } fails { Error } {
+    let start: u64 = 0
+    for bi in 0u64..data.len {
+        if data[bi] == 0x0au8 {
+            if bi > start {
+                pending.push_bytes(data[start..bi])
+            }
+            let line_res = try pending.to_str()
+            let .Ok(line_str) = line_res else {
+                return false
+            }
+            total_masked += project_one_jsonl_line(line_str, masker, mut st, mut conv, mut ctx)
+            pending = std.bytes.Bytes.new()
+            if conv.len() >= 262_144u64 {
+                let c_zout: u64 = 0u64
+                let (w, mc) = flush_masked_stream_buf(mut conv, ctmp, false, mut c_zout, 16_384u64, masker, mut telemetry)?
+                if w { wrote_conv = true }
+                total_masked += mc
+            }
+            if ctx.len() >= 262_144u64 {
+                let (w, mc) = flush_masked_stream_buf(mut ctx, xtmp, compress_tool_output, mut x_zout, 16_384u64, masker, mut telemetry)?
+                if w { wrote_ctx = true }
+                total_masked += mc
+            }
+            start = bi + 1u64
+        }
+    }
+    if start < data.len {
+        pending.push_bytes(data[start..data.len])
+    }
+    true
+}
+
+// Streams arbitrarily large (multi-GiB) `.jsonl` and `.jsonl.zst` files directly
+// chunk-by-chunk from archive packs into private staged files with O(1) RAM:
+// verifies every chunk BLAKE3 and the full-file BLAKE3 BEFORE atomic publication.
+// Returns `.Some((secrets_masked, unreadable_lines))` on success, or `.None`
+// (withholding fail-closed) on corrupt Zstd or invalid UTF-8.
+priv fn project_regular_jsonl_streaming(
+    repo_dir: str,
+    entry: FileEntry,
+    is_zst: bool,
+    output_dir: str,
+    out_leaf: str,
+    compress_tool_output: bool,
+    masker: SecretMasker,
+    mut pack_cache: Map<str, Vec<u8>>,
+    mut telemetry: TelemetryRun,
+) -> Option<(u64, Vec<u64>)> needs { Native, std.sys.Fs } fails { Error } {
+    let cdst = "${output_dir}/conversation/${out_leaf}"
+    let xdst_plain = "${output_dir}/tool-output-and-context/${out_leaf}"
+    let xdst_final = if compress_tool_output { "${xdst_plain}.zst" } else { xdst_plain.clone() }
+    ensure_private_parent_dir(cdst, output_dir)?
+    ensure_private_parent_dir(xdst_final, output_dir)?
+    let ctmp = "${cdst}.stream.tmp"
+    let xtmp = "${xdst_final}.stream.tmp"
+    let _c0 = remove_temp_best_effort(ctmp)
+    let _x0 = remove_temp_best_effort(xtmp)
+    let x_zout: u64 = 0u64
+    let published = false
+    defer {
+        if x_zout != 0u64 {
+            Native.zstd_cstream_abort(x_zout)
+        }
+        if !published {
+            let _c1 = remove_temp_best_effort(ctmp)
+            let _x1 = remove_temp_best_effort(xtmp)
+        }
+    }
+
+    let zhandle: u64 = if is_zst {
+        let h = Native.zstd_stream_open(27i32)
+        if h == 0u64 {
+            return .None
+        }
+        h
+    } else {
+        0u64
+    }
+    defer {
+        if zhandle != 0u64 {
+            Native.zstd_stream_close(zhandle)
+        }
+    }
+
+    let rbuf: Vec<u8> = if is_zst { Vec.filled<u8>(65_536u64, 0u8) } else { [] }
+    let consumed_out = Vec.filled<u64>(1, 0u64)
+    let pending = std.bytes.Bytes.new()
+    let conv = std.bytes.Bytes.new()
+    let ctx = std.bytes.Bytes.new()
+    let wrote_conv = false
+    let wrote_ctx = false
+    let total_masked: u64 = 0
+    let st = JsonlProjState {
+        line_no: 0u64,
+        last_ts: "",
+        last_cwd: "",
+        seen_hashes: Set.new(),
+        codex_awaiting: Map.new(),
+        unreadable_lines: [],
+    }
+
+    let full_hash = std.hash.Blake3.new()
+    let expected_off: u64 = 0
+    for ch in entry.chunks {
+        if ch.logical_offset != expected_off {
+            fail error(.ChunkMismatch, "non-contiguous logical_offset in ${entry.rel_path}")
+        }
+        load_verified_pack(repo_dir, ch.pack_id, mut pack_cache, mut telemetry)?
+        let .Some(raw_pack) = pack_cache.get_view(ch.pack_id) else {
+            fail error(.CorruptPack, "pack missing from cache")
+        }
+        if ch.pack_offset + ch.raw_length > raw_pack.len() {
+            fail error(.ChunkMismatch, "chunk bounds exceed pack size")
+        }
+        let slice = raw_pack.view_of()[ch.pack_offset..ch.pack_offset + ch.raw_length]
+        if blake3_hex(slice) != ch.chunk_id {
+            fail error(.ChunkMismatch, "chunk BLAKE3 mismatch for ${entry.rel_path}")
+        }
+        full_hash.update(slice)
+        expected_off += ch.raw_length
+
+        if !is_zst {
+            let ok = feed_jsonl_chunk_bytes(
+                slice,
+                masker,
+                ctmp,
+                xtmp,
+                compress_tool_output,
+                mut x_zout,
+                mut pending,
+                mut st,
+                mut conv,
+                mut ctx,
+                mut wrote_conv,
+                mut wrote_ctx,
+                mut total_masked,
+                mut telemetry,
+            )?
+            if !ok {
+                return .None
+            }
+        } else {
+            let pos: u64 = 0
+            loop () {
+                let rem_slice = if pos < slice.len {
+                    slice[pos..slice.len]
+                } else {
+                    slice[slice.len..slice.len]
+                }
+                let n = Native.zstd_stream_decompress(
+                    zhandle,
+                    rem_slice,
+                    mut consumed_out.items.slice_mut(0, 1),
+                    mut rbuf.items.slice_mut(0, 65_536u64),
+                )
+                if n < 0i64 {
+                    return .None
+                }
+                let cons = consumed_out[0]
+                pos += cons
+                if n > 0i64 {
+                    let ok = feed_jsonl_chunk_bytes(
+                        rbuf.view_of()[0..n.to_u64()],
+                        masker,
+                        ctmp,
+                        xtmp,
+                        compress_tool_output,
+                        mut x_zout,
+                        mut pending,
+                        mut st,
+                        mut conv,
+                        mut ctx,
+                        mut wrote_conv,
+                        mut wrote_ctx,
+                        mut total_masked,
+                        mut telemetry,
+                    )?
+                    if !ok {
+                        return .None
+                    }
+                }
+                if pos >= slice.len && n == 0i64 {
+                    break
+                }
+                if cons == 0u64 && n == 0i64 {
+                    return .None
+                }
+                continue()
+            }
+        }
+    }
+
+    let digest = std.enc.hex_32(full_hash.finish())
+    if expected_off != entry.size_bytes || digest != entry.full_blake3 {
+        fail error(.FileDigestMismatch, "full BLAKE3 mismatch on ${entry.rel_path}")
+    }
+    if is_zst && Native.zstd_stream_finish(zhandle) != 0i32 {
+        return .None
+    }
+
+    if !pending.is_empty() {
+        let line_res = try pending.to_str()
+        let .Ok(line_str) = line_res else {
+            return .None
+        }
+        total_masked += project_one_jsonl_line(line_str, masker, mut st, mut conv, mut ctx)
+    }
+    let c_zout_fin: u64 = 0u64
+    let (wc, mcc) = flush_masked_stream_buf(mut conv, ctmp, false, mut c_zout_fin, 0u64, masker, mut telemetry)?
+    if wc { wrote_conv = true }
+    total_masked += mcc
+    let (wx, mcx) = flush_masked_stream_buf(mut ctx, xtmp, compress_tool_output, mut x_zout, 0u64, masker, mut telemetry)?
+    if wx { wrote_ctx = true }
+    total_masked += mcx
+
+    if x_zout != 0u64 {
+        let h_fin = x_zout
+        x_zout = 0u64
+        if Native.zstd_cstream_finish_close(h_fin) != 0i32 {
+            fail error(.Compress, "zstd_cstream_finish_close failed for ${xtmp}")
+        }
+    }
+    if wrote_conv {
+        rename_atomic_path(ctmp, cdst)?
+    }
+    if wrote_ctx {
+        rename_atomic_path(xtmp, xdst_final)?
+        if compress_tool_output {
+            let _rm_plain = remove_temp_best_effort(xdst_plain)
+        }
+    }
+    published = true
+    .Some((total_masked, st.unreadable_lines))
+}
+
+// Streams copied tool-output files chunk-by-chunk from archive packs in O(1) RAM
+// with multiline-secret overlap masking and full BLAKE3 check before atomic publish.
+priv fn project_tool_file_streaming(
+    repo_dir: str,
+    entry: FileEntry,
+    output_dir: str,
+    vis_rel: str,
+    compress_tool_output: bool,
+    masker: SecretMasker,
+    mut pack_cache: Map<str, Vec<u8>>,
+    mut telemetry: TelemetryRun,
+) -> Option<u64> needs { Native, std.sys.Fs } fails { Error } {
+    let dst_plain = "${output_dir}/tool-output-and-context/${vis_rel}"
+    let dst_final = if compress_tool_output { "${dst_plain}.zst" } else { dst_plain.clone() }
+    ensure_private_parent_dir(dst_final, output_dir)?
+
+    // JSON tool files up to 16 MiB are walked as labelled text (including nested
+    // JSON strings such as saved browser results), matching Go `walkJSONFile`.
+    if entry.rel_path.ends_with(".json") && entry.size_bytes <= 16_777_216u64 {
+        let raw_bytes = reconstruct_regular_file(repo_dir, entry, mut pack_cache, mut telemetry)?
+        let raw_text = std.text.from_utf8(raw_bytes) catch {
+            std.Malformed { .. } => return .None
+        }
+        let body = match (try std.json.decode<std.json.Value>(raw_text)).ok() {
+            .Some(parsed) => walk_json_file_to_text(parsed)
+            .None => raw_text
+        }
+        let (masked, mc) = mask_secrets(masker, remove_control_characters(body))
+        if compress_tool_output {
+            let comp = zstd_compress_bytes(std.bytes.of_str(masked).view_of(), 3u32, 20u32)?
+            write_private_durable(dst_final, comp.view_of())?
+            let _rm_plain = remove_temp_best_effort(dst_plain)
+            telemetry.logical_bytes_written += comp.len()
+        } else {
+            write_private_durable(dst_final, std.bytes.of_str(masked).view_of())?
+            telemetry.logical_bytes_written += masked.len()
+        }
+        return .Some(mc)
+    }
+
+    let tmp = "${dst_final}.stream.tmp"
+    let _r0 = remove_temp_best_effort(tmp)
+    let zout_h: u64 = 0u64
+    let published = false
+    defer {
+        if zout_h != 0u64 {
+            Native.zstd_cstream_abort(zout_h)
+        }
+        if !published {
+            let _r1 = remove_temp_best_effort(tmp)
+        }
+    }
+
+    let full_hash = std.hash.Blake3.new()
+    let expected_off: u64 = 0
+    let carry: Vec<u8> = []
+    let buf = std.bytes.Bytes.new()
+    let wrote_any = false
+    let total_masked: u64 = 0
+
+    for ch in entry.chunks {
+        if ch.logical_offset != expected_off {
+            fail error(.ChunkMismatch, "non-contiguous logical_offset in ${entry.rel_path}")
+        }
+        load_verified_pack(repo_dir, ch.pack_id, mut pack_cache, mut telemetry)?
+        let .Some(raw_pack) = pack_cache.get_view(ch.pack_id) else {
+            fail error(.CorruptPack, "pack missing from cache")
+        }
+        if ch.pack_offset + ch.raw_length > raw_pack.len() {
+            fail error(.ChunkMismatch, "chunk bounds exceed pack size")
+        }
+        let slice = raw_pack.view_of()[ch.pack_offset..ch.pack_offset + ch.raw_length]
+        if blake3_hex(slice) != ch.chunk_id {
+            fail error(.ChunkMismatch, "chunk BLAKE3 mismatch for ${entry.rel_path}")
+        }
+        full_hash.update(slice)
+        expected_off += ch.raw_length
+
+        let combined = Vec.with_capacity<u8>(carry.len() + slice.len)
+        for b in carry {
+            combined.push(b)
+        }
+        for b in slice {
+            combined.push(b)
+        }
+        let valid_n = utf8_complete_prefix_len(combined.view_of())
+        let next_carry: Vec<u8> = []
+        for ci in valid_n..combined.len() {
+            next_carry.push(combined[ci])
+        }
+        carry = next_carry
+        if valid_n > 0u64 {
+            let valid_vec = combined.slice(0, valid_n)
+            let text_res = try std.text.from_utf8(valid_vec)
+            let .Ok(chunk_text) = text_res else {
+                return .None
+            }
+            buf.push_str(remove_control_characters(chunk_text))
+            if buf.len() >= 262_144u64 {
+                let (w, mc) = flush_masked_stream_buf(mut buf, tmp, compress_tool_output, mut zout_h, 16_384u64, masker, mut telemetry)?
+                if w { wrote_any = true }
+                total_masked += mc
+            }
+        }
+    }
+
+    let digest = std.enc.hex_32(full_hash.finish())
+    if expected_off != entry.size_bytes || digest != entry.full_blake3 {
+        fail error(.FileDigestMismatch, "full BLAKE3 mismatch on ${entry.rel_path}")
+    }
+    if !carry.is_empty() {
+        let text_res = try std.text.from_utf8(carry)
+        let .Ok(tail_text) = text_res else {
+            return .None
+        }
+        buf.push_str(remove_control_characters(tail_text))
+    }
+    let (wf, mcf) = flush_masked_stream_buf(mut buf, tmp, compress_tool_output, mut zout_h, 0u64, masker, mut telemetry)?
+    if wf { wrote_any = true }
+    total_masked += mcf
+    if zout_h != 0u64 {
+        let h_fin = zout_h
+        zout_h = 0u64
+        if Native.zstd_cstream_finish_close(h_fin) != 0i32 {
+            fail error(.Compress, "zstd_cstream_finish_close failed for ${tmp}")
+        }
+    }
+    if wrote_any {
+        rename_atomic_path(tmp, dst_final)?
+        if compress_tool_output {
+            let _rm_plain = remove_temp_best_effort(dst_plain)
+        }
+    } else if compress_tool_output {
+        let empty_zst = zstd_compress_bytes(std.bytes.of_str("").view_of(), 3u32, 20u32)?
+        write_private_durable(dst_final, empty_zst.view_of())?
+        let _rm_plain = remove_temp_best_effort(dst_plain)
+    } else {
+        write_private_durable(dst_final, std.bytes.of_str("").view_of())?
+    }
+    published = true
+    .Some(total_masked)
+}
+
+priv struct T3ProjectTarget {
+    stream_id: str
+    stem: str
+    output_dir: str
+    state_root: str
+    human_label: str
+    fallback_env_id: str
+}
+
+priv fn remove_temp_best_effort(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.remove(path)).is_ok()
+}
+
+priv fn rel_path_dir(rel: str) -> str {
+    let bytes = std.bytes.of_str(rel)
+    let i = bytes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if bytes[i] == 0x2fu8 {
+            return rel[0..i].clone()
+        }
+    }
+    ""
+}
+
+@derive(std.Json)
+priv struct T3HeaderEntry {
+    key: str
+    line: str
+}
+
+@derive(std.Json)
+priv struct T3MsgBlock {
+    message_id: str
+    lines: Vec<str>
+}
+
+@derive(std.Json)
+priv struct T3ThreadState {
+    headers: Vec<T3HeaderEntry>
+    messages: Vec<T3MsgBlock>
+}
+
+priv fn extract_r0_header_key(line: str) -> str {
+    let r0_res = try line.find(" R0: ")
+    let .Ok(r0_idx) = r0_res else {
+        return ""
+    }
+    let before = line[0..r0_idx]
+    if before.contains(": ") {
+        return ""
+    }
+    // Use the LAST space before ` R0: ` so both `YYYY-MM-DD HH:MM:SS±HH:MM key`
+    // and ISO-8601 `YYYY-MM-DDTHH:MM:SSZ key` extract `key` cleanly.
+    let bytes = std.bytes.of_str(before)
+    let i = bytes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if bytes[i] == 0x20u8 {
+            return before[i + 1u64..before.len()].clone()
+        }
+    }
+    before.clone()
+}
+
+// Self-heals if `<repo>/tmp/t3-state/` was deleted while an already-projected T3 thread
+// file still exists on disk: seeds monotonic state from the existing masked `.txt` file
+// (preserving every previously projected deleted message line not already in `new_msgs`).
+priv fn seed_t3_state_from_existing_txt(
+    existing_txt: str,
+    new_msgs: Vec<T3MsgBlock>,
+) -> T3ThreadState {
+    let new_line_set: Set<str> = Set.new()
+    for nm in new_msgs {
+        for nl in nm.lines {
+            let _ = new_line_set.insert(nl.clone())
+        }
+    }
+    let hdrs: Vec<T3HeaderEntry> = []
+    let msgs: Vec<T3MsgBlock> = []
+    let seq: u64 = 0
+    for raw_l in existing_txt.split("\n") {
+        let l = raw_l.trim()
+        if l.is_empty() {
+            continue
+        }
+        let hk = extract_r0_header_key(l)
+        if !hk.is_empty() {
+            hdrs.push(T3HeaderEntry { key: hk, line: l.clone() })
+        } else if !new_line_set.contains(l) {
+            let lid = "recovered-${seq}-${blake3_hex(std.bytes.of_str(l).view_of())[0..16]}"
+            seq += 1
+            msgs.push(T3MsgBlock { message_id: lid, lines: [l.clone()] })
+        }
+    }
+    T3ThreadState { headers: hdrs, messages: msgs }
+}
+
+priv fn load_t3_thread_state(path: str) -> Option<T3ThreadState> needs { std.sys.Fs } {
+    let raw: Option<str> = (try std.sys.Fs.read_text(path)).ok()
+    let .Some(txt) = raw else {
+        return .None
+    }
+    (try std.json.decode<T3ThreadState>(txt)).ok()
+}
+
+// Monotonically merges an existing masked T3 thread state with the latest generation
+// keyed by stable `message_id` (NEVER by SQLite `rowid`, which SQLite reuses when the
+// highest row is deleted and a new row is inserted!), while retaining `R<rowid>` citations
+// on every line. Deleted messages stay preserved forever; in-place edits to an existing
+// `message_id` update that message's lines cleanly.
+priv fn merge_t3_thread_state(
+    existing_opt: Option<T3ThreadState>,
+    new_headers: Vec<T3HeaderEntry>,
+    new_messages: Vec<T3MsgBlock>,
+) -> T3ThreadState {
+    let .Some(existing) = existing_opt else {
+        return T3ThreadState { headers: new_headers.clone(), messages: new_messages.clone() }
+    }
+
+    let new_hdr_keys: Set<str> = Set.new()
+    for nh in new_headers {
+        let _ = new_hdr_keys.insert(nh.key.clone())
+    }
+    let merged_headers: Vec<T3HeaderEntry> = []
+    for nh in new_headers {
+        merged_headers.push(nh.clone())
+    }
+    for oh in existing.headers {
+        if !new_hdr_keys.contains(oh.key) {
+            merged_headers.push(oh.clone())
+        }
+    }
+
+    let new_by_id: Map<str, T3MsgBlock> = Map.new()
+    for nm in new_messages {
+        new_by_id.insert(nm.message_id.clone(), nm.clone())
+    }
+    let merged_messages: Vec<T3MsgBlock> = []
+    let emitted_ids: Set<str> = Set.new()
+    for om in existing.messages {
+        if new_by_id.lookup(om.message_id) is .Some(updated) {
+            merged_messages.push(updated.clone())
+        } else {
+            // Deleted in a newer T3 snapshot: preserve original masked lines forever!
+            merged_messages.push(om.clone())
+        }
+        let _ = emitted_ids.insert(om.message_id.clone())
+    }
+    for nm in new_messages {
+        if emitted_ids.insert(nm.message_id.clone()) {
+            merged_messages.push(nm.clone())
+        }
+    }
+    T3ThreadState { headers: merged_headers, messages: merged_messages }
+}
+
+priv fn render_t3_thread_state(state: T3ThreadState) -> str {
+    let out = std.bytes.Bytes.new()
+    for h in state.headers {
+        out.push_str(h.line)
+        out.push_str("\n")
+    }
+    for m in state.messages {
+        for l in m.lines {
+            out.push_str(l)
+            out.push_str("\n")
+        }
+    }
+    match (try out.to_str()).ok() {
+        .Some(s) => s
+        .None => ""
+    }
+}
+
+priv fn path_basename(p: str) -> str {
+    let trimmed = p.trim()
+    let end = trimmed.len()
+    let bytes = std.bytes.of_str(trimmed)
+    while end > 0u64 && bytes[end - 1u64] == 0x2fu8 {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return ""
+    }
+    let i = end
+    while i > 0u64 {
+        i -= 1u64
+        if bytes[i] == 0x2fu8 {
+            return trimmed[i + 1u64..end].clone()
+        }
+    }
+    trimmed[0..end].clone()
+}
+
+priv fn t3_project_folder_name(proot: str, ptitle: str, pid: str, masker: SecretMasker) -> (str, u64) {
+    let cands: [str; 3] = [path_basename(proot), ptitle.clone(), pid.clone()]
+    for c in cands {
+        let cleaned = clean_block_text(c).replace("/", "_")
+        if !cleaned.is_empty() {
+            let (safe, mc) = safe_projected_rel_path(cleaned, masker)
+            if !safe.is_empty() && safe != "." && safe != ".." {
+                return (safe, mc)
+            }
+        }
+    }
+    ("unknown-project", 0u64)
+}
+
+// Streams a T3 SQLite database one thread at a time via `BlT3Cursor`, so peak RAM
+// stays bounded to a single thread regardless of total DB size (zero 512 MiB cap,
+// zero multi-thread in-RAM accumulation).
+priv fn project_t3_cursor_streaming(
+    cursor_h: u64,
+    target: T3ProjectTarget,
+    masker: SecretMasker,
+    mut telemetry: TelemetryRun,
+) -> (u64, u64) needs { Native, std.sys.Fs } fails { Error } {
+    let project_titles: Map<str, str> = Map.new()
+    let project_roots: Map<str, str> = Map.new()
+    let env_id = target.fallback_env_id.clone()
+    let masked_total: u64 = 0
+    let human_lbl = if target.human_label.is_empty() { "human" } else { target.human_label.clone() }
+    let (mhuman_lbl, mc_hl) = mask_secrets(masker, clean_block_text(human_lbl))
+    masked_total += mc_hl
+
+    let meta_jsonl = t3_cursor_read_meta(cursor_h)?
+    for line in meta_jsonl.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let row = std.json.decode<std.json.Value>(trimmed) catch {
+            std.json.Bad { .. } => continue
+        }
+        let kind = json_field_str(row, "kind")
+        if kind == "environment" {
+            let db_env = json_field_str(row, "environment_id")
+            if !db_env.is_empty() {
+                env_id = db_env
+            }
+        } else if kind == "project" {
+            let pid = json_field_str(row, "project_id")
+            let title = json_field_str(row, "title")
+            let root = json_field_str(row, "workspace_root")
+            project_titles.insert(pid.clone(), title)
+            project_roots.insert(pid, root)
+        }
+    }
+
+    let files_written: u64 = 0
+    loop () {
+        let .Some(thread_jsonl) = t3_cursor_read_next_thread(cursor_h)? else {
+            break
+        }
+        let tid = ""
+        let pfolder = "unknown-project"
+        let new_hdrs: Vec<T3HeaderEntry> = []
+        let new_msgs: Vec<T3MsgBlock> = []
+
+        for line in thread_jsonl.split("\n") {
+            let trimmed = line.trim()
+            if trimmed.is_empty() {
+                continue
+            }
+            let row = std.json.decode<std.json.Value>(trimmed) catch {
+                std.json.Bad { .. } => continue
+            }
+            let kind = json_field_str(row, "kind")
+            if kind == "thread" {
+                tid = json_field_str(row, "thread_id")
+                let payload_str = json_field_str(row, "payload")
+                let payload = std.json.decode<std.json.Value>(payload_str) catch {
+                    std.json.Bad { .. } => std.json.Value.Null
+                }
+                let title = json_field_str(payload, "title")
+                let pid = json_field_str(payload, "projectId")
+                let branch = json_field_str(payload, "branch")
+                let wt = json_field_str(payload, "worktreePath")
+                let created = json_field_str(payload, "createdAt")
+                let ptitle = match project_titles.lookup(pid) { .Some(v) => v, .None => "" }
+                let proot = match project_roots.lookup(pid) { .Some(v) => v, .None => "" }
+                let (pf, mc_pf) = t3_project_folder_name(proot, ptitle, pid, masker)
+                masked_total += mc_pf
+                pfolder = pf
+
+                let (mcreated, mc0) = format_timestamp_for_output(created, masker)
+                masked_total += mc0
+                let header_pairs: Vec<(str, str)> = [
+                    ("thread-title", title),
+                    ("thread-id", tid.clone()),
+                    ("project", ptitle),
+                    ("project-folder", proot),
+                    ("worktree", wt),
+                    ("branch", branch),
+                    ("environment-id", env_id.clone()),
+                ]
+                if json_field_opt(payload, "lineage") is .Some(lin) {
+                    header_pairs.push(("parent-thread-id", json_field_str(lin, "parentThreadId")))
+                    header_pairs.push(("relationship-to-parent", json_field_str(lin, "relationshipToParent")))
+                    header_pairs.push(("root-thread-id", json_field_str(lin, "rootThreadId")))
+                }
+                if json_field_opt(payload, "delegatedFrom") is .Some(df) {
+                    match df {
+                        .Str { value } => header_pairs.push(("delegated-from", value))
+                        obj => {
+                            header_pairs.push(("delegated-from", json_field_str(obj, "threadId")))
+                            header_pairs.push(("delegated-from-environment-id", json_field_str(obj, "environmentId")))
+                        }
+                    }
+                }
+                for hp in header_pairs {
+                    let hval = clean_block_text(hp.1)
+                    if !hval.is_empty() {
+                        let (mv, mhc) = mask_secrets(masker, hval)
+                        masked_total += mhc
+                        let raw_line = "${mcreated} ${hp.0} R0: ${mv}"
+                        let (mline, mlc) = mask_secrets(masker, raw_line)
+                        masked_total += mlc
+                        new_hdrs.push(T3HeaderEntry { key: hp.0.clone(), line: mline })
+                    }
+                }
+            } else if kind == "message" {
+                let row_id_raw = json_field_str(row, "row_id")
+                let row_tag = if row_id_raw.is_empty() { "R0" } else { "R${row_id_raw}" }
+                let mid_raw = json_field_str(row, "message_id")
+                let mtid = json_field_str(row, "thread_id")
+                if tid.is_empty() {
+                    tid = mtid
+                }
+                let role = json_field_str(row, "role")
+                let created = json_field_str(row, "created_at")
+                let payload_str = json_field_str(row, "payload")
+                let payload = std.json.decode<std.json.Value>(payload_str) catch {
+                    std.json.Bad { .. } => std.json.Value.Null
+                }
+                let text = json_field_str(payload, "text")
+                let created_by = json_field_str(payload, "createdBy")
+                let mauthor = if role == "assistant" {
+                    "assistant"
+                } else if created_by == "user" {
+                    mhuman_lbl
+                } else {
+                    "agent-as-user"
+                }
+                let (mcreated, mc_cr) = format_timestamp_for_output(created, masker)
+                masked_total += mc_cr
+                let msg_lines: Vec<str> = []
+                let segs = split_t3_quotations(text)
+                for seg in segs {
+                    let (masked, mc) = mask_secrets(masker, clean_block_text(seg.text))
+                    masked_total += mc
+                    for tl in masked.split("\n") {
+                        if !tl.trim().is_empty() {
+                            let raw_l = if seg.is_quote {
+                                "${mcreated} quoted-by-${mauthor} ${row_tag}: ${tl}"
+                            } else {
+                                "${mcreated} ${mauthor} ${row_tag}: ${tl}"
+                            }
+                            let (fl, flc) = mask_secrets(masker, raw_l)
+                            masked_total += flc
+                            msg_lines.push(fl)
+                        }
+                    }
+                }
+                if json_field_opt(payload, "attachments") is .Some(.List { items: atts }) {
+                    for aidx in 0u64..atts.len() {
+                        let atype = json_field_str(atts[aidx], "type")
+                        let aname = json_field_str(atts[aidx], "name")
+                        let marker = if atype == "image" { "[image]" } else { "[attachment]" }
+                        let (mname, amc) = mask_secrets(masker, clean_block_text(aname))
+                        masked_total += amc
+                        let raw_a = "${mcreated} ${mauthor} ${row_tag}: ${marker} ${mname}"
+                        let (fa, fac) = mask_secrets(masker, raw_a)
+                        masked_total += fac
+                        msg_lines.push(fa)
+                    }
+                }
+                if !msg_lines.is_empty() {
+                    let stable_mid = if !mid_raw.is_empty() {
+                        let (mmid, _) = mask_secrets(masker, mid_raw)
+                        mmid
+                    } else {
+                        blake3_hex(std.bytes.of_str("${row_tag}\0${msg_lines[0]}").view_of())
+                    }
+                    new_msgs.push(T3MsgBlock { message_id: stable_mid, lines: msg_lines })
+                }
+            }
+        }
+
+        if tid.is_empty() || (new_hdrs.is_empty() && new_msgs.is_empty()) {
+            continue()
+        }
+        let (safe_tid_raw, mc_path) = safe_projected_rel_path(tid.replace("/", "_"), masker)
+        masked_total += mc_path
+        let dst = "${target.output_dir}/conversation/${target.stream_id}/t3/${pfolder}/${safe_tid_raw}.txt"
+        let state_dst = "${target.state_root}/${target.stream_id}/t3/${pfolder}/${safe_tid_raw}.json"
+        ensure_private_parent_dir(dst, target.output_dir)?
+        ensure_private_parent_dir(state_dst, target.state_root)?
+
+        let existing_text: Option<str> = (try std.sys.Fs.read_text(dst)).ok()
+        let existing_state: Option<T3ThreadState> = match load_t3_thread_state(state_dst) {
+            .Some(s) => Option.Some(s)
+            .None => match existing_text {
+                .Some(ex) => Option.Some(seed_t3_state_from_existing_txt(ex, new_msgs))
+                .None => Option.None
+            }
+        }
+        let merged_state = merge_t3_thread_state(existing_state, new_hdrs, new_msgs)
+        let rendered = render_t3_thread_state(merged_state)
+        let (out_final, mc_fin) = mask_secrets(masker, rendered)
+        masked_total += mc_fin
+
+        // If the whole-thread pass masked any cross-message secret (e.g. a PEM key
+        // split across multiple T3 messages), scrub those lines from `merged_state` too
+        // so neither the projected text nor `<repo>/tmp/t3-state/` retains raw key material!
+        let state_to_save = if mc_fin > 0u64 {
+            let scrubbed_msgs: Vec<T3MsgBlock> = []
+            for m in merged_state.messages {
+                let slines: Vec<str> = []
+                for l in m.lines {
+                    if out_final.contains(l) {
+                        slines.push(l.clone())
+                    } else {
+                        slines.push("[secret]")
+                    }
+                }
+                scrubbed_msgs.push(T3MsgBlock { message_id: m.message_id.clone(), lines: slines })
+            }
+            T3ThreadState { headers: merged_state.headers.clone(), messages: scrubbed_msgs }
+        } else {
+            merged_state
+        }
+
+        let state_existed = std.sys.Fs.exists(state_dst) catch { std.sys.IoError { .. } => false }
+        if existing_text is .Some(ex) {
+            if ex == out_final && state_existed {
+                continue()
+            }
+        }
+        let state_json = std.json.encode(state_to_save)
+        write_private_durable(state_dst, std.bytes.of_str(state_json).view_of())?
+        write_private_durable(dst, std.bytes.of_str(out_final).view_of())?
+        telemetry.logical_bytes_written += out_final.len()
+        files_written += 1
+        continue()
+    }
+    (files_written, masked_total)
+}
+
+priv fn load_cursor(output_dir: str) -> Map<str, ProjectionCursorEntry> needs { std.sys.Fs } fails { Error } {
+    let map: Map<str, ProjectionCursorEntry> = Map.new()
+    let cpath = "${output_dir}/.projection-cursor.pb"
+    let exists = std.sys.Fs.exists(cpath) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "cursor exists failed: ${path}")
+    }
+    if !exists {
+        return map
+    }
+    let raw = std.sys.Fs.read(cpath) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "cursor read failed: ${path}")
+    }
+    let cur = decode_projection_cursor(raw.view_of()) catch {
+        proto.Error { .. } => fail error(.Projection, "corrupt .projection-cursor.pb")
+    }
+    for s in cur.streams {
+        map.insert(s.stream_id.clone(), s.clone())
+    }
+    map
+}
+
+// Creates a private 0700 directory ONLY after verifying via `lstat` that `dir_path`
+// is NOT a symlink (or non-directory), so projection NEVER follows a symlinked root
+// or changes permissions on an external symlink target!
+priv fn make_private_dir_nofollow(dir_path: str) needs { Native, std.sys.Fs } fails { Error } {
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(dir_path)
+    match st_res {
+        .Ok(st) => {
+            if st.kind is .Symlink {
+                fail error(.UnsafeRelativePath, "refusing to follow symlinked projection directory: ${dir_path}")
+            }
+            if !(st.kind is .Dir) {
+                fail error(.UnsafeRelativePath, "projection directory path collides with non-directory: ${dir_path}")
+            }
+            let _ = Native.chmod_path(std.bytes.of_str(dir_path).view_of(), 0o700u32)
+        }
+        .Err(io_err) => {
+            if !(io_err.kind is .NotFound) {
+                fail error(.Io, "lstat projection directory failed: ${dir_path}")
+            }
+            make_private_dir(dir_path)?
+        }
+    }
+}
+
+priv fn ensure_private_parent_dir(file_path: str, base_dir: str) needs { Native, std.sys.Fs } fails { Error } {
+    make_private_dir_nofollow(base_dir)?
+    let prefix = "${base_dir}/"
+    if !file_path.starts_with(prefix) {
+        fail error(.UnsafeRelativePath, "projection target escapes output_dir: ${file_path}")
+    }
+    let rel = file_path[prefix.len()..file_path.len()].clone()
+    let parts = rel.split("/")
+    let cur = base_dir.clone()
+    for i in 0u64..parts.len() {
+        let is_last = i + 1u64 == parts.len()
+        if parts[i].is_empty() || parts[i] == "." || parts[i] == ".." {
+            fail error(.UnsafeRelativePath, "unsafe projection path segment: ${file_path}")
+        }
+        cur = "${cur}/${parts[i]}"
+        let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(cur)
+        match st_res {
+            .Ok(st) => {
+                if st.kind is .Symlink {
+                    fail error(.UnsafeRelativePath, "refusing to follow symlink during projection: ${cur}")
+                }
+                if !is_last && !(st.kind is .Dir) {
+                    fail error(.UnsafeRelativePath, "projection parent collides with non-directory: ${cur}")
+                }
+                if is_last && (st.kind is .Dir) {
+                    fail error(.UnsafeRelativePath, "projection file collides with directory: ${cur}")
+                }
+            }
+            .Err(io_err) => {
+                if !(io_err.kind is .NotFound) {
+                    fail error(.Io, "lstat projection path failed: ${cur}")
+                }
+                if !is_last {
+                    make_private_dir_nofollow(cur)?
+                }
+            }
+        }
+    }
+}
+
+priv fn save_cursor(output_dir: str, map: Map<str, ProjectionCursorEntry>) needs { Native, std.sys.Fs } fails { Error } {
+    let list: Vec<ProjectionCursorEntry> = []
+    map.for_each { _k, v =>
+        list.push(ProjectionCursorEntry {
+            stream_id: v.stream_id.clone(),
+            last_sequence: v.last_sequence,
+            last_digest: v.last_digest.clone(),
+        })
+    }
+    let raw = encode_projection_cursor(ProjectionCursor { streams: list })
+    write_private_durable("${output_dir}/.projection-cursor.pb", raw.view_of())?
+}
+
+priv struct SqliteCacheMeta {
+    repo_id: str
+    stream_id: str
+    entry_seq: u64
+    manifest_digest: str
+    page_size: u32
+    page_count: u64
+    cache_blake3: str
+}
+
+priv fn blake3_file_streaming(
+    path: str,
+    mut telemetry: TelemetryRun,
+) -> Option<str> needs { std.sys.Fs } {
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(path)
+    let .Ok(st) = st_res else {
+        return .None
+    }
+    if !(st.kind is .File) {
+        return .None
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let h = std.hash.Blake3.new()
+    let pos: u64 = 0
+    let step: u64 = 1_048_576
+    while pos < st.len {
+        let rem = st.len - pos
+        let want = if rem < step { rem } else { step }
+        let chunk = std.sys.Fs.read_exact_at(fd, pos, want) catch {
+            std.sys.IoError { .. } => return .None
+        }
+        h.update(chunk.view_of())
+        telemetry.logical_bytes_read += chunk.len()
+        pos += chunk.len()
+    }
+    .Some(std.enc.hex_32(h.finish()))
+}
+
+priv fn load_sqlite_cache_meta(state_path: str) -> Option<SqliteCacheMeta> needs { std.sys.Fs } {
+    let raw: Option<str> = (try std.sys.Fs.read_text(state_path)).ok()
+    let .Some(txt) = raw else {
+        return .None
+    }
+    let repo_id = ""
+    let stream_id = ""
+    let entry_seq: u64 = 0
+    let manifest_digest = ""
+    let page_size: u32 = 0
+    let page_count: u64 = 0
+    let cache_blake3 = ""
+    let valid_v2 = false
+    for line in txt.split("\n") {
+        let t = line.trim()
+        if t == "v2" {
+            valid_v2 = true
+        } else if t.starts_with("repo_id=") {
+            repo_id = t[8..t.len()].clone()
+        } else if t.starts_with("stream_id=") {
+            stream_id = t[10..t.len()].clone()
+        } else if t.starts_with("entry_seq=") {
+            if (try std.text.parse_u64(t[10..t.len()])).ok() is .Some(v) {
+                entry_seq = v
+            }
+        } else if t.starts_with("manifest_digest=") {
+            manifest_digest = t[16..t.len()].clone()
+        } else if t.starts_with("page_size=") {
+            if (try std.text.parse_u64(t[10..t.len()])).ok() is .Some(v) {
+                page_size = v.to_u32()
+            }
+        } else if t.starts_with("page_count=") {
+            if (try std.text.parse_u64(t[11..t.len()])).ok() is .Some(v) {
+                page_count = v
+            }
+        } else if t.starts_with("cache_blake3=") {
+            cache_blake3 = t[13..t.len()].clone()
+        }
+    }
+    if !valid_v2 || repo_id.is_empty() || entry_seq == 0u64 || manifest_digest.is_empty() || page_size == 0u32 || cache_blake3.is_empty() {
+        return .None
+    }
+    .Some(SqliteCacheMeta {
+        repo_id: repo_id,
+        stream_id: stream_id,
+        entry_seq: entry_seq,
+        manifest_digest: manifest_digest,
+        page_size: page_size,
+        page_count: page_count,
+        cache_blake3: cache_blake3,
+    })
+}
+
+priv fn save_sqlite_cache_meta(state_path: str, meta: SqliteCacheMeta) needs { Native, std.sys.Fs } fails { Error } {
+    let body = "v2\nrepo_id=${meta.repo_id}\nstream_id=${meta.stream_id}\nentry_seq=${meta.entry_seq}\nmanifest_digest=${meta.manifest_digest}\npage_size=${meta.page_size}\npage_count=${meta.page_count}\ncache_blake3=${meta.cache_blake3}\n"
+    write_private_durable(state_path, std.bytes.of_str(body).view_of())?
+}
+
+priv struct SqliteProjectCtx {
+    repo_dir: str
+    repo_id: str
+    stream_id: str
+    sequence: u64
+    manifest_digest: str
+    output_dir: str
+    human_label: str
+    fallback_env_id: str
+}
+
+priv fn find_cached_prev_entry(
+    manifests: Vec<ManifestRecord>,
+    meta: SqliteCacheMeta,
+    rel_path: str,
+) -> Option<FileEntry> {
+    for m in manifests {
+        if m.sequence == meta.entry_seq {
+            if m.digest != meta.manifest_digest {
+                return .None
+            }
+            for e in m.batch.entries {
+                if e.rel_path == rel_path && (e.kind is .SqliteSnapshot) {
+                    return .Some(e.clone())
+                }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn project_one_sqlite_entry(
+    ctx: SqliteProjectCtx,
+    entry: FileEntry,
+    manifests: Vec<ManifestRecord>,
+    masker: SecretMasker,
+    mut pack_cache: Map<str, Vec<u8>>,
+    mut telemetry: TelemetryRun,
+) -> (bool, u64, u64) needs { Native, std.sys.Fs } fails { Error } {
+    // Zero-disk in-RAM `sqlite_master` B-tree pre-filter: withhold non-T3 SQLite
+    // databases (e.g. Codex/Antigravity DBs) immediately with ZERO bytes written to SSD!
+    if !sqlite_snapshot_might_be_t3(ctx.repo_dir, entry, mut pack_cache, mut telemetry)? {
+        return (false, 0u64, 0u64)
+    }
+
+    // Keep persistent materialized SQLite cache strictly inside private `repo_dir/tmp/sqlite-cache`
+    // (0700), NEVER inside the searchable `output_dir`, and reject symlinks at every path
+    // component so a symlink from `<repo>/tmp/sqlite-cache` into `output_dir` can NEVER publish
+    // raw unmasked SQLite bytes into the searchable projection tree!
+    let cache_dir = "${ctx.repo_dir}/tmp/sqlite-cache"
+    let key = blake3_hex(std.bytes.of_str("${ctx.stream_id}\0${entry.rel_path}").view_of())[0..32]
+    let cache_db = "${cache_dir}/${key}.sqlite"
+    let cache_state = "${cache_dir}/${key}.state"
+    ensure_private_parent_dir(cache_db, ctx.repo_dir)?
+    ensure_private_parent_dir(cache_state, ctx.repo_dir)?
+    let cache_canon = canonicalize_for_overlap(cache_dir)
+    let out_canon_chk = canonicalize_for_overlap(ctx.output_dir)
+    if paths_overlap(cache_canon, out_canon_chk) {
+        fail error(
+            .UnsafeRelativePath,
+            "SQLite cache directory ${cache_canon} overlaps projection output ${out_canon_chk}",
+        )
+    }
+
+    let used_incremental = false
+    let cache_meta_opt = load_sqlite_cache_meta(cache_state)
+    if cache_meta_opt is .Some(meta) {
+        if meta.repo_id == ctx.repo_id
+            && meta.stream_id == ctx.stream_id
+            && meta.page_size == entry.sqlite_page_size
+            && !entry.sqlite_segments.is_empty()
+        {
+            let expected_len = meta.page_count * meta.page_size.to_u64()
+            let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(cache_db)
+            if st_res is .Ok(st) {
+                if (st.kind is .File) && st.len == expected_len {
+                    // Cryptographically verify the cached SQLite file's BLAKE3 before
+                    // trusting it for incremental patching, so silent same-length bit-rot
+                    // or tampering can NEVER falsify projected search history!
+                    let actual_b3 = blake3_file_streaming(cache_db, mut telemetry)
+                    if actual_b3 is .Some(b3) {
+                        if b3 == meta.cache_blake3 {
+                            if find_cached_prev_entry(manifests, meta, entry.rel_path) is .Some(prev_entry) {
+                                let patch_res = try patch_sqlite_snapshot_in_place(
+                                    ctx.repo_dir,
+                                    prev_entry,
+                                    entry,
+                                    cache_db,
+                                    mut pack_cache,
+                                    mut telemetry,
+                                )
+                                if patch_res is .Ok(bytes_patched) {
+                                    telemetry.logical_bytes_written += bytes_patched
+                                    used_incremental = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !used_incremental {
+        let tmp_db = "${cache_dir}/${key}.tmp-${ctx.sequence}.sqlite"
+        ensure_private_parent_dir(tmp_db, ctx.repo_dir)?
+        let db_written = reconstruct_sqlite_snapshot_to_file(
+            ctx.repo_dir,
+            entry,
+            tmp_db,
+            mut pack_cache,
+            mut telemetry,
+        )?
+        telemetry.logical_bytes_written += db_written
+        rename_atomic_path(tmp_db, cache_db)?
+    }
+
+    let cursor_opt = match try t3_cursor_open_db(cache_db) {
+        .Ok(opt) => opt
+        .Err(err) => {
+            if !used_incremental {
+                let _r1 = remove_temp_best_effort(cache_db)
+                let _r2 = remove_temp_best_effort(cache_state)
+                fail err
+            }
+            // Self-heal if cached DB was externally corrupted: rebuild cleanly and retry once.
+            let _r1 = remove_temp_best_effort(cache_db)
+            let _r2 = remove_temp_best_effort(cache_state)
+            let tmp_db = "${cache_dir}/${key}.rebuild-${ctx.sequence}.sqlite"
+            ensure_private_parent_dir(tmp_db, ctx.repo_dir)?
+            let db_written = reconstruct_sqlite_snapshot_to_file(
+                ctx.repo_dir,
+                entry,
+                tmp_db,
+                mut pack_cache,
+                mut telemetry,
+            )?
+            telemetry.logical_bytes_written += db_written
+            rename_atomic_path(tmp_db, cache_db)?
+            t3_cursor_open_db(cache_db)?
+        }
+    }
+
+    let .Some(cursor_h) = cursor_opt else {
+        // Non-T3 SQLite database (withheld fail-closed): drop cache immediately so it consumes zero disk.
+        let _r1 = remove_temp_best_effort(cache_db)
+        let _r2 = remove_temp_best_effort(cache_state)
+        return (false, 0u64, 0u64)
+    }
+    defer t3_cursor_close_db(cursor_h)
+
+    let (vis_rel, mc_rel) = safe_projected_rel_path(entry.rel_path, masker)
+    let out_canon = match canonical_realpath(ctx.output_dir) {
+        .Some(p) => p
+        .None => ctx.output_dir.clone()
+    }
+    let out_tag = blake3_hex(std.bytes.of_str(out_canon).view_of())[0..24]
+    let state_root = "${ctx.repo_dir}/tmp/t3-state/${out_tag}"
+    ensure_private_parent_dir("${state_root}/probe", ctx.repo_dir)?
+    let state_canon = canonicalize_for_overlap(state_root)
+    if paths_overlap(state_canon, out_canon_chk) {
+        fail error(
+            .UnsafeRelativePath,
+            "T3 projection state directory ${state_canon} overlaps projection output ${out_canon_chk}",
+        )
+    }
+    let (n_files, mc) = project_t3_cursor_streaming(
+        cursor_h,
+        T3ProjectTarget {
+            stream_id: ctx.stream_id.clone(),
+            stem: vis_rel,
+            output_dir: ctx.output_dir.clone(),
+            state_root: state_root,
+            human_label: ctx.human_label.clone(),
+            fallback_env_id: ctx.fallback_env_id.clone(),
+        },
+        masker,
+        mut telemetry,
+    )?
+
+    let new_cache_b3 = match blake3_file_streaming(cache_db, mut telemetry) {
+        .Some(h) => h
+        .None => fail error(.Io, "failed to hash materialized SQLite cache ${cache_db}")
+    }
+    save_sqlite_cache_meta(
+        cache_state,
+        SqliteCacheMeta {
+            repo_id: ctx.repo_id.clone(),
+            stream_id: ctx.stream_id.clone(),
+            entry_seq: ctx.sequence,
+            manifest_digest: ctx.manifest_digest.clone(),
+            page_size: entry.sqlite_page_size,
+            page_count: entry.sqlite_page_count,
+            cache_blake3: new_cache_b3,
+        },
+    )?
+    (true, n_files, mc + mc_rel)
+}
+
+pub struct ProjectOptions {
+    pub stream_filter: str = ""
+    pub stream_filters: Vec<str> = []
+    pub human_label: str = "human"
+    pub timezone: str = ""
+    pub compress_tool_output: bool = false
+}
+
+pub fn run_project(
+    repo_dir: str,
+    output_dir: str,
+    stream_filter: str,
+) -> (ProjectSummary, TelemetryReport) needs { Native, std.sys.Fs, std.sys.Clock } fails { Error } {
+    run_project_with_options(
+        repo_dir,
+        output_dir,
+        ProjectOptions { stream_filter: stream_filter.clone(), human_label: "human", timezone: "" },
+    )?
+}
+
+priv fn session_base_stem(rel_path: str) -> str {
+    if rel_path.ends_with(".jsonl.zst") && rel_path.len() > 10u64 {
+        return rel_path[0..rel_path.len() - 10u64].clone()
+    }
+    if rel_path.ends_with(".jsonl") && rel_path.len() > 6u64 {
+        return rel_path[0..rel_path.len() - 6u64].clone()
+    }
+    rel_path.clone()
+}
+
+priv fn format_u64_list(xs: [u64]) -> str {
+    let parts: Vec<str> = []
+    for x in xs {
+        parts.push("${x}")
+    }
+    std.text.join(parts, ", ")
+}
+
+pub fn run_project_with_options(
+    repo_dir: str,
+    output_dir: str,
+    options: ProjectOptions,
+) -> (ProjectSummary, TelemetryReport) needs { Native, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let human_label = options.human_label
+    let compress_tool_output = options.compress_tool_output
+    set_process_timezone(options.timezone)?
+    verify_repo_exists(repo_dir)?
+    // Reject overlapping raw archive repository and masked projection output directories
+    // (e.g. `--out <repo>/tmp`), so raw unmasked caches inside `<repo>/tmp/` can NEVER
+    // appear inside the searchable projection tree!
+    let repo_canon = canonicalize_for_overlap(repo_dir)
+    let out_canon = canonicalize_for_overlap(output_dir)
+    if paths_overlap(repo_canon, out_canon) {
+        fail error(
+            .InvalidConfig,
+            "projection output directory ${out_canon} overlaps raw archive repository ${repo_canon}; place masked search output outside the raw repository",
+        )
+    }
+    let telemetry = start_telemetry("project")
+    make_private_dir_nofollow(output_dir)?
+    make_private_dir_nofollow("${output_dir}/conversation")?
+    make_private_dir_nofollow("${output_dir}/tool-output-and-context")?
+
+    let status_path = "${output_dir}/status.txt"
+    let status_exists = std.sys.Fs.exists(status_path) catch { std.sys.IoError { .. } => false }
+    if !status_exists {
+        let started_str = format_local_now()
+        let first_build = "bitter-lesson-agent-logs: first full build running since ${started_str}. Results are incomplete until it finishes.\n"
+        write_private_durable(status_path, std.bytes.of_str(first_build).view_of())?
+    }
+
+    let masker = create_secret_masker()?
+    let cursor = load_cursor(output_dir)?
+    let all_streams = list_streams(repo_dir)?
+    let requested_streams: Vec<str> = []
+    let req_seen: Set<str> = Set.new()
+    if !options.stream_filter.is_empty() && req_seen.insert(options.stream_filter.clone()) {
+        requested_streams.push(options.stream_filter.clone())
+    }
+    for sf in options.stream_filters {
+        if !sf.is_empty() && req_seen.insert(sf.clone()) {
+            requested_streams.push(sf.clone())
+        }
+    }
+    let streams: Vec<str> = if requested_streams.is_empty() {
+        all_streams
+    } else {
+        let available: Set<str> = Set.new()
+        for s in all_streams {
+            let _ = available.insert(s.clone())
+        }
+        let filtered: Vec<str> = []
+        for want in requested_streams {
+            if !available.contains(want) {
+                if options.stream_filters.is_empty() {
+                    fail error(.NotFound, "stream ${want} not found in repository ${repo_dir}")
+                }
+                continue
+            }
+            filtered.push(want.clone())
+        }
+        filtered
+    }
+
+    let summary = ProjectSummary {
+        streams_processed: 0,
+        batches_processed: 0,
+        files_projected: 0,
+        files_withheld_unknown: 0,
+        secrets_masked: 0,
+    }
+    let repo_id = store_repo_id(repo_dir)?
+    let pack_cache: Map<str, Vec<u8>> = Map.new()
+    let stream_status_lines: Vec<str> = []
+    let gap_status_lines: Vec<str> = []
+    let unreadable_status_lines: Vec<str> = []
+
+    for stream_id in streams {
+        let head = read_stream_head(repo_dir, stream_id)?
+        verify_stream_manifest_chain(repo_dir, stream_id, head)?
+        let manifests = list_stream_manifests(repo_dir, stream_id)?
+        let last_seq: u64 = 0
+        let new_last_digest = ""
+        if cursor.lookup(stream_id) is .Some(c) {
+            if c.last_sequence > 0u64 {
+                if c.last_sequence > head.sequence {
+                    fail error(
+                        .BrokenManifestChain,
+                        "projection cursor for stream ${stream_id} (seq=${c.last_sequence}) exceeds repository HEAD (seq=${head.sequence}); repository history mismatch",
+                    )
+                }
+                let matched_digest = for m in manifests {
+                    if m.sequence == c.last_sequence {
+                        if m.digest != c.last_digest {
+                            fail error(
+                                .BrokenManifestChain,
+                                "projection cursor digest for stream ${stream_id} seq=${c.last_sequence} disagrees with repository history; use a separate --out directory per repository",
+                            )
+                        }
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !matched_digest {
+                    fail error(
+                        .BrokenManifestChain,
+                        "projection cursor seq=${c.last_sequence} not found in repository stream ${stream_id}",
+                    )
+                }
+            }
+            last_seq = c.last_sequence
+            new_last_digest = c.last_digest.clone()
+        }
+        let new_last_seq = last_seq
+        let latest_env_entries: Map<str, FileEntry> = Map.new()
+        let resolved_env_ids: Map<str, str> = Map.new()
+
+        for m in manifests {
+            if m.sequence > head.sequence {
+                continue
+            }
+            for e in m.batch.entries {
+                if (e.kind is .RegularFile) && (e.rel_path == "environment-id" || e.rel_path.ends_with("/environment-id")) {
+                    let ed = rel_path_dir(e.rel_path)
+                    latest_env_entries.insert(ed.clone(), e.clone())
+                    let _ = resolved_env_ids.remove(ed)
+                }
+            }
+            for del_p in m.batch.deleted_paths {
+                if del_p == "environment-id" || del_p.ends_with("/environment-id") {
+                    let ed = rel_path_dir(del_p)
+                    let _ = latest_env_entries.remove(ed.clone())
+                    let _ = resolved_env_ids.remove(ed)
+                }
+            }
+            if m.sequence <= last_seq {
+                continue
+            }
+            validate_required_features(m.batch.required_features)?
+            // When both `foo.jsonl` and `foo.jsonl.zst` exist in the same batch,
+            // project only the newer one to `foo.txt` (matching Go agent-history-projection).
+            let winner_rel_by_stem: Map<str, str> = Map.new()
+            let winner_mtime_by_stem: Map<str, i64> = Map.new()
+            for ce in m.batch.entries {
+                if (ce.kind is .RegularFile) && is_projectable_session_log(ce.rel_path) {
+                    let stem = session_base_stem(ce.rel_path)
+                    let take = match winner_mtime_by_stem.lookup(stem) {
+                        .None => true
+                        .Some(prev_mt) => ce.mtime_unix_ns > prev_mt || (ce.mtime_unix_ns == prev_mt && ce.rel_path.ends_with(".jsonl.zst"))
+                    }
+                    if take {
+                        winner_mtime_by_stem.insert(stem.clone(), ce.mtime_unix_ns)
+                        winner_rel_by_stem.insert(stem, ce.rel_path.clone())
+                    }
+                }
+            }
+            for e in m.batch.entries {
+                if e.kind is .SqliteSnapshot {
+                    let db_dir = rel_path_dir(e.rel_path)
+                    let fallback_env = match resolved_env_ids.lookup(db_dir) {
+                        .Some(v) => v.clone()
+                        .None => {
+                            let computed = match latest_env_entries.lookup(db_dir) {
+                                .Some(env_entry) => {
+                                    let eb_res = try reconstruct_regular_file(
+                                        repo_dir,
+                                        env_entry,
+                                        mut pack_cache,
+                                        mut telemetry,
+                                    )
+                                    match eb_res {
+                                        .Ok(eb) => match (try std.text.from_utf8(eb)).ok() {
+                                            .Some(s) => s.trim().clone()
+                                            .None => ""
+                                        }
+                                        .Err(_) => ""
+                                    }
+                                }
+                                .None => ""
+                            }
+                            resolved_env_ids.insert(db_dir, computed.clone())
+                            computed
+                        }
+                    }
+                    let (was_t3, n_files, mc) = project_one_sqlite_entry(
+                        SqliteProjectCtx {
+                            repo_dir: repo_dir.clone(),
+                            repo_id: repo_id.clone(),
+                            stream_id: stream_id.clone(),
+                            sequence: m.sequence,
+                            manifest_digest: m.digest.clone(),
+                            output_dir: output_dir.clone(),
+                            human_label: human_label.clone(),
+                            fallback_env_id: fallback_env,
+                        },
+                        e,
+                        manifests,
+                        masker,
+                        mut pack_cache,
+                        mut telemetry,
+                    )?
+                    if !was_t3 {
+                        summary.files_withheld_unknown += 1
+                    } else {
+                        summary.secrets_masked += mc
+                        summary.files_projected += n_files
+                    }
+                    continue
+                }
+                if e.kind is .Directory {
+                    continue
+                }
+                if !(e.kind is .RegularFile) {
+                    // Fail closed on binary/special entries: keep privately archived.
+                    summary.files_withheld_unknown += 1
+                    continue
+                }
+                let is_sess = is_projectable_session_log(e.rel_path)
+                let is_jsonl = is_sess && e.rel_path.ends_with(".jsonl")
+                let is_jsonl_zst = is_sess && e.rel_path.ends_with(".jsonl.zst")
+                let is_tool_file = is_copied_tool_file(e.rel_path)
+                if !is_jsonl && !is_jsonl_zst && !is_tool_file {
+                    summary.files_withheld_unknown += 1
+                    continue
+                }
+                if is_jsonl || is_jsonl_zst {
+                    let stem = session_base_stem(e.rel_path)
+                    if winner_rel_by_stem.lookup(stem) is .Some(wrel) {
+                        if wrel != e.rel_path {
+                            continue
+                        }
+                    }
+                }
+
+                let (vis_rel, mc_path) = safe_projected_rel_path("${stream_id}/${e.rel_path}", masker)
+                summary.secrets_masked += mc_path
+                if is_jsonl_zst {
+                    let base_stem = vis_rel[0..vis_rel.len() - 10u64]
+                    let out_leaf = "${base_stem}.txt"
+                    match project_regular_jsonl_streaming(
+                        repo_dir,
+                        e,
+                        true,
+                        output_dir,
+                        out_leaf,
+                        compress_tool_output,
+                        masker,
+                        mut pack_cache,
+                        mut telemetry,
+                    )? {
+                        .Some((mc, bad_lines)) => {
+                            summary.secrets_masked += mc
+                            summary.files_projected += 1
+                            if !bad_lines.is_empty() {
+                                let (mpath, _) = mask_secrets(masker, e.rel_path)
+                                unreadable_status_lines.push(
+                                    "Raw log with unreadable lines: ${stream_id}/${mpath}: lines [${format_u64_list(bad_lines.view_of())}]",
+                                )
+                            }
+                        }
+                        .None => {
+                            summary.files_withheld_unknown += 1
+                        }
+                    }
+                    continue
+                }
+                if is_tool_file {
+                    match project_tool_file_streaming(
+                        repo_dir,
+                        e,
+                        output_dir,
+                        vis_rel,
+                        compress_tool_output,
+                        masker,
+                        mut pack_cache,
+                        mut telemetry,
+                    )? {
+                        .Some(mc) => {
+                            summary.secrets_masked += mc
+                            summary.files_projected += 1
+                        }
+                        .None => {
+                            summary.files_withheld_unknown += 1
+                        }
+                    }
+                } else {
+                    let base_stem = vis_rel[0..vis_rel.len() - 6u64]
+                    let out_leaf = "${base_stem}.txt"
+                    match project_regular_jsonl_streaming(
+                        repo_dir,
+                        e,
+                        false,
+                        output_dir,
+                        out_leaf,
+                        compress_tool_output,
+                        masker,
+                        mut pack_cache,
+                        mut telemetry,
+                    )? {
+                        .Some((mc, bad_lines)) => {
+                            summary.secrets_masked += mc
+                            summary.files_projected += 1
+                            if !bad_lines.is_empty() {
+                                let (mpath, _) = mask_secrets(masker, e.rel_path)
+                                unreadable_status_lines.push(
+                                    "Raw log with unreadable lines: ${stream_id}/${mpath}: lines [${format_u64_list(bad_lines.view_of())}]",
+                                )
+                            }
+                        }
+                        .None => {
+                            summary.files_withheld_unknown += 1
+                        }
+                    }
+                }
+            }
+            summary.batches_processed += 1
+            new_last_seq = m.sequence
+            new_last_digest = m.digest.clone()
+        }
+
+        if new_last_seq > last_seq {
+            cursor.insert(
+                stream_id.clone(),
+                ProjectionCursorEntry {
+                    stream_id: stream_id.clone(),
+                    last_sequence: new_last_seq,
+                    last_digest: new_last_digest,
+                },
+            )
+            summary.streams_processed += 1
+        }
+        let committed_str = if manifests.is_empty() {
+            "never"
+        } else {
+            let tip = manifests[manifests.len() - 1u64]
+            for g in tip.batch.gaps {
+                let (mgp, _) = mask_secrets(masker, g.rel_path)
+                gap_status_lines.push("Active capture gap: ${stream_id}/${mgp}: ${g.reason}")
+            }
+            format_epoch_ns_local(tip.batch.committed_at_unix_ns)
+        }
+        stream_status_lines.push("${stream_id}: last batch committed ${committed_str} (head seq=${head.sequence}, projected_seq=${new_last_seq})")
+    }
+
+    save_cursor(output_dir, cursor)?
+    telemetry.files_captured = summary.files_projected
+    let report = finish_telemetry(telemetry)
+    let finished_str = format_local_now()
+    let elapsed_s = report.elapsed_ms / 1000u64
+    let status_buf = std.bytes.Bytes.new()
+    status_buf.push_str("bitter-lesson-agent-logs: last run finished ${finished_str}, took ${elapsed_s}s.\n")
+    for sl in stream_status_lines {
+        status_buf.push_str("${sl}\n")
+    }
+    status_buf.push_str(
+        "Files projected in the last run: ${summary.files_projected} (withheld: ${summary.files_withheld_unknown}, secrets masked: ${summary.secrets_masked}).\n",
+    )
+    for ul in unreadable_status_lines {
+        status_buf.push_str("${ul}\n")
+    }
+    for gl in gap_status_lines {
+        status_buf.push_str("${gl}\n")
+    }
+    if gap_status_lines.is_empty() {
+        status_buf.push_str("Failed files: none.\n")
+    } else {
+        status_buf.push_str("Failed files: ${gap_status_lines.len()} capture gap(s) reported above.\n")
+    }
+    write_private_durable(status_path, status_buf.view_of())?
+    (summary, report)
+}

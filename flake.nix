@@ -12,6 +12,7 @@
       packages = forAllSystems (system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
+          hasBlood = builtins.elem system [ "aarch64-darwin" "x86_64-linux" "aarch64-linux" ];
 
           stripShebang = path:
             pkgs.lib.removePrefix "#!/usr/bin/env bash\n" (builtins.readFile path);
@@ -47,6 +48,10 @@
           # archives carry it.
           skill = import ./nix/skill.nix { inherit pkgs; lib = pkgs.lib; } { };
 
+          bitter-logs-pkg = pkgs.lib.optionalAttrs hasBlood {
+            bitter-logs = pkgs.callPackage ./nix/blood-package.nix { };
+          };
+
           default = pkgs.symlinkJoin {
             name = "bitter-lesson-agent-logs-bundle";
             paths = [ bitter-lesson-agent-logs ship ];
@@ -54,7 +59,7 @@
         in
         {
           inherit default bitter-lesson-agent-logs ship skill;
-        }
+        } // bitter-logs-pkg
       );
 
       # Everything the
@@ -76,5 +81,7 @@
 
       darwinModules.default = import ./nix/darwin-module.nix { inherit self; };
       nixosModules.default = import ./nix/nixos-module.nix { inherit self; };
+      darwinModules.bitter-logs = (import ./nix/blood-module.nix { inherit self; }).darwinModule;
+      nixosModules.bitter-logs = (import ./nix/blood-module.nix { inherit self; }).nixosModule;
     };
 }

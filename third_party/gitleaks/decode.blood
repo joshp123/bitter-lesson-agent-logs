@@ -1,0 +1,423 @@
+/// Finds encoded values in text and decodes them in place, one layer per pass.
+namespace gitleaks
+
+/// From one offset to another. Offsets can go below zero while they are mapped back.
+@derive(Copy, Eq)
+struct Span { start: i64, end: i64 }
+
+/// Touching counts too.
+priv fn Span.overlaps(s: Span, o: Span) -> bool { o.start <= s.end && o.end >= s.start }
+priv fn Span.contains(s: Span, o: Span) -> bool { s.start <= o.start && o.end <= s.end }
+priv fn Span.merge(s: Span, o: Span) -> Span { Span { start: std.num.min(s.start, o.start), end: std.num.max(s.end, o.end) } }
+
+@derive(Copy, Eq)
+enum Encoding { Percent, Unicode, Hex, Base64 }
+
+priv fn Encoding.bit(e: Encoding) -> u8 { match e { .Percent => 1, .Unicode => 2, .Hex => 4, .Base64 => 8 } }
+priv fn Encoding.name(e: Encoding) -> str { match e { .Percent => "percent", .Unicode => "unicode", .Hex => "hex", .Base64 => "base64" } }
+
+/// A value that was decoded.
+struct Segment {
+    /// Where it is in the text before any decoding.
+    original: Span
+    /// Where it was in the text before this pass, and where it is after.
+    encoded: Span
+    decoded: Span
+    value: Vec<u8>
+    /// One bit for every encoding it went through.
+    encodings: u8
+}
+
+@derive(Copy)
+priv struct Found { encoding: Encoding, at: Span }
+
+/// The segments of every pass so far.
+struct Decoder {
+    passes: Vec<Vec<Segment>>
+}
+
+/// Decode what is encoded in `text`. Nothing when there is nothing to decode.
+fn Decoder.decode(mut d: Decoder, text: [u8], mut logs: Logs) -> Option<Vec<u8>> {
+    let segments: Vec<Segment> = []
+    let shift: i64 = 0
+    for found in encoded_values(text) {
+        let source: [u8] = text[found.at.start.to_u64()..found.at.end.to_u64()]
+        let value = match found.encoding {
+            .Percent => decode_percent(source),
+            .Unicode => decode_unicode(source),
+            .Hex => decode_hex(source),
+            .Base64 => decode_base64(source),
+        }
+        if value.is_empty() { continue }
+        let start = found.at.start + shift
+        let encodings = found.encoding.bit()
+        if !d.passes.is_empty() {
+            for p in reached(d.passes[d.passes.len() - 1], found.at) { encodings = encodings | p.encodings }
+        }
+        let original = d.to_original(d.passes.len(), found.at)
+        if logs.wants(.Debug) {
+            logs.say(
+                .Debug,
+                "segment found: original=[${original.start},${original.end}] pos=[${found.at.start},${found.at.end}]: ${quoted(source)} -> ${quoted(value)}",
+                [text_field("decoder", found.encoding.name())],
+            )
+        }
+        shift += value.len().to_i64() - source.len().to_i64()
+        segments.push(Segment {
+            original, encoded: found.at, decoded: Span { start, end: start + value.len().to_i64() }, value, encodings,
+        })
+    }
+    if segments.is_empty() { return .None }
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    let at: u64 = 0
+    for s in segments {
+        out.push_bytes(text[at..s.encoded.start.to_u64()])
+        out.push_bytes(s.value)
+        at = s.encoded.end.to_u64()
+    }
+    out.push_bytes(text[at..text.len()])
+    d.passes.push(move segments)
+    .Some(out)
+}
+
+/// Where a span of the text after `depth` passes came from in the original text.
+priv fn Decoder.to_original(d: Decoder, depth: u64, span: Span) -> Span {
+    let at = span
+    for k in 0..depth {
+        let up = map_up(d.passes[depth - 1 - k], .None, at)
+        if up.1 { return up.0 }
+        if up.0.end == 0 { return at }
+        at = up.0
+    }
+    at
+}
+
+/// The first segment that doesn't end before `span` starts. They are in order.
+priv fn first_reached(segments: Vec<Segment>, span: Span) -> u64 {
+    let low: u64 = 0
+    let high = segments.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if segments[middle].decoded.end < span.start { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// The segments whose decoded text overlaps `span`.
+priv fn reached(segments: Vec<Segment>, span: Span) -> [Segment] from { segments } {
+    let from = first_reached(segments, span)
+    let to = from
+    while to < segments.len() && segments[to].decoded.start <= span.end { to += 1 }
+    segments[from..to]
+}
+
+/// Map a decoded span to where it was encoded. True when that is already the original place.
+/// `only` limits the segments. The end is 0 when none of them has a part of it.
+priv fn map_up(segments: Vec<Segment>, only: Option<Vec<u64>>, span: Span) -> (Span, bool) {
+    let encoded = Span { start: 0, end: 0 }
+    for i in first_reached(segments, span)..segments.len() {
+        let p = segments[i]
+        if p.decoded.start > span.end { break }
+        if only is .Some(list) && !list.contains(i) { continue }
+        if p.decoded.contains(span) { return (p.original, true) }
+        let whole = p.decoded.merge(span)
+        let part = Span {
+            start: p.encoded.start + whole.start - p.decoded.start, end: p.encoded.end + whole.end - p.decoded.end,
+        }
+        encoded = if encoded.end == 0 { part } else { encoded.merge(part) }
+    }
+    (encoded, false)
+}
+
+/// The segments of the last pass that a span of its text overlaps.
+fn Decoder.touching(d: Decoder, start: u64, end: u64) -> Vec<u64> {
+    let span = Span { start: start.to_i64(), end: end.to_i64() }
+    let segments = d.passes[d.passes.len() - 1]
+    let from = first_reached(segments, span)
+    [i for i in from..from + reached(segments, span).len()]
+}
+
+/// Where a match in the decoded text is in the original.
+fn Decoder.adjust(d: Decoder, touching: Vec<u64>, start: u64, end: u64) -> (u64, u64) {
+    let span = Span { start: start.to_i64(), end: end.to_i64() }
+    let depth = d.passes.len()
+    let (up, done) = map_up(d.passes[depth - 1], .Some(touching.clone()), span)
+    let at = if done { up } else if up.end == 0 { span } else { d.to_original(depth - 1, up) }
+    (std.num.max(at.start, 0).to_u64(), std.num.max(at.end, 0).to_u64())
+}
+
+fn Decoder.tags(d: Decoder, touching: Vec<u64>) -> Vec<str> {
+    let bits: u8 = 0
+    for i in touching { bits = bits | d.passes[d.passes.len() - 1][i].encodings }
+    let out: Vec<str> = []
+    for e in [Encoding.Percent, Encoding.Unicode, Encoding.Hex, Encoding.Base64] {
+        if bits & e.bit() != 0 { out.push("decoded:${e.name()}") }
+    }
+    out.push("decode-depth:${d.passes.len()}")
+    out
+}
+
+/// The lines of the decoded text that the segments are on.
+fn Decoder.lines(d: Decoder, touching: Vec<u64>, text: [u8]) -> [u8] from { text } {
+    let whole = d.passes[d.passes.len() - 1][touching[0]].decoded
+    for i in touching { whole = whole.merge(d.passes[d.passes.len() - 1][i].decoded) }
+    let start = whole.start.to_u64()
+    while start > 0 && text[start] != '\n' { start -= 1 }
+    text[start..std.bytes.find_byte(text, whole.end.to_u64(), text.len(), '\n')]
+}
+
+/// Every encoded value in `text`. Where two touch, the one that is less specific waits for the next pass.
+priv fn encoded_values(text: [u8]) -> Vec<Found> {
+    let all: Vec<Found> = []
+    let at: u64 = 0
+    // Up to here there may be something.
+    let near: u64 = 0
+    while at < text.len() {
+        if at >= near {
+            let (start, stop) = skip_plain(text, at)
+            at = start
+            near = stop
+        }
+        if at == text.len() { break }
+        let b = text[at]
+        let kind = KINDS[b.to_u64()]
+        if kind == 0 {
+            at += 1
+            continue
+        }
+        if kind == 3 {
+            let end = if b == '%' { percent_end(text, at) } else { escapes_end(text, at) }
+            if end == at { at += 1 } else {
+                all.push(found_at(if b == '%' { .Percent } else { .Unicode }, at, end))
+                at = end
+            }
+            continue
+        }
+        let end = at + 1
+        while end < text.len() && in_run(text[end]) { end += 1 }
+        at = run_values(text, at, end, mut all)
+    }
+    let out: Vec<Found> = []
+    for i in 0..all.len() {
+        let f = all[i]
+        if i > 0 && f.at.overlaps(all[i - 1].at) && all[i - 1].encoding.bit() < f.encoding.bit() { continue }
+        if i + 1 < all.len() && f.at.overlaps(all[i + 1].at) && all[i + 1].encoding.bit() < f.encoding.bit() { continue }
+        out.push(f)
+    }
+    out
+}
+
+/// Go past the text from `at` that has nothing encoded in it for certain. `at` must not be inside a run. Returns
+/// where to look, never inside a run either, and up to where that is worth it.
+priv fn skip_plain(text: [u8], at: u64) -> (u64, u64) {
+    // The last 15 bytes of the block before that are in a run, and whether its last one is a `U`.
+    let tail: u64 = 0
+    let tail_u: u64 = 0
+    let i = at
+    while i + 64 <= text.len() {
+        let v = std.simd.u8x64.load(text, i)
+        let low = v | 32u8
+        let plus = (v == '+').bitmask()
+        let letters = (std.simd.u8x64.in_range(low, 'a', 'z') & (v >= 'A')) | std.simd.u8x64.in_range(v, '0', '9')
+        let runs = (letters | (v == '_') | (v == '-') | (v == '/')).bitmask() | plus
+        let marks = ((v == '%') | (v == '\\')).bitmask()
+        // Every bit that 15 more in a run come before.
+        let a = runs & (runs << 1 | tail >> 63)
+        let a_tail = tail & tail << 1
+        let b = a & (a << 2 | a_tail >> 62)
+        let b_tail = a_tail & a_tail << 2
+        let c = b & (b << 4 | b_tail >> 60)
+        let c_tail = b_tail & b_tail << 4
+        let long = c & (c << 8 | c_tail >> 56)
+        let u = (v == 'U').bitmask()
+        let points = plus & (u << 1 | tail_u)
+        if marks | long | points != 0 {
+            let start = i + (marks | long | points).trailing_zeros()
+            while start > at && in_run(text[start - 1]) { start -= 1 }
+            return (start, i + 64)
+        }
+        tail = runs
+        tail_u = u >> 63
+        i += 64
+    }
+    let start = i
+    while start > at && in_run(text[start - 1]) { start -= 1 }
+    (start, text.len())
+}
+
+priv fn found_at(encoding: Encoding, start: u64, end: u64) -> Found {
+    Found { encoding, at: Span { start: start.to_i64(), end: end.to_i64() } }
+}
+
+/// 2 for a hex digit, 1 for another base64 character, 3 for `%` and a backslash, 0 for the rest.
+priv const KINDS: [u8; 256] = byte_kinds()
+
+priv fn byte_kinds() -> [u8; 256] {
+    let out: [u8; 256] = [0u8; 256]
+    for b in 0..256u64 {
+        let hex = (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+        let letter = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 43 || b == 45 || b == 47
+        out[b] = if hex { 2u8 } else if letter { 1u8 } else if b == 37 || b == 92 { 3u8 } else { 0u8 }
+    }
+    out
+}
+
+priv fn in_run(b: u8) -> bool { KINDS[b.to_u64()] == 1 || KINDS[b.to_u64()] == 2 }
+
+fn is_hex(b: u8) -> bool { KINDS[b.to_u64()] == 2 }
+
+/// Add the values in `from..end`, which holds only base64 characters. Returns where to go on.
+priv fn run_values(text: [u8], from: u64, end: u64, mut out: Vec<Found>) -> u64 {
+    let at = from
+    while end - at >= 16 {
+        let stop = at
+        while stop < end && is_hex(text[stop]) { stop += 1 }
+        if stop - at >= 32 {
+            out.push(found_at(.Hex, at, stop))
+            at = stop
+            continue
+        }
+        let padded = end
+        while padded < text.len() && padded < end + 2 && text[padded] == '=' { padded += 1 }
+        out.push(found_at(.Base64, at, padded))
+        return padded
+    }
+    // `U+0041` needs white space after it, so it can only be the last thing here.
+    if end - at < 6 || text[end - 6] != 'U' { return end }
+    let stop = points_end(text, end - 6)
+    if stop == end - 6 { return end }
+    out.push(found_at(.Unicode, end - 6, stop))
+    stop
+}
+
+priv fn hex_at(text: [u8], at: u64, count: u64) -> bool {
+    if at + count > text.len() { return false }
+    for i in at..at + count { if !is_hex(text[i]) { return false } }
+    true
+}
+
+/// The end of a `%41`, or of the last one on the line.
+priv fn percent_end(text: [u8], at: u64) -> u64 {
+    if !hex_at(text, at + 1, 2) { return at }
+    let end = at + 3
+    let i = end
+    while i < text.len() && text[i] != '\n' {
+        if text[i] == '%' && hex_at(text, i + 1, 2) { end = i + 3 }
+        i += 1
+    }
+    end
+}
+
+/// The end of a run of `U+0041 `.
+priv fn points_end(text: [u8], from: u64) -> u64 {
+    let at = from
+    while at + 6 <= text.len() && text[at] == 'U' && text[at + 1] == '+' && hex_at(text, at + 2, 4) {
+        if at + 6 == text.len() { return at + 6 }
+        let b = text[at + 6]
+        if b != ' ' && b != '\n' && b != '\t' && b != '\r' && b != 12 { break }
+        at += 7
+    }
+    at
+}
+
+/// The end of a run of `\u0041` or `\\u0041`.
+priv fn escapes_end(text: [u8], from: u64) -> u64 {
+    let at = from
+    while true {
+        let i = at
+        while i < text.len() && i < at + 2 && text[i] == '\\' { i += 1 }
+        if i == at || i >= text.len() || (text[i] != 'u' && text[i] != 'U') || !hex_at(text, i + 1, 4) { return at }
+        at = i + 5
+    }
+    at
+}
+
+priv fn nibble(b: u8) -> u8 { if b <= '9' { b - '0' } else if b <= 'F' { b - 'A' + 10 } else { b - 'a' + 10 } }
+
+fn plain_ascii(b: u8) -> bool { b > 8 && b < 127 }
+
+/// Decoded, or nothing when some byte isn't plain ASCII.
+priv fn decode_percent(source: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < source.len() {
+        if source[at] == '%' && hex_at(source, at + 1, 2) {
+            let b = (nibble(source[at + 1]) << 4) | nibble(source[at + 2])
+            if !plain_ascii(b) { return [] }
+            out.push(b)
+            at += 3
+        } else {
+            out.push(source[at])
+            at += 1
+        }
+    }
+    out
+}
+
+priv fn decode_unicode(source: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at + 4 < source.len() {
+        let marked = (source[at] == '+' && source[0] == 'U') || (source[0] == '\\' && (source[at] == 'u' || source[at] == 'U'))
+        if marked {
+            let c: u32 = 0
+            for i in 1..5u64 { c = (c << 4) | nibble(source[at + i]).to_u32() }
+            push_rune(mut out, c)
+            at += 5
+        } else {
+            at += 1
+        }
+    }
+    out
+}
+
+priv fn decode_hex(source: [u8]) -> Vec<u8> {
+    if source.len() % 2 != 0 { return [] }
+    let digits = false
+    for b in source { if b <= '9' { digits = true } }
+    if !digits { return [] }
+    let out: Vec<u8> = []
+    for i in 0..source.len() / 2 {
+        let b = (nibble(source[2 * i]) << 4) | nibble(source[2 * i + 1])
+        if !plain_ascii(b) { return [] }
+        out.push(b)
+    }
+    out
+}
+
+/// Decode standard base64 with padding, or the kind for URLs without.
+priv fn decode_base64(source: [u8]) -> Vec<u8> {
+    let end = source.len()
+    while end > 0 && source[end - 1] == '=' { end -= 1 }
+    let likely = false
+    let standard = source.len() % 4 == 0
+    let for_url = end == source.len() && end % 4 != 1
+    for b in source[0..end] {
+        if b <= '9' || b == '_' { likely = true }
+        if b == '+' || b == '/' { for_url = false }
+        if b == '-' || b == '_' { standard = false }
+    }
+    if !likely || (!standard && !for_url) { return [] }
+    let out: Vec<u8> = []
+    let bits: u32 = 0
+    let have: u32 = 0
+    for b in source[0..end] {
+        bits = ((bits << 6) | six_bits(b)) & 0xffff
+        have += 6
+        if have >= 8 {
+            have -= 8
+            let c = ((bits >> have) & 255).to_u8()
+            if !plain_ascii(c) { return [] }
+            out.push(c)
+        }
+    }
+    out
+}
+
+priv fn six_bits(b: u8) -> u32 {
+    if b >= 'a' { (b - 'a').to_u32() + 26 }
+    else if b == '_' || b == '/' { 63 }
+    else if b >= 'A' { (b - 'A').to_u32() }
+    else if b >= '0' { (b - '0').to_u32() + 52 }
+    else { 62 }
+}

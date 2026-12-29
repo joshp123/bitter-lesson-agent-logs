@@ -1,0 +1,478 @@
+/// Reads private keys the way Go's `encoding/pem`, `encoding/asn1` and `crypto/x509` do, with their messages.
+namespace gitleaks
+
+priv fn bad_key(move message: str) -> BadTemplate { BadTemplate { message } }
+
+// The text around a key.
+
+/// Where the line at `from` ends without its white space, and how long all of it is.
+priv fn pem_line(data: [u8], from: u64) -> (u64, u64) {
+    let end = std.bytes.find_byte(data, from, data.len(), '\n')
+    let used = if end < data.len() { end + 1 - from } else { end - from }
+    if end < data.len() && end > from && data[end - 1] == '\r' { end -= 1 }
+    while end > from && (data[end - 1] == ' ' || data[end - 1] == '\t') { end -= 1 }
+    (end, used)
+}
+
+priv fn ends_with_dashes(text: [u8]) -> bool { text.len() >= 5 && text[text.len() - 5..text.len()] == b"-----" }
+
+/// The kind and the content of the first block.
+fn pem_block(data: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let size = data.len().to_i64()
+    let start = b"-----BEGIN "
+    // All places count from `from`, and can be before it.
+    let (from, after): (i64, i64) = (0, 0)
+    while true {
+        if after < 0 || after > size - from { return .None }
+        from += after
+        let rest = data[from.to_u64()..data.len()]
+        let .Some(found) = index_of(rest, b"\n-----END ") else { return .None }
+        let end = found.to_i64()
+        after = end + 10
+        let begin: Option<u64> = .None
+        let at = found
+        while at > 0 {
+            at -= 1
+            if at + 11 <= found && rest[at] == '-' && rest[at..at + 11] == start {
+                begin = .Some(at)
+                break
+            }
+        }
+        let .Some(b) = begin else { continue }
+        if b > 0 && rest[b - 1] != '\n' { continue }
+        let skip = b.to_i64() + 11
+        from += skip
+        end -= skip
+        after -= skip
+        let (line, used) = pem_line(data, from.to_u64())
+        let kind = data[from.to_u64()..line].to_vec()
+        from += used.to_i64()
+        end -= used.to_i64()
+        after -= used.to_i64()
+        if !ends_with_dashes(kind) { continue }
+        kind.truncate(kind.len() - 5)
+        let headers = false
+        while true {
+            if from >= size { return .None }
+            let (line, used) = pem_line(data, from.to_u64())
+            if std.bytes.find_byte(data, from.to_u64(), line, ':') >= line { break }
+            headers = true
+            from += used.to_i64()
+            end -= used.to_i64()
+            after -= used.to_i64()
+        }
+        if headers && end < 0 { continue }
+        let name_at = (from + after).to_u64()
+        let name_end = name_at + kind.len()
+        if name_end + 5 > data.len() || data[name_at..name_end] != kind || data[name_end..name_end + 5] != b"-----" { continue }
+        let (line, _) = pem_line(data, name_end + 5)
+        if line > name_end + 5 { continue }
+        if end <= 0 { return .Some((kind, [])) }
+        let text = [c for c in data[from.to_u64()..(from + end).to_u64()] if c != ' ' && c != '\t']
+        if go_base64(text) is .Ok(body) { return .Some((kind, body)) }
+    }
+    .None
+}
+
+// What `asn1.Unmarshal` does.
+
+priv struct AsnTag { class: u8, number: i64, len: u64, compound: bool }
+
+enum AsnValue {
+    None,
+    Int(i64),
+    Big(std.bigint.BigInt),
+    /// Also the names of things, and values that aren't read further.
+    Bytes(Vec<u8>),
+    Group(Vec<AsnValue>),
+}
+
+priv fn asn_structure(what: str) -> BadTemplate { bad_key("asn1: structure error: $what") }
+
+priv fn asn_syntax(what: str) -> BadTemplate { bad_key("asn1: syntax error: $what") }
+
+/// A number with seven bits in every byte, and where it ends.
+priv fn asn_number(b: [u8], from: u64) -> (i64, u64) fails { BadTemplate } {
+    let n: i64 = 0
+    let at = from
+    while at < b.len() {
+        if at - from == 5 { fail asn_structure("base 128 integer too large") }
+        if at == from && b[at] == 0x80 { fail asn_syntax("integer is not minimally encoded") }
+        n = n << 7 | (b[at] & 0x7f).to_i64()
+        at += 1
+        if b[at - 1] < 0x80 {
+            if n > 0x7fff_ffff { fail asn_structure("base 128 integer too large") }
+            return (n, at)
+        }
+    }
+    fail asn_syntax("truncated base 128 integer")
+}
+
+priv fn asn_tag(b: [u8], from: u64) -> (AsnTag, u64) fails { BadTemplate } {
+    let first = b[from]
+    let at = from + 1
+    let number = (first & 0x1f).to_i64()
+    if number == 0x1f {
+        let (n, next) = asn_number(b, at)?
+        if n < 0x1f { fail asn_syntax("non-minimal tag") }
+        number = n
+        at = next
+    }
+    if at >= b.len() { fail asn_syntax("truncated tag or length") }
+    let len = b[at].to_u64()
+    at += 1
+    if len >= 0x80 {
+        let count = len & 0x7f
+        if count == 0 { fail asn_syntax("indefinite length found (not DER)") }
+        len = 0
+        for _ in 0..count {
+            if at >= b.len() { fail asn_syntax("truncated tag or length") }
+            if len >= 1 << 23 { fail asn_structure("length too large") }
+            len = len << 8 | b[at].to_u64()
+            at += 1
+            if len == 0 { fail asn_structure("superfluous leading zeros in length") }
+        }
+        if len < 0x80 { fail asn_structure("non-minimal length") }
+    }
+    (AsnTag { class: first >> 6, number, len, compound: first & 0x20 != 0 }, at)
+}
+
+priv fn check_der_integer(b: [u8]) fails { BadTemplate } {
+    if b.is_empty() { fail asn_structure("empty integer") }
+    if b.len() > 1 && ((b[0] == 0 && b[1] < 0x80) || (b[0] == 0xff && b[1] >= 0x80)) { fail asn_structure("integer not minimally-encoded") }
+}
+
+/// A number with a sign, as DER writes it.
+fn signed_big(b: [u8]) -> std.bigint.BigInt {
+    let n = big_of(b)
+    if !b.is_empty() && b[0] >= 0x80 { n.sub(std.bigint.BigInt.one().shl(8 * b.len())) } else { n }
+}
+
+/// At most eight bytes.
+fn signed_int(b: [u8]) -> i64 {
+    let n: u64 = if !b.is_empty() && b[0] >= 0x80 { 0xffff_ffff_ffff_ffff } else { 0 }
+    for x in b { n = n << 8 | x.to_u64() }
+    n.to_i64()
+}
+
+/// The fields of Go's structs. `?` marks the ones that can be missing, and so do the numbers of tags.
+priv fn asn_layout(name: str) -> str {
+    match name {
+        "pkcs1PrivateKey" => "int big int big big big ?big ?big ?big ?primes",
+        "pkcs1AdditionalRSAPrime" => "big big big",
+        "pkcs8" => "int AlgorithmIdentifier bytes",
+        "ecPrivateKey" => "int bytes 0:oid 1:bits",
+        "DSAKeyFormat" => "int big big big big big",
+        "AlgorithmIdentifier" => "oid ?any",
+        _ => "",
+    }
+}
+
+/// Read one value and give the place after it.
+fn asn_read(b: [u8], start: u64, field: str) -> (AsnValue, u64) fails { BadTemplate } {
+    let explicit: Option<i64> = if field.starts_with("0:") { .Some(0) } else if field.starts_with("1:") { .Some(1) } else { .None }
+    let optional = explicit.is_some() || field.starts_with("?")
+    let kind = if explicit.is_some() { field[2..].clone() } else if optional { field[1..].clone() } else { field.clone() }
+    if start == b.len() {
+        if !optional { fail asn_syntax("sequence truncated") }
+        return (AsnValue.None, start)
+    }
+    let (t, at) = asn_tag(b, start)?
+    if explicit is .Some(number) {
+        if at == b.len() { fail asn_structure("explicit tag has no child") }
+        if t.class != 2 || t.number != number || (t.len > 0 && !t.compound) { return (AsnValue.None, start) }
+        if t.len == 0 { fail asn_structure("zero length explicit tag was not an asn1.Flag") }
+        let (inner, next) = asn_tag(b, at)?
+        t = inner
+        at = next
+    }
+    let (want, compound, name): (i64, bool, str) = match kind {
+        "int" => (2, false, "int"),
+        "big" => (2, false, ""),
+        "bits" => (3, false, "BitString"),
+        "bytes" => (4, false, ""),
+        "oid" => (6, false, "ObjectIdentifier"),
+        _ => (16, true, kind.clone()),
+    }
+    if kind != "any" && (t.class != 0 || t.number != want || t.compound != compound) {
+        if optional { return (AsnValue.None, start) }
+        let found = "{class:${t.class} tag:${t.number} length:${t.len} isCompound:${t.compound}}"
+        fail asn_structure("tags don't match ($want vs $found) {optional:false explicit:false application:false private:false defaultValue:<nil> tag:<nil> stringType:0 timeType:0 set:false omitEmpty:false} $name @$at")
+    }
+    let end = at + t.len
+    if end > b.len() { fail asn_syntax("data truncated") }
+    let body = b[at..end]
+    let value = match kind {
+        "any" => AsnValue.Bytes(b[start..end].to_vec()),
+        "bytes" => AsnValue.Bytes(body.to_vec()),
+        "big" => {
+            check_der_integer(body)?
+            AsnValue.Big(signed_big(body))
+        },
+        "int" => {
+            check_der_integer(body)?
+            if body.len() > 8 { fail asn_structure("integer too large") }
+            AsnValue.Int(signed_int(body))
+        },
+        "oid" => {
+            if body.is_empty() { fail asn_syntax("zero length OBJECT IDENTIFIER") }
+            let i: u64 = 0
+            while i < body.len() { i = asn_number(body, i)?.1 }
+            AsnValue.Bytes(body.to_vec())
+        },
+        "bits" => {
+            if body.is_empty() { fail asn_syntax("zero length BIT STRING") }
+            let spare = body[0]
+            if spare > 7 || (body.len() == 1 && spare > 0) || body[body.len() - 1] & ((1u8 << spare) - 1) != 0 { fail asn_syntax("invalid padding bits in BIT STRING") }
+            AsnValue.Bytes(body[1..body.len()].to_vec())
+        },
+        "primes" => {
+            let i: u64 = 0
+            while i < body.len() {
+                let (t, next) = asn_tag(body, i)?
+                if t.class != 0 || !t.compound || t.number != 16 { fail asn_structure("sequence tag mismatch") }
+                if next + t.len > body.len() { fail asn_syntax("truncated sequence") }
+                i = next + t.len
+            }
+            let list: Vec<AsnValue> = []
+            i = 0
+            while i < body.len() {
+                let (one, next) = asn_read(body, i, "pkcs1AdditionalRSAPrime")?
+                list.push(one)
+                i = next
+            }
+            AsnValue.Group(list)
+        },
+        _ => {
+            let list: Vec<AsnValue> = []
+            let i: u64 = 0
+            for part in asn_layout(kind).split(" ") {
+                let (one, next) = asn_read(body, i, part)?
+                list.push(one)
+                i = next
+            }
+            AsnValue.Group(list)
+        },
+    }
+    (value, end)
+}
+
+/// The fields of a struct, and where it ends.
+priv fn asn_fields(b: [u8], name: str) -> (Vec<AsnValue>, u64) fails { BadTemplate } {
+    let (value, end) = asn_read(b, 0, name)?
+    (if value is .Group(list) { list.clone() } else { [] }, end)
+}
+
+priv fn is_layout(b: [u8], name: str) -> bool {
+    let read: Result<(AsnValue, u64), BadTemplate> = try asn_read(b, 0, name)
+    read.is_ok()
+}
+
+fn AsnValue.int(v: AsnValue) -> i64 { if v is .Int(n) { n } else { 0 } }
+
+fn AsnValue.big(v: AsnValue) -> Option<std.bigint.BigInt> { if v is .Big(n) { .Some(n.clone()) } else { .None } }
+
+fn AsnValue.bytes(v: AsnValue) -> Vec<u8> { if v is .Bytes(b) { b.clone() } else { [] } }
+
+fn AsnValue.group(v: AsnValue) -> Vec<AsnValue> { if v is .Group(list) { list.clone() } else { [] } }
+
+/// The name of a thing in its usual form with dots.
+fn shown_oid(b: [u8]) -> str {
+    let out = ""
+    let n: u64 = 0
+    for x in b {
+        n = n << 7 | (x & 0x7f).to_u64()
+        if x >= 0x80 { continue }
+        out = if !out.is_empty() { "$out.$n" } else if n < 80 { "${n / 40}.${n % 40}" } else { "2.${n - 80}" }
+        n = 0
+    }
+    out
+}
+
+/// The curve that has a name in DER.
+fn curve_named(oid: [u8]) -> Option<str> {
+    for name in ["P-224", "P-256", "P-384", "P-521"] { if go_curve(name).oid == oid { return .Some(name.clone()) } }
+    .None
+}
+
+// Keys.
+
+const OID_RSA: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1]
+const OID_DSA: [u8; 7] = [0x2a, 0x86, 0x48, 0xce, 0x38, 4, 1]
+const OID_EC: [u8; 7] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1]
+const OID_ED25519: [u8; 3] = [0x2b, 0x65, 0x70]
+const OID_X25519: [u8; 3] = [0x2b, 0x65, 0x6e]
+
+/// Any private key that Sprig reads.
+fn read_key(text: [u8]) -> GoKey fails { BadTemplate } {
+    let .Some((kind, body)) = pem_block(text) else { fail bad_key("no PEM data in input") }
+    if kind == b"PRIVATE KEY" {
+        let key: Result<GoKey, BadTemplate> = try read_pkcs8(body)
+        match key { .Ok(k) => return k, .Err(e) => fail bad_key("decoding PEM as PKCS#8: ${e.message}") }
+    }
+    let shown = goregexp.lossy(kind)
+    if !shown.ends_with(" PRIVATE KEY") { fail bad_key("no private key data in PEM block of type $shown") }
+    let kind = shown[0..shown.len() - 12].clone()
+    let key: Result<GoKey, BadTemplate> = match kind {
+        "RSA" => try read_pkcs1(body),
+        "EC" => try read_sec1(body, .None),
+        "DSA" => try read_dsa(body),
+        _ => fail bad_key("invalid private key type $shown"),
+    }
+    match key { .Ok(k) => k, .Err(e) => fail bad_key("parsing $kind private key from PEM: ${e.message}") }
+}
+
+priv fn read_dsa(b: [u8]) -> GoKey fails { BadTemplate } {
+    let (f, _) = asn_fields(b, "DSAKeyFormat")?
+    let zero = std.bigint.BigInt.zero()
+    .Dsa { p: f[1].big() ?? zero.clone(), q: f[2].big() ?? zero.clone(), g: f[3].big() ?? zero.clone(), y: f[4].big() ?? zero.clone(), x: f[5].big() ?? zero.clone() }
+}
+
+/// What to say about a key that isn't in the form its block promised.
+priv fn other_form(b: [u8], forms: [str]) -> Option<str> {
+    for name in forms {
+        if is_layout(b, name) {
+            let reader = match name { "ecPrivateKey" => "ParseECPrivateKey", "pkcs8" => "ParsePKCS8PrivateKey", _ => "ParsePKCS1PrivateKey" }
+            return .Some("x509: failed to parse private key (use $reader instead for this key format)")
+        }
+    }
+    .None
+}
+
+priv fn read_pkcs8(b: [u8]) -> GoKey fails { BadTemplate } {
+    let read: Result<(Vec<AsnValue>, u64), BadTemplate> = try asn_fields(b, "pkcs8")
+    let f = match read {
+        .Ok((list, _)) => list,
+        .Err(e) => fail bad_key(other_form(b, ["ecPrivateKey", "pkcs1PrivateKey"]) ?? e.message),
+    }
+    let algorithm = f[1].group()
+    let (oid, params, body) = (algorithm[0].bytes(), algorithm[1].bytes(), f[2].bytes())
+    if oid == OID_RSA {
+        let key: Result<GoKey, BadTemplate> = try read_pkcs1(body)
+        return match key { .Ok(k) => k, .Err(e) => fail bad_key("x509: failed to parse RSA private key embedded in PKCS#8: ${e.message}") }
+    }
+    if oid == OID_EC {
+        let named: Result<(AsnValue, u64), BadTemplate> = try asn_read(params, 0, "oid")
+        let curve: Option<Vec<u8>> = if named is .Ok((name, _)) { .Some(name.bytes()) } else { .None }
+        let key: Result<GoKey, BadTemplate> = try read_sec1(body, curve)
+        return match key { .Ok(k) => k, .Err(e) => fail bad_key("x509: failed to parse EC private key embedded in PKCS#8: ${e.message}") }
+    }
+    if oid != OID_ED25519 && oid != OID_X25519 { fail bad_key("x509: PKCS#8 wrapping contained private key with unknown algorithm: ${shown_oid(oid)}") }
+    let name = if oid == OID_ED25519 { "Ed25519" } else { "X25519" }
+    if !params.is_empty() { fail bad_key("x509: invalid $name private key parameters") }
+    let inner: Result<(AsnValue, u64), BadTemplate> = try asn_read(body, 0, "bytes")
+    let seed = match inner { .Ok((v, _)) => v.bytes(), .Err(e) => fail bad_key("x509: invalid $name private key: ${e.message}") }
+    if seed.len() != 32 { fail bad_key(if name == "Ed25519" { "x509: invalid Ed25519 private key length: ${seed.len()}" } else { "crypto/ecdh: invalid private key size" }) }
+    if name == "Ed25519" { .Ed { seed } } else { GoKey.X25519 }
+}
+
+priv fn read_sec1(b: [u8], outer: Option<Vec<u8>>) -> GoKey fails { BadTemplate } {
+    let read: Result<(Vec<AsnValue>, u64), BadTemplate> = try asn_fields(b, "ecPrivateKey")
+    let f = match read {
+        .Ok((list, _)) => list,
+        .Err(e) => fail bad_key(other_form(b, ["pkcs8", "pkcs1PrivateKey"]) ?? "x509: failed to parse EC private key: ${e.message}"),
+    }
+    if f[0].int() != 1 { fail bad_key("x509: unknown EC private key version ${f[0].int()}") }
+    let .Some(curve) = curve_named(outer ?? f[2].bytes()) else { fail bad_key("x509: unknown elliptic curve") }
+    let d = big_of(f[1].bytes())
+    if !d.sub(go_curve(curve).n).is_neg() { fail bad_key("x509: invalid elliptic curve private key value") }
+    .Ec { curve, d }
+}
+
+priv fn read_pkcs1(b: [u8]) -> GoKey fails { BadTemplate } {
+    let read: Result<(Vec<AsnValue>, u64), BadTemplate> = try asn_fields(b, "pkcs1PrivateKey")
+    let (f, end) = match read {
+        .Ok(good) => good,
+        .Err(e) => fail bad_key(other_form(b, ["ecPrivateKey", "pkcs8"]) ?? e.message),
+    }
+    if end < b.len() { fail asn_syntax("trailing data") }
+    if f[0].int() > 1 { fail bad_key("x509: unsupported private key version") }
+    for i in [1u64, 3, 4, 5, 6, 7, 8] { if f[i].big() is .Some(n) && (n.is_neg() || n.is_zero()) { fail bad_key("x509: private key contains zero or negative value") } }
+    let zero = std.bigint.BigInt.zero()
+    let primes: Vec<std.bigint.BigInt> = [f[4].big() ?? zero.clone(), f[5].big() ?? zero.clone()]
+    for one in f[9].group() {
+        let prime = one.group()[0].big() ?? zero.clone()
+        if prime.is_neg() || prime.is_zero() { fail bad_key("x509: private key contains zero or negative prime") }
+        primes.push(prime)
+    }
+    let crt: Option<(std.bigint.BigInt, std.bigint.BigInt, std.bigint.BigInt)> = .None
+    if f[6].big() is .Some(dp) && f[7].big() is .Some(dq) && f[8].big() is .Some(inverse) { crt = .Some((dp, dq, inverse)) }
+    .Rsa(checked_rsa(f[1].big() ?? zero.clone(), f[2].int(), f[3].big() ?? zero.clone(), primes, crt)?)
+}
+
+/// Something wrong with an RSA key.
+priv fn bad_rsa(what: str) -> BadTemplate { bad_key("crypto/rsa: $what") }
+
+/// A number that has to be below the modulus `m`.
+priv fn check_below(n: std.bigint.BigInt, m: std.bigint.BigInt) fails { BadTemplate } {
+    if (n.bit_len() + 7) / 8 > (m.bit_len() + 63) / 64 * 8 { fail bad_key("input overflows the modulus size") }
+    if !n.sub(m).is_neg() { fail bad_key("input overflows the modulus") }
+}
+
+priv fn check_modulus(n: std.bigint.BigInt) fails { BadTemplate } { if n.bit_len() < 2 { fail bad_key("modulus must be > 1") } }
+
+priv fn is_odd(n: std.bigint.BigInt) -> bool { big_bytes(n, 1)[big_bytes(n, 1).len() - 1] & 1 == 1 }
+
+priv fn check_rsa_public(n: std.bigint.BigInt, e: i64) fails { BadTemplate } {
+    if !is_odd(n) { fail bad_rsa("public modulus is even") }
+    if e < 2 { fail bad_rsa("public exponent too small or negative") }
+    if e & 1 == 0 { fail bad_rsa("public exponent is even") }
+    if e > 0x7fff_ffff { fail bad_rsa("public exponent too large") }
+}
+
+/// The checks of Go's `rsa.PrivateKey.Validate`, and the numbers that go with the key.
+priv fn checked_rsa(n: std.bigint.BigInt, e: i64, d: std.bigint.BigInt, primes: Vec<std.bigint.BigInt>, crt: Option<(std.bigint.BigInt, std.bigint.BigInt, std.bigint.BigInt)>) -> GoRsa fails { BadTemplate } {
+    let one = std.bigint.BigInt.one()
+    let (p, q) = (primes[0].clone(), primes[1].clone())
+    let (less_p, less_q) = (p.sub(one), q.sub(one))
+    check_modulus(n)?
+    if primes.len() > 2 {
+        check_below(d, n)?
+        check_rsa_public(n, e)?
+        for prime in primes { if prime.bit_len() < 2 { fail bad_rsa("prime factor is <= 1") } }
+        let .Some(inverse) = big_inverse(q, p) else { fail bad_rsa("prime factors are not relatively prime") }
+        let product = p.mul(q)
+        let more: Vec<(std.bigint.BigInt, std.bigint.BigInt)> = []
+        for i in 2..primes.len() {
+            let .Some(factor) = big_inverse(product, primes[i]) else { fail bad_rsa("prime factors are not relatively prime") }
+            more.push((big_mod(d, primes[i].sub(one)), factor))
+            product = product.mul(primes[i])
+        }
+        return GoRsa { n: n.clone(), e: std.bigint.BigInt.from_i64(e), d: d.clone(), dp: big_mod(d, less_p), dq: big_mod(d, less_q), inverse, primes: primes.clone(), more }
+    }
+    check_modulus(p)?
+    check_modulus(q)?
+    check_below(d, n)?
+    let (dp, dq, inverse) = (one.clone(), one.clone(), one.clone())
+    match crt {
+        .Some((a, b, c)) => {
+            check_below(c, p)?
+            dp = a.clone()
+            dq = b.clone()
+            inverse = c.clone()
+        },
+        .None => {
+            check_modulus(less_p)?
+            check_modulus(less_q)?
+            if !is_odd(p) { fail bad_rsa("p is even") }
+            dp = big_mod(d, less_p)
+            dq = big_mod(d, less_q)
+            inverse = Modulus.new(p).pow(big_mod(q, p), less_p.sub(one))
+        },
+    }
+    check_rsa_public(n, e)?
+    if !p.sub(n).is_neg() || !q.sub(n).is_neg() { fail bad_rsa("invalid prime") }
+    if !big_mod(p.mul(q), n).is_zero() { fail bad_rsa("p * q != n") }
+    let power = std.bigint.BigInt.from_i64(e)
+    for (exponent, less) in [(dp.clone(), less_p.clone()), (dq.clone(), less_q.clone())] {
+        if less.bit_len() < 2 { fail bad_rsa("invalid prime") }
+        if !exponent.sub(less).is_neg() || !big_same(big_mod(power.mul(exponent), less), one) { fail bad_rsa("invalid CRT exponent") }
+    }
+    if !big_same(big_mod(inverse.mul(q), p), one) { fail bad_rsa("invalid CRT coefficient") }
+    let half = n.bit_len().to_i64() / 2
+    let apart = if q.sub(p).is_neg() { p.sub(q) } else { q.sub(p) }
+    if apart.is_zero() { fail bad_rsa("p == q") }
+    if apart.bit_len().to_i64() <= half - 100 { fail bad_rsa("|p - q| too small") }
+    if d.bit_len().to_i64() <= half { fail bad_rsa("d too small") }
+    GoRsa { n: n.clone(), e: power, d: d.clone(), dp, dq, inverse, primes: primes.clone(), more: [] }
+}

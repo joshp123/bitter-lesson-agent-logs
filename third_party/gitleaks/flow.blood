@@ -1,0 +1,188 @@
+/// How much each read of an unpacked 7z group gives. Some of the filters in it keep bytes back, or
+/// give more after small reads than after large ones, so every read since the start of the group
+/// matters: those of a file, of what is skipped, and of archives inside.
+namespace gitleaks
+
+/// `Bytes` for a filter that keeps the last four bytes until there are more unless a jump ends there, `Words` for one that
+/// only gives whole groups of four, `Buffer` for a buffer that is only used for small reads, and
+/// `Jumps` for BCJ2, which unpacks up to the next jump on every read.
+@derive(Copy, Eq)
+enum Hold { None, Bytes, Words, Buffer, Jumps }
+
+struct Flow {
+    hold: Hold = .None
+    /// Where the next read starts, and how far the filter or buffer is.
+    at: u64 = 0
+    ahead: u64 = 0
+    len: u64 = 0
+    /// What a buffer reads from breaks off at `len`, and the read that runs into that ends here.
+    sure: u64 = std.u64.MAX
+    /// A read that goes past this place gets nothing at all.
+    most: u64 = std.u64.MAX
+    /// Where a read gets nothing but a mistake, or for a filter where it is cut short, which of these is next, and the mistake the last read ran into.
+    gaps: Vec<(u64, str)> = []
+    gap: u64 = 0
+    why: str = ""
+    /// The places after jumps. For BCJ2 it is twice that, plus one if its target was unpacked with it.
+    jumps: Vec<u64> = []
+    next: u64 = 0
+    /// How far `Bytes` or `Words` is with what it has.
+    done: u64 = 0
+    /// The `bytes.Buffer` of BCJ2: where the unread part starts and ends, and how much fits.
+    from: u64 = 0
+    to: u64 = 0
+    room: u64 = 65_536
+    /// What a buffer reads from, if that matters: where it starts there, and that itself.
+    base: u64 = 0
+    under: Vec<Flow> = []
+    /// For `None`, the places that no read goes past, and the most that a read gives.
+    cuts: Vec<u64> = []
+    gulp: u64 = std.u64.MAX
+}
+
+/// How much Go reads at once to skip something, and to copy it to a file.
+const SKIP_SIZE: u64 = 8192
+const COPY_SIZE: u64 = 32_768
+priv const SMALL_BUFFER: u64 = 4096
+/// Large pieces of memory come in whole pages in Go.
+priv const GO_PAGE: u64 = 8192
+
+/// Read at most this much. Nothing if that runs into the fault at the end, where there is one.
+fn Flow.read(mut f: Flow, most: u64, faulty: bool) -> Option<u64> {
+    if most == 0 { return .Some(f.at) }
+    let left = f.len - f.at
+    match f.hold {
+        .None => {
+            let to = f.at + std.num.min(most, left)
+            while f.next < f.cuts.len() && f.cuts[f.next] <= f.at { f.next += 1 }
+            if f.next < f.cuts.len() { to = std.num.min(to, f.cuts[f.next]) }
+            if f.gulp < std.u64.MAX { to = std.num.min(to, if std.os.target() == .Linux { f.at / 4096 * 4096 } else { f.at } + f.gulp) }
+            f.at = to
+        },
+        .Buffer => {
+            if f.ahead <= f.at {
+                if most >= SMALL_BUFFER {
+                    f.at = f.source(f.at, most)
+                    return .Some(f.at)
+                }
+                f.ahead = f.source(f.at, SMALL_BUFFER)
+            }
+            f.at += std.num.min(most, f.ahead - f.at)
+        },
+        .Bytes | .Words => {
+            let least: u64 = if f.hold == .Bytes { 5 } else { 4 }
+            let want = std.num.max(most, least)
+            let gap: Option<u64> = if f.at + want > f.ahead { f.gap_before(f.at + want) } else { .None }
+            if gap is .Some(at) {
+                f.gap += 1
+                f.ahead = std.num.max(f.ahead, at)
+            } else {
+                if want > left && faulty {
+                    // It keeps what it got.
+                    f.ahead = std.num.max(f.ahead, f.len)
+                    return .None
+                }
+                f.ahead = std.num.max(f.ahead, f.at + std.num.min(want, left))
+            }
+            let done = if f.ahead - f.at < least { f.ahead } else if f.hold == .Bytes { f.converted() } else { f.done + (f.ahead - f.done) / 4 * 4 }
+            // Words are counted from where the last read that was cut short gave all it had.
+            if f.hold == .Words { f.done = done }
+            f.at = std.num.min(f.at + most, std.num.max(done, f.at))
+        },
+        .Jumps => {
+            f.unpack_to_jump()
+            if f.ahead == f.len && faulty { return .None }
+            let n = std.num.min(most, f.to - f.from)
+            f.from += n
+            f.at += n
+        },
+    }
+    .Some(f.at)
+}
+
+/// How far a buffer gets with a read of what is under it.
+fn Flow.source(mut f: Flow, from: u64, most: u64) -> u64 {
+    let to = f.source_end(from, most)
+    if to <= f.most || from >= f.len { return to }
+    f.len = from
+    from
+}
+
+/// The next gap, if it comes before `to`.
+fn Flow.gap_before(f: Flow, to: u64) -> Option<u64> { if f.gap < f.gaps.len() && f.gaps[f.gap].0 < to { .Some(f.gaps[f.gap].0) } else { .None } }
+
+priv fn Flow.source_end(mut f: Flow, from: u64, most: u64) -> u64 {
+    if f.gaps.len() > 0 {
+        f.why = ""
+        if f.gap_before(from.saturating_add(most)) is .Some(gap) {
+            if gap > from { return gap }
+            f.why = f.gaps[f.gap].1.clone()
+            f.gap += 1
+            return from
+        }
+    }
+    if f.sure < f.len && most > f.len.saturating_sub(from) {
+        f.len = std.num.max(f.sure, from)
+        return f.len
+    }
+    if f.under.is_empty() || most == 0 || from >= f.len { return std.num.min(from.saturating_add(most), f.len) }
+    let most = std.num.min(most, f.len - from)
+    f.under[0].at = f.base + from
+    let to = f.under[0].read(most, false) ?? return from
+    std.num.min(to - f.base, f.len)
+}
+
+priv fn Flow.converted(mut f: Flow) -> u64 {
+    if f.ahead - f.done >= 5 {
+        while f.next < f.jumps.len() && f.jumps[f.next] <= f.ahead { f.next += 1 }
+        f.done = f.ahead - 4
+        if f.next > 0 { f.done = std.num.max(f.done, f.jumps[f.next - 1]) }
+    }
+    f.done
+}
+
+/// Read up to a place, with reads of at most this size.
+fn Flow.go_to(mut f: Flow, place: u64, most: u64) {
+    while f.at < place {
+        let (before, gap) = (f.at, f.gap)
+        let _ = f.read(std.num.min(most, place - before), false)
+        if f.at == before && f.gap == gap { f.at = place }
+    }
+}
+
+priv fn Flow.unpack_to_jump(mut f: Flow) {
+    while f.next < f.jumps.len() && f.jumps[f.next] / 2 <= f.ahead { f.next += 1 }
+    let jumps = f.next < f.jumps.len()
+    let end = if jumps { f.jumps[f.next] / 2 } else { f.len }
+    let target: u64 = if jumps && f.jumps[f.next] % 2 == 1 { 4 } else { 0 }
+    let last = end - target
+    while f.ahead < last {
+        if f.to == f.room { f.grow(1) }
+        let n = std.num.min(last - f.ahead, f.room - f.to)
+        f.to += n
+        f.ahead += n
+        // It stops when the buffer is full, but not in the middle of a jump.
+        if f.from == 0 && f.to == f.room && !(jumps && f.ahead == last) { return }
+    }
+    if target > 0 {
+        if f.room - f.to < target { f.grow(target) }
+        f.to += target
+        f.ahead += target
+    }
+}
+
+/// Make room in the buffer like `bytes.Buffer.grow`.
+priv fn Flow.grow(mut f: Flow, n: u64) {
+    let kept = f.to - f.from
+    if kept == 0 {
+        f.from = 0
+        f.to = 0
+        if n <= f.room { return }
+    }
+    if n + kept > f.room / 2 {
+        let size = std.num.max(kept + f.from + n, 2 * (f.room - f.from))
+        f.room = (size + GO_PAGE - 1) / GO_PAGE * GO_PAGE
+    }
+    f.from = 0
+    f.to = kept
+}

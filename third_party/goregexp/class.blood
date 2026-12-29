@@ -1,0 +1,134 @@
+/// Sets of characters, as sorted ranges that include both ends.
+namespace goregexp
+
+@derive(Copy)
+struct Range { lo: u32, hi: u32 }
+
+priv const MAX_RUNE: u32 = 0x10ffff
+
+/// Sort the ranges and join those that touch.
+fn clean(move ranges: Vec<Range>) -> Vec<Range> {
+    ranges.sort_by { (a: Range, b: Range) -> std.Ordering => a.lo.cmp(b.lo) }
+    let out: Vec<Range> = []
+    for r in ranges {
+        let n = out.len()
+        if n > 0 && r.lo.to_u64() <= out[n - 1].hi.to_u64() + 1 {
+            if r.hi > out[n - 1].hi { out[n - 1].hi = r.hi }
+        } else {
+            out.push(r)
+        }
+    }
+    out
+}
+
+/// Every character that isn't in `ranges`, which must be clean.
+fn negate(ranges: Vec<Range>) -> Vec<Range> {
+    let out: Vec<Range> = []
+    let next: u32 = 0
+    for r in ranges {
+        if r.lo > next { out.push(Range { lo: next, hi: r.lo - 1 }) }
+        next = r.hi + 1
+    }
+    if next <= MAX_RUNE { out.push(Range { lo: next, hi: MAX_RUNE }) }
+    out
+}
+
+fn holds(ranges: Vec<Range>, c: u32) -> bool {
+    for r in ranges { if r.lo <= c && c <= r.hi { return true } }
+    false
+}
+
+/// Add `lo` to `hi`, and with `fold` everything that differs from it only in case.
+fn add_range(mut out: Vec<Range>, lo: u32, hi: u32, fold: bool) {
+    out.push(Range { lo, hi })
+    if !fold { return }
+    let a: u32 = std.num.max(lo, 65)
+    let z: u32 = std.num.min(hi, 90)
+    if a <= z { out.push(Range { lo: a + 32, hi: z + 32 }) }
+    a = std.num.max(lo, 97)
+    z = std.num.min(hi, 122)
+    if a <= z { out.push(Range { lo: a - 32, hi: z - 32 }) }
+    let has_k = (lo <= 'k' && 'k' <= hi) || (lo <= 'K' && 'K' <= hi)
+    let has_s = (lo <= 's' && 's' <= hi) || (lo <= 'S' && 'S' <= hi)
+    if has_k { out.push(Range { lo: 0x212a, hi: 0x212a }) }
+    if has_s { out.push(Range { lo: 0x17f, hi: 0x17f }) }
+    if hi < 128 || (lo <= 'A' && hi >= 0x1e943) { return }
+    let same: Vec<u64> = []
+    let table = regex.ucd.simple_folds()
+    for i in 0..table.len() {
+        let pair = table.get(i)
+        let near = (pair.plain >= lo && pair.plain <= hi) || (pair.folded >= lo && pair.folded <= hi)
+        if near && !same.contains(pair.folded) { same.push(pair.folded) }
+    }
+    for i in 0..table.len() {
+        let pair = table.get(i)
+        if !same.contains(pair.folded) { continue }
+        out.push(Range { lo: pair.plain.to_u32(), hi: pair.plain.to_u32() })
+        out.push(Range { lo: pair.folded.to_u32(), hi: pair.folded.to_u32() })
+    }
+}
+
+/// Add a group such as `\d` or `[:alpha:]`.
+fn add_group(mut out: Vec<Range>, group: Vec<Range>, negated: bool, fold: bool) {
+    let all: Vec<Range> = []
+    for r in group { add_range(mut all, r.lo, r.hi, fold) }
+    all = clean(move all)
+    if negated { all = negate(all) }
+    for r in all { out.push(r) }
+}
+
+priv fn pairs(text: str) -> Vec<Range> {
+    let out: Vec<Range> = []
+    for i in 0..text.len() / 2 {
+        out.push(Range { lo: text.byte(2 * i).to_u32(), hi: text.byte(2 * i + 1).to_u32() })
+    }
+    out
+}
+
+/// The ranges of `\d`, `\s` or `\w`. They are ASCII only, and `\s` leaves out `\v`.
+fn perl_group(name: u8) -> Option<Vec<Range>> {
+    match name {
+        'd' | 'D' => .Some(pairs("09")),
+        's' | 'S' => .Some(pairs("\t\n\x0c\r  ")),
+        'w' | 'W' => .Some(pairs("09AZ__az")),
+        _ => .None,
+    }
+}
+
+/// The ranges of `[:name:]`.
+fn posix_group(name: str) -> Option<Vec<Range>> {
+    match name {
+        "alnum" => .Some(pairs("09AZaz")),
+        "alpha" => .Some(pairs("AZaz")),
+        "ascii" => .Some(pairs("\0\x7f")),
+        "blank" => .Some(pairs("\t\t  ")),
+        "cntrl" => .Some(pairs("\0\x1f\x7f\x7f")),
+        "digit" => .Some(pairs("09")),
+        "graph" => .Some(pairs("!~")),
+        "lower" => .Some(pairs("az")),
+        "print" => .Some(pairs(" ~")),
+        "punct" => .Some(pairs("!/:@[`{~")),
+        "space" => .Some(pairs("\t\r  ")),
+        "upper" => .Some(pairs("AZ")),
+        "word" => .Some(pairs("09AZaz__")),
+        "xdigit" => .Some(pairs("09AFaf")),
+        _ => .None,
+    }
+}
+
+/// The ranges of `\p{name}`: a general category, a script or `Any`.
+fn unicode_group(name: str) -> Option<Vec<Range>> {
+    if name == "Any" { return .Some([Range { lo: 0, hi: MAX_RUNE }]) }
+    if name == "ASCII" { return .Some([Range { lo: 0, hi: 127 }]) }
+    let found = regex.ucd.general_ranges(name)
+    if found.len() == 0 {
+        let .Some(script) = regex.ucd.lookup_script_chars(name) else { return .None }
+        found = move script
+    }
+    let out: Vec<Range> = []
+    for i in 0..found.len() {
+        let r = found.get(i)
+        out.push(Range { lo: r.lo.to_u32(), hi: r.hi.to_u32() - 1 })
+    }
+    .Some(out)
+}

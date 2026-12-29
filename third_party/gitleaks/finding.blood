@@ -1,0 +1,103 @@
+/// A secret that was found, and where.
+namespace gitleaks
+
+/// Text from files and git is kept as bytes, as it may not be UTF-8.
+pub struct Finding {
+    pub rule: str
+    pub description: str
+    pub start_line: i64
+    pub end_line: i64
+    pub start_column: i64
+    pub end_column: i64
+    /// The lines the match is on.
+    pub line: Vec<u8>
+    pub matched: Vec<u8>
+    pub secret: Vec<u8>
+    pub file: Vec<u8>
+    pub symlink: Vec<u8>
+    pub commit: str
+    /// Where the finding is on the web, if that is known.
+    pub link: Vec<u8>
+    pub entropy: f32
+    pub author: Vec<u8>
+    pub email: Vec<u8>
+    pub date: str
+    pub message: Vec<u8>
+    pub tags: Vec<str>
+    pub fingerprint: Vec<u8>
+    /// What the other rules found nearby, when the rule needs them.
+    pub required: Vec<RequiredFinding>
+}
+
+pub struct RequiredFinding {
+    pub rule: str
+    pub start_line: i64
+    pub end_line: i64
+    pub start_column: i64
+    pub end_column: i64
+    pub line: Vec<u8>
+    pub matched: Vec<u8>
+    pub secret: Vec<u8>
+}
+
+/// Hide `percent` of the secret, everywhere it shows.
+pub fn Finding.redact(mut f: Finding, percent: u64) {
+    let masked = if percent >= 100 { std.bytes.of_str("REDACTED") } else { mask(f.secret, percent) }
+    f.line = replace_all(f.line, f.secret, masked)
+    f.matched = replace_all(f.matched, f.secret, masked)
+    f.secret = move masked
+}
+
+/// Keep the first part of `secret` and put dots in place of the rest.
+pub fn mask(secret: [u8], percent: u64) -> Vec<u8> {
+    if secret.is_empty() { return [] }
+    // Rounded half to even, like Go does it.
+    let hundredths = secret.len() * (100 - std.num.min(percent, 100))
+    let keep = hundredths / 100
+    let rest = hundredths % 100
+    if rest > 50 || (rest == 50 && keep % 2 == 1) { keep += 1 }
+    let out = secret[0..keep].to_vec()
+    out.push_str("...")
+    out
+}
+
+/// How random `text` is, in bits per byte.
+pub fn entropy(text: [u8]) -> f64 {
+    if text.is_empty() { return 0.0 }
+    let counts: [u32; 128] = [0u32; 128]
+    let others = Map.new<u32, u32>()
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text[at]
+        if b < 128 {
+            counts[b.to_u64()] = counts[b.to_u64()] + 1
+            at += 1
+            continue
+        }
+        let len = goregexp.valid_len(text, at)
+        let c = if len == 0 { 0xfffd } else { rune_at(text, at, len) }
+        others.insert(c, (others.lookup(c) ?? 0) + 1)
+        at += std.num.max(len, 1)
+    }
+    let part = 1.0 / text.len().to_f64()
+    let sum: f64 = 0.0
+    for n in counts { if n > 0 { sum -= n.to_f64() * part * log2(n.to_f64() * part) } }
+    for n in others.values_view() { sum -= n.to_f64() * part * log2(n.to_f64() * part) }
+    sum
+}
+
+/// Go's `math.Log2`, which is exact for powers of two.
+priv fn log2(x: f64) -> f64 {
+    let power: f64 = 0.0
+    let frac = x
+    while frac < 0.5 {
+        frac = frac * 2.0
+        power -= 1.0
+    }
+    if frac >= 1.0 {
+        frac = frac * 0.5
+        power += 1.0
+    }
+    if frac == 0.5 { return power - 1.0 }
+    std.f64.ln(frac) * (1.0 / 0.693147180559945309417232121458176568) + power
+}

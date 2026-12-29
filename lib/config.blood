@@ -1,0 +1,193 @@
+namespace bitter_logs
+
+// Strongly typed config-as-code for bitter_logs (zero TOML).
+// Configure directly in compiled Blood or emit binary Protobuf (`--config-pb`)
+// from typed NixOS / nix-darwin modules.
+
+pub const CONFIG_VERSION_CURRENT: u32 = 1u32
+pub const FORMAT_VERSION_CURRENT: u32 = 1u32
+pub const FEATURE_SQLITE_SEGMENTS: u64 = 1u64
+pub const FEATURE_DELTA_MANIFESTS: u64 = 2u64
+pub const KNOWN_REQUIRED_FEATURES: u64 = FEATURE_SQLITE_SEGMENTS | FEATURE_DELTA_MANIFESTS
+
+pub struct RootSpec {
+    pub name: str
+    pub path: str
+    pub ignore_globs: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct PackPolicy {
+    pub target_pack_bytes: u64 = 33_554_432 // 32 MiB bounded collector default
+    pub max_pack_age_seconds: u64 = 300
+    pub zstd_level: u32 = 3u32
+    pub zstd_window_log: u32 = 23u32        // 8 MiB collector default; set 27 for 128 MiB hub packs
+    pub cdc_min_bytes: u64 = 16_384         // 16 KiB
+    pub cdc_avg_bytes: u64 = 65_536         // 64 KiB
+    pub cdc_max_bytes: u64 = 262_144        // 256 KiB
+    pub stream_read_bytes: u64 = 4_194_304  // 4 MiB streaming read window
+    pub min_free_bytes: u64 = 0             // 0 = disabled; fail closed before capture if free space < reserve
+    pub max_spool_bytes: u64 = 0            // 0 = disabled; fail closed before capture if local spool >= cap
+}
+
+pub struct SshTarget {
+    pub destination: str
+    pub remote_repo: str
+    pub remote_bin: str = "bitter-logs"
+    pub port: u32 = 0u32
+}
+
+pub enum ReplicationTarget {
+    None,
+    LocalDir { path: str },
+    Ssh { target: SshTarget },
+}
+
+pub struct TelemetryPolicy {
+    pub enabled: bool = true
+    pub jsonl_path: str = ""
+}
+
+pub struct ProjectionPolicy {
+    pub output_dir: str = ""
+    pub human_label: str = "human"
+}
+
+pub struct ArchiveConfig {
+    pub config_version: u32 = CONFIG_VERSION_CURRENT
+    pub required_features: u64 = KNOWN_REQUIRED_FEATURES
+    pub stream_id: str
+    pub repo_dir: str
+    pub roots: Vec<RootSpec> = []
+    pub pack_policy: PackPolicy = PackPolicy {}
+    pub replication: ReplicationTarget = .None
+    pub telemetry: TelemetryPolicy = TelemetryPolicy {}
+    pub sqlite_page_deltas: bool = true
+    pub prune_spool_after_replicate: bool = false
+    pub required_targets: Vec<ReplicationTarget> = []
+    pub projection: ProjectionPolicy = ProjectionPolicy {}
+    pub unknown_fields: proto.UnknownFields = proto.UnknownFields.empty()
+}
+
+pub fn validate_required_features(required_features: u64) fails { Error } {
+    if (required_features & (~KNOWN_REQUIRED_FEATURES)) != 0u64 {
+        fail error(
+            .UnsupportedRequiredFeatures,
+            "archive requires unsupported feature bits: ${required_features}",
+        )
+    }
+}
+
+pub fn is_valid_segment(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false
+    }
+    if name.contains("/") || name.contains("\\") || name.contains("\0") {
+        return false
+    }
+    true
+}
+
+pub fn is_valid_stream_id(name: str) -> bool {
+    if !is_valid_segment(name) {
+        return false
+    }
+    let bytes = std.bytes.of_str(name)
+    for b in bytes.view_of() {
+        let is_lower = b >= 97u8 && b <= 122u8
+        let is_digit = b >= 48u8 && b <= 57u8
+        let is_punct = b == 45u8 || b == 95u8 || b == 46u8
+        if !is_lower && !is_digit && !is_punct {
+            return false
+        }
+    }
+    true
+}
+
+pub fn ascii_lowercase(s: str) -> str {
+    let in_b = std.bytes.of_str(s)
+    let out = Vec.with_capacity<u8>(in_b.len())
+    for b in in_b.view_of() {
+        if b >= 65u8 && b <= 90u8 {
+            out.push(b + 32u8)
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8(out) catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn validate_config(config: ArchiveConfig) fails { Error } {
+    validate_required_features(config.required_features)?
+    if !is_valid_stream_id(config.stream_id) {
+        fail error(.InvalidConfig, "stream_id must use lowercase ASCII [a-z0-9._-] to avoid case-insensitive filesystem collisions")
+    }
+    if config.repo_dir.is_empty() {
+        fail error(.InvalidConfig, "repo_dir must not be empty")
+    }
+    let seen_root_names: Set<str> = Set.new()
+    for root in config.roots {
+        if !is_valid_segment(root.name) || root.path.is_empty() {
+            fail error(.InvalidConfig, "invalid root specification")
+        }
+        if !seen_root_names.insert(ascii_lowercase(root.name)) {
+            fail error(.InvalidConfig, "duplicate or case-colliding root name: ${root.name}")
+        }
+    }
+    if config.pack_policy.target_pack_bytes < 4096 {
+        fail error(.InvalidConfig, "target_pack_bytes must be >= 4096")
+    }
+    if config.pack_policy.zstd_level == 0u32 || config.pack_policy.zstd_level > 19u32 {
+        fail error(.InvalidConfig, "zstd_level must be in 1..=19")
+    }
+    if config.pack_policy.zstd_window_log < 10u32 || config.pack_policy.zstd_window_log > 27u32 {
+        fail error(.InvalidConfig, "zstd_window_log must be in 10..=27")
+    }
+    if config.pack_policy.cdc_min_bytes < 1024
+        || config.pack_policy.cdc_avg_bytes < config.pack_policy.cdc_min_bytes
+        || config.pack_policy.cdc_max_bytes < config.pack_policy.cdc_avg_bytes
+    {
+        fail error(.InvalidConfig, "invalid FastCDC bounds")
+    }
+    if config.pack_policy.stream_read_bytes < config.pack_policy.cdc_max_bytes {
+        fail error(.InvalidConfig, "stream_read_bytes must be >= cdc_max_bytes")
+    }
+}
+
+pub fn example_workstation_config() -> ArchiveConfig {
+    ArchiveConfig {
+        stream_id: "workstation",
+        repo_dir: "/var/tmp/bitter-logs-spool",
+        roots: [
+            RootSpec {
+                name: "claude-projects",
+                path: "/home/user/.claude/projects",
+                ignore_globs: ["*.tmp", ".DS_Store"],
+            },
+            RootSpec {
+                name: "codex-sessions",
+                path: "/home/user/.codex/sessions",
+                ignore_globs: ["*.tmp"],
+            },
+        ],
+        pack_policy: PackPolicy {
+            target_pack_bytes: 33_554_432,
+            max_pack_age_seconds: 300,
+            zstd_level: 3u32,
+            zstd_window_log: 23u32,
+        },
+        replication: .Ssh {
+            target: SshTarget {
+                destination: "user@archive-hub",
+                remote_repo: "/srv/agent-logs-repo",
+                remote_bin: "bitter-logs",
+            },
+        },
+        sqlite_page_deltas: true,
+        prune_spool_after_replicate: true,
+        telemetry: TelemetryPolicy {
+            enabled: true,
+            jsonl_path: "/var/tmp/bitter-logs-telemetry.jsonl",
+        },
+    }
+}

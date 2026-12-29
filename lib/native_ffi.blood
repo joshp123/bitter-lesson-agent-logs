@@ -1,0 +1,605 @@
+namespace bitter_logs
+
+@derive(Copy, Eq, Show)
+pub enum PublishOutcome {
+    Created,
+    AlreadyExists,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProcessTelemetry {
+    pub peak_rss_bytes: u64
+    pub current_rss_bytes: u64
+    pub user_cpu_us: u64
+    pub sys_cpu_us: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct SqliteSnapMeta {
+    pub handle: u64
+    pub page_size: u32
+    pub initial_page_count: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct SqliteStepStatus {
+    pub pages_written: u64
+    pub total_page_count: u64
+    pub done: bool
+    pub restarted: bool
+}
+
+pub extern service Native {
+    fn zstd_compress_bound(src_len: u64) -> i64 = "bl_zstd_compress_bound"
+    fn zstd_compress(
+        src: [u8],
+        mut dst: [u8],
+        level: i32,
+        window_log: i32,
+    ) -> i64 = "bl_zstd_compress"
+    fn zstd_content_size(src: [u8]) -> i64 = "bl_zstd_content_size"
+    fn zstd_decompress(
+        src: [u8],
+        mut dst: [u8],
+        max_window_log: i32,
+    ) -> i64 = "bl_zstd_decompress"
+    fn zstd_decompress_stream_open(
+        src: [u8],
+        max_window_log: i32,
+        max_out: u64,
+        mut out_len: [u64],
+    ) -> u64 = "bl_zstd_decompress_stream_open"
+    fn zstd_decompress_stream_take(
+        handle: u64,
+        mut dst: [u8],
+    ) -> i32 = "bl_zstd_decompress_stream_take"
+    fn zstd_stream_open(max_window_log: i32) -> u64 = "bl_zstd_stream_open"
+    fn zstd_stream_decompress(
+        handle: u64,
+        src: [u8],
+        mut consumed_out: [u64],
+        mut dst: [u8],
+    ) -> i64 = "bl_zstd_stream_decompress"
+    fn zstd_stream_finish(handle: u64) -> i32 = "bl_zstd_stream_finish"
+    fn zstd_stream_close(handle: u64) = "bl_zstd_stream_close"
+    fn zstd_cstream_open(path: [u8], level: i32) -> u64 = "bl_zstd_cstream_open"
+    fn zstd_cstream_write(handle: u64, src: [u8]) -> i32 = "bl_zstd_cstream_write"
+    fn zstd_cstream_finish_close(handle: u64) -> i32 = "bl_zstd_cstream_finish_close"
+    fn zstd_cstream_abort(handle: u64) = "bl_zstd_cstream_abort"
+    fn sqlite_snap_open(path: [u8], mut meta: [u64]) -> u64 = "bl_sqlite_snap_open"
+    fn sqlite_snap_step(
+        handle: u64,
+        max_pages: u32,
+        mut status: [u64],
+    ) -> i32 = "bl_sqlite_snap_step"
+    fn sqlite_snap_get_page(
+        handle: u64,
+        idx: u64,
+        mut out_buf: [u8],
+    ) -> u64 = "bl_sqlite_snap_get_page"
+    fn sqlite_snap_close(handle: u64) = "bl_sqlite_snap_close"
+    fn sqlite_integrity_check(path: [u8]) -> i32 = "bl_sqlite_integrity_check"
+    fn sqlite_exec(path: [u8], sql: [u8]) -> i32 = "bl_sqlite_exec"
+    fn sqlite_query_i64(path: [u8], sql: [u8]) -> i64 = "bl_sqlite_query_i64"
+    fn publish_noclobber(tmp_path: [u8], dst_path: [u8]) -> i32 = "bl_publish_noclobber"
+    fn create_symlink(target: [u8], link_path: [u8]) -> i32 = "bl_create_symlink"
+    fn chmod_path(path: [u8], mode: u32) -> i32 = "bl_chmod_path"
+    fn statvfs_avail(path: [u8]) -> i64 = "bl_statvfs_avail"
+    fn proc_telemetry(mut out: [u64]) -> i32 = "bl_proc_telemetry"
+    fn chunk_idx_open(path: [u8]) -> u64 = "bl_chunk_idx_open"
+    fn chunk_idx_get(
+        handle: u64,
+        cid: [u8],
+        mut out_pid: [u8],
+        mut out_meta: [u64],
+        mut out_mac: [u8],
+    ) -> i32 = "bl_chunk_idx_get"
+    fn chunk_idx_begin(handle: u64) -> i32 = "bl_chunk_idx_begin"
+    fn chunk_idx_put(
+        handle: u64,
+        cid: [u8],
+        pid: [u8],
+        offset: u64,
+        length: u64,
+        mac: [u8],
+    ) -> i32 = "bl_chunk_idx_put"
+    fn chunk_idx_delete_chunk(handle: u64, cid: [u8]) -> i32 = "bl_chunk_idx_delete_chunk"
+    fn chunk_idx_commit(handle: u64) -> i32 = "bl_chunk_idx_commit"
+    fn chunk_idx_count(handle: u64) -> i64 = "bl_chunk_idx_count"
+    fn chunk_idx_delete_pack(handle: u64, pid: [u8]) -> i32 = "bl_chunk_idx_delete_pack"
+    fn chunk_idx_list_packs_open(handle: u64, mut out_len: [u64]) -> u64 = "bl_chunk_idx_list_packs_open"
+    fn chunk_idx_close(handle: u64) = "bl_chunk_idx_close"
+    fn out_open(path: [u8], total_size: u64) -> i64 = "bl_out_open"
+    fn out_open_rw_existing(path: [u8], total_size: u64) -> i64 = "bl_out_open_rw_existing"
+    fn out_pwrite(fd: i64, offset: u64, buf: [u8]) -> i32 = "bl_out_pwrite"
+    fn out_sync_close(fd: i64) -> i32 = "bl_out_sync_close"
+    fn out_close_nosync(fd: i64) -> i32 = "bl_out_close_nosync"
+    fn t3_cursor_open(
+        db_path: [u8],
+        mut status_out: [i32],
+    ) -> u64 = "bl_t3_cursor_open"
+    fn t3_cursor_meta_len(handle: u64) -> u64 = "bl_t3_cursor_meta_len"
+    fn t3_cursor_meta_copy(handle: u64, mut dst: [u8]) -> i32 = "bl_t3_cursor_meta_copy"
+    fn t3_cursor_next_thread(
+        handle: u64,
+        mut out_len: [u64],
+    ) -> i32 = "bl_t3_cursor_next_thread"
+    fn t3_cursor_copy(handle: u64, mut dst: [u8]) -> i32 = "bl_t3_cursor_copy"
+    fn t3_cursor_close(handle: u64) = "bl_t3_cursor_close"
+    fn append_file_private(path: [u8], buf: [u8]) -> i32 = "bl_append_file_private"
+    fn rename_atomic(src: [u8], dst: [u8]) -> i32 = "bl_rename_atomic"
+    fn realpath_buf(path: [u8], mut out: [u8]) -> i64 = "bl_realpath_buf"
+    fn file_ctime_ns(path: [u8]) -> i64 = "bl_file_ctime_ns"
+    fn lock_open(path: [u8]) -> i64 = "bl_lock_open"
+    fn lock_open_shared(path: [u8]) -> i64 = "bl_lock_open_shared"
+    fn lock_try_open_exclusive(path: [u8]) -> i64 = "bl_lock_try_open_exclusive"
+    fn lock_close(fd: i64) = "bl_lock_close"
+    fn host_identity(mut out: [u8]) -> i64 = "bl_host_identity"
+    fn create_excl_empty(path: [u8]) -> i32 = "bl_create_excl_empty"
+    fn set_timezone(tz: [u8]) -> i32 = "bl_set_timezone"
+    fn format_local_rfc3339(ts: [u8], mut out: [u8]) -> i64 = "bl_format_local_rfc3339"
+    fn format_local_now(mut out: [u8]) -> i64 = "bl_format_local_now"
+    fn format_epoch_ns_local(unix_ns: i64, mut out: [u8]) -> i64 = "bl_format_epoch_ns_local"
+}
+
+pub fn zstd_compress_bytes(
+    src: [u8],
+    level: u32,
+    window_log: u32,
+) -> Vec<u8> needs { Native } fails { Error } {
+    let bound = Native.zstd_compress_bound(src.len)
+    if bound <= 0 {
+        fail error(.Compress, "zstd_compress_bound failed")
+    }
+    let cap = bound.to_u64()
+    let buf = Vec.filled<u8>(cap, 0u8)
+    let written = Native.zstd_compress(
+        src,
+        mut buf.items.slice_mut(0, cap),
+        level.to_i32(),
+        window_log.to_i32(),
+    )
+    if written < 0 {
+        fail error(.Compress, "zstd_compress failed with code ${written}")
+    }
+    buf.slice(0, written.to_u64())
+}
+
+pub fn zstd_decompress_bytes(
+    src: [u8],
+    max_window_log: u32,
+    max_output_bytes: u64,
+) -> Vec<u8> needs { Native } fails { Error } {
+    let exact = Native.zstd_content_size(src)
+    if exact > 0 {
+        let out_len = exact.to_u64()
+        if out_len > max_output_bytes {
+            fail error(.Decompress, "zstd frame exceeds safety cap (${out_len} > ${max_output_bytes})")
+        }
+        let buf = Vec.filled<u8>(out_len, 0u8)
+        let decoded = Native.zstd_decompress(
+            src,
+            mut buf.items.slice_mut(0, out_len),
+            max_window_log.to_i32(),
+        )
+        if decoded >= 0 && decoded.to_u64() == out_len {
+            return buf
+        }
+    }
+    // Streaming fallback for frames with ZSTD_CONTENTSIZE_UNKNOWN or multi-frame streams.
+    let len_out = Vec.filled<u64>(1, 0u64)
+    let h = Native.zstd_decompress_stream_open(
+        src,
+        max_window_log.to_i32(),
+        max_output_bytes,
+        mut len_out.items.slice_mut(0, 1),
+    )
+    if h == 0u64 {
+        fail error(.Decompress, "zstd streaming decompression failed or exceeded safety cap")
+    }
+    let out_len = len_out[0]
+    let buf = Vec.filled<u8>(if out_len == 0u64 { 1u64 } else { out_len }, 0u8)
+    let rc = Native.zstd_decompress_stream_take(
+        h,
+        mut buf.items.slice_mut(0, out_len),
+    )
+    if rc != 0 {
+        fail error(.Decompress, "zstd_decompress_stream_take failed")
+    }
+    if out_len == 0u64 {
+        return []
+    }
+    buf
+}
+
+pub fn sqlite_snapshot_open(path: str) -> SqliteSnapMeta needs { Native } fails { Error } {
+    let meta = Vec.filled<u64>(2, 0u64)
+    let h = Native.sqlite_snap_open(std.bytes.of_str(path).view_of(), mut meta.items.slice_mut(0, 2))
+    if h == 0u64 {
+        fail error(.Sqlite, "failed to open SQLite snapshot for ${path}")
+    }
+    SqliteSnapMeta {
+        handle: h,
+        page_size: meta[0].to_u32(),
+        initial_page_count: meta[1],
+    }
+}
+
+pub fn sqlite_snapshot_step(
+    handle: u64,
+    max_pages: u32,
+) -> SqliteStepStatus needs { Native } fails { Error } {
+    let status = Vec.filled<u64>(4, 0u64)
+    let rc = Native.sqlite_snap_step(
+        handle,
+        max_pages,
+        mut status.items.slice_mut(0, 4),
+    )
+    if rc != 0 {
+        fail error(.Sqlite, "sqlite3_backup_step failed")
+    }
+    SqliteStepStatus {
+        pages_written: status[0],
+        total_page_count: status[1],
+        done: status[2] != 0u64,
+        restarted: status[3] != 0u64,
+    }
+}
+
+pub fn sqlite_snapshot_get_page(
+    handle: u64,
+    idx: u64,
+    mut out_buf: [u8],
+) -> u64 needs { Native } fails { Error } {
+    let pno = Native.sqlite_snap_get_page(handle, idx, mut out_buf)
+    if pno == std.u64.MAX {
+        fail error(.Sqlite, "sqlite_snap_get_page failed at index ${idx}")
+    }
+    pno
+}
+
+pub fn sqlite_snapshot_close(handle: u64) needs { Native } {
+    Native.sqlite_snap_close(handle)
+}
+
+pub fn sqlite_verify_integrity(path: str) needs { Native } fails { Error } {
+    let rc = Native.sqlite_integrity_check(std.bytes.of_str(path).view_of())
+    if rc != 0 {
+        fail error(
+            .Sqlite,
+            "PRAGMA integrity_check failed for ${path} (if this database relies on application-defined SQL functions or extensions, pass --skip-sqlite-check to restore cryptographically verified bytes)",
+        )
+    }
+}
+
+pub fn sqlite_exec_sql(path: str, sql: str) needs { Native } fails { Error } {
+    let rc = Native.sqlite_exec(
+        std.bytes.of_str(path).view_of(),
+        std.bytes.of_str(sql).view_of(),
+    )
+    if rc != 0 {
+        fail error(.Sqlite, "sqlite_exec failed on ${path}")
+    }
+}
+
+pub fn sqlite_query_int(path: str, sql: str) -> i64 needs { Native } fails { Error } {
+    let v = Native.sqlite_query_i64(
+        std.bytes.of_str(path).view_of(),
+        std.bytes.of_str(sql).view_of(),
+    )
+    if v < 0 {
+        fail error(.Sqlite, "sqlite_query_i64 failed on ${path}")
+    }
+    v
+}
+
+pub fn write_immutable_file_durable(
+    dst_dir: str,
+    dst_path: str,
+    tmp_path: str,
+    bytes: [u8],
+) -> PublishOutcome needs { Native, std.sys.Fs } fails { Error } {
+    std.sys.Fs.make_dir_all(dst_dir) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "make_dir_all failed: ${path}")
+    }
+    let _ = Native.chmod_path(std.bytes.of_str(dst_dir).view_of(), 0o700u32)
+    std.sys.Fs.write_durable(tmp_path, bytes, .Stable) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "write_durable failed: ${path}")
+    }
+    let _ = Native.chmod_path(std.bytes.of_str(tmp_path).view_of(), 0o600u32)
+    let rc = Native.publish_noclobber(
+        std.bytes.of_str(tmp_path).view_of(),
+        std.bytes.of_str(dst_path).view_of(),
+    )
+    if rc < 0 {
+        fail error(.Io, "atomic no-clobber publish failed: ${dst_path}")
+    }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dst_dir)) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "sync_dir failed: ${path}")
+    }
+    if rc == 1 {
+        return .AlreadyExists
+    }
+    .Created
+}
+
+pub fn write_private_durable(
+    path: str,
+    bytes: [u8],
+) needs { Native, std.sys.Fs } fails { Error } {
+    std.sys.Fs.write_durable(path, bytes, .Stable) catch {
+        std.sys.IoError { path: p, .. } => fail error(.Io, "write_durable failed: ${p}")
+    }
+    let _ = Native.chmod_path(std.bytes.of_str(path).view_of(), 0o600u32)
+}
+
+pub fn make_private_dir(path: str) needs { Native, std.sys.Fs } fails { Error } {
+    std.sys.Fs.make_dir_all(path) catch {
+        std.sys.IoError { path: p, .. } => fail error(.Io, "make_dir_all failed: ${p}")
+    }
+    let _ = Native.chmod_path(std.bytes.of_str(path).view_of(), 0o700u32)
+}
+
+pub fn append_file_private(path: str, bytes: [u8]) needs { Native } fails { Error } {
+    let rc = Native.append_file_private(std.bytes.of_str(path).view_of(), bytes)
+    if rc != 0 {
+        fail error(.Io, "append_file_private failed: ${path}")
+    }
+}
+
+pub fn rename_atomic_path(src: str, dst: str) needs { Native } fails { Error } {
+    let rc = Native.rename_atomic(
+        std.bytes.of_str(src).view_of(),
+        std.bytes.of_str(dst).view_of(),
+    )
+    if rc != 0 {
+        fail error(.Io, "atomic rename failed: ${src} -> ${dst}")
+    }
+}
+
+pub fn canonical_realpath(path: str) -> Option<str> needs { Native } {
+    let buf = Vec.filled<u8>(4096, 0u8)
+    let n = Native.realpath_buf(std.bytes.of_str(path).view_of(), mut buf.items.slice_mut(0, 4096))
+    if n <= 0 {
+        return .None
+    }
+    let sliced = buf.slice(0, n.to_u64())
+    (try std.text.from_utf8(sliced)).ok()
+}
+
+pub fn file_ctime_ns(path: str) -> i64 needs { Native } {
+    Native.file_ctime_ns(std.bytes.of_str(path).view_of())
+}
+
+pub fn lock_file_exclusive(path: str) -> i64 needs { Native } fails { Error } {
+    let fd = Native.lock_open(std.bytes.of_str(path).view_of())
+    if fd < 0 {
+        fail error(.Io, "failed to acquire exclusive lock: ${path}")
+    }
+    fd
+}
+
+pub fn lock_file_shared(path: str) -> i64 needs { Native } fails { Error } {
+    let fd = Native.lock_open_shared(std.bytes.of_str(path).view_of())
+    if fd < 0 {
+        fail error(.Io, "failed to acquire shared lock: ${path}")
+    }
+    fd
+}
+
+pub fn try_lock_file_exclusive(path: str) -> Option<i64> needs { Native } fails { Error } {
+    let fd = Native.lock_try_open_exclusive(std.bytes.of_str(path).view_of())
+    if fd == -2i64 {
+        return .None
+    }
+    if fd < 0 {
+        fail error(.Io, "failed to try exclusive lock: ${path}")
+    }
+    .Some(fd)
+}
+
+pub fn unlock_file(fd: i64) needs { Native } {
+    Native.lock_close(fd)
+}
+
+pub fn host_identity_key() -> str needs { Native } {
+    let buf = Vec.filled<u8>(384, 0u8)
+    let n = Native.host_identity(mut buf.items.slice_mut(0, 384))
+    if n <= 0 {
+        return "unknown"
+    }
+    let sliced = buf.slice(0, n.to_u64())
+    match (try std.text.from_utf8(sliced)).ok() {
+        .Some(s) => s
+        .None => "unknown"
+    }
+}
+
+pub fn create_excl_empty_file(path: str) -> PublishOutcome needs { Native } fails { Error } {
+    let rc = Native.create_excl_empty(std.bytes.of_str(path).view_of())
+    if rc == 0 {
+        return .Created
+    }
+    if rc == 1 {
+        return .AlreadyExists
+    }
+    fail error(.Io, "exclusive probe create failed: ${path}")
+}
+
+pub fn restore_symlink(target: str, link_path: str) needs { Native } fails { Error } {
+    let rc = Native.create_symlink(
+        std.bytes.of_str(target).view_of(),
+        std.bytes.of_str(link_path).view_of(),
+    )
+    if rc != 0 {
+        fail error(.Io, "symlink failed: ${link_path}")
+    }
+}
+
+pub fn restore_mode(path: str, mode: u32) needs { Native } fails { Error } {
+    let rc = Native.chmod_path(std.bytes.of_str(path).view_of(), mode)
+    if rc != 0 {
+        fail error(.Io, "chmod failed: ${path}")
+    }
+}
+
+pub fn sample_process_telemetry() -> Option<ProcessTelemetry> needs { Native } {
+    let raw = Vec.filled<u64>(4, 0u64)
+    let rc = Native.proc_telemetry(mut raw.items.slice_mut(0, 4))
+    if rc != 0 {
+        return .None
+    }
+    .Some(ProcessTelemetry {
+        peak_rss_bytes: raw[0],
+        current_rss_bytes: raw[1],
+        user_cpu_us: raw[2],
+        sys_cpu_us: raw[3],
+    })
+}
+
+pub fn out_file_open(path: str, total_size: u64) -> i64 needs { Native } fails { Error } {
+    let fd = Native.out_open(std.bytes.of_str(path).view_of(), total_size)
+    if fd < 0 {
+        fail error(.Io, "failed to open streaming output file: ${path}")
+    }
+    fd
+}
+
+pub fn out_file_open_rw_existing(path: str, total_size: u64) -> i64 needs { Native } fails { Error } {
+    let fd = Native.out_open_rw_existing(std.bytes.of_str(path).view_of(), total_size)
+    if fd < 0 {
+        fail error(.Io, "failed to open existing cache file for patching: ${path}")
+    }
+    fd
+}
+
+pub fn out_file_pwrite(fd: i64, offset: u64, buf: [u8]) needs { Native } fails { Error } {
+    let rc = Native.out_pwrite(fd, offset, buf)
+    if rc != 0 {
+        fail error(.Io, "pwrite failed at offset ${offset}")
+    }
+}
+
+pub fn out_file_sync_close(fd: i64) needs { Native } fails { Error } {
+    let rc = Native.out_sync_close(fd)
+    if rc != 0 {
+        fail error(.Io, "fsync/close failed on output file")
+    }
+}
+
+pub fn out_file_close_nosync(fd: i64) needs { Native } fails { Error } {
+    let rc = Native.out_close_nosync(fd)
+    if rc != 0 {
+        fail error(.Io, "close failed on cache file")
+    }
+}
+
+// Opens a per-thread streaming T3 SQLite cursor (zero SSD temp writes, zero whole-DB RAM cap).
+// Returns `.Some(handle)` if `db_path` has T3 projection tables, or `.None` if unknown schema
+// (caller withholds fail-closed). Caller MUST close with `t3_cursor_close`.
+pub fn t3_cursor_open_db(db_path: str) -> Option<u64> needs { Native } fails { Error } {
+    let status = Vec.filled<i32>(1, -1i32)
+    let handle = Native.t3_cursor_open(
+        std.bytes.of_str(db_path).view_of(),
+        mut status.items.slice_mut(0, 1),
+    )
+    if status[0] == 1i32 {
+        return .None
+    }
+    if status[0] != 0i32 || handle == 0u64 {
+        fail error(.Sqlite, "t3_cursor_open failed on ${db_path}")
+    }
+    .Some(handle)
+}
+
+pub fn t3_cursor_read_meta(handle: u64) -> str needs { Native } fails { Error } {
+    let n = Native.t3_cursor_meta_len(handle)
+    if n == 0u64 {
+        return ""
+    }
+    let buf = Vec.filled<u8>(n, 0u8)
+    let rc = Native.t3_cursor_meta_copy(handle, mut buf.items.slice_mut(0, n))
+    if rc != 0i32 {
+        fail error(.Sqlite, "t3_cursor_meta_copy failed")
+    }
+    std.text.from_utf8(buf) catch {
+        std.Malformed { .. } => fail error(.Projection, "non-utf8 t3 metadata export")
+    }
+}
+
+pub fn t3_cursor_read_next_thread(handle: u64) -> Option<str> needs { Native } fails { Error } {
+    let out_len = Vec.filled<u64>(1, 0u64)
+    let rc = Native.t3_cursor_next_thread(handle, mut out_len.items.slice_mut(0, 1))
+    if rc == 0i32 {
+        return .None
+    }
+    if rc != 1i32 {
+        fail error(.Sqlite, "t3_cursor_next_thread failed")
+    }
+    let n = out_len[0]
+    if n == 0u64 {
+        return .Some("")
+    }
+    let buf = Vec.filled<u8>(n, 0u8)
+    let crc = Native.t3_cursor_copy(handle, mut buf.items.slice_mut(0, n))
+    if crc != 0i32 {
+        fail error(.Sqlite, "t3_cursor_copy failed")
+    }
+    let text = std.text.from_utf8(buf) catch {
+        std.Malformed { .. } => fail error(.Projection, "non-utf8 t3 thread export")
+    }
+    .Some(text)
+}
+
+pub fn t3_cursor_close_db(handle: u64) needs { Native } {
+    Native.t3_cursor_close(handle)
+}
+
+pub fn set_process_timezone(tz: str) needs { Native } fails { Error } {
+    if tz.is_empty() {
+        return
+    }
+    let rc = Native.set_timezone(std.bytes.of_str(tz).view_of())
+    if rc != 0i32 {
+        fail error(.InvalidConfig, "invalid timezone: ${tz}")
+    }
+}
+
+pub fn format_local_rfc3339(ts: str) -> Option<str> needs { Native } {
+    if ts.len() < 20u64 {
+        return .None
+    }
+    let buf = Vec.filled<u8>(32u64, 0u8)
+    let n = Native.format_local_rfc3339(
+        std.bytes.of_str(ts).view_of(),
+        mut buf.items.slice_mut(0, 32u64),
+    )
+    if n <= 0i64 {
+        return .None
+    }
+    (try std.text.from_utf8(buf.slice(0, n.to_u64()))).ok()
+}
+
+pub fn format_local_now() -> str needs { Native } {
+    let buf = Vec.filled<u8>(32u64, 0u8)
+    let n = Native.format_local_now(mut buf.items.slice_mut(0, 32u64))
+    if n <= 0i64 {
+        return "unknown"
+    }
+    match (try std.text.from_utf8(buf.slice(0, n.to_u64()))).ok() {
+        .Some(s) => s
+        .None => "unknown"
+    }
+}
+
+pub fn format_epoch_ns_local(unix_ns: i64) -> str needs { Native } {
+    let buf = Vec.filled<u8>(32u64, 0u8)
+    let n = Native.format_epoch_ns_local(unix_ns, mut buf.items.slice_mut(0, 32u64))
+    if n <= 0i64 {
+        return "unknown"
+    }
+    match (try std.text.from_utf8(buf.slice(0, n.to_u64()))).ok() {
+        .Some(s) => s
+        .None => "unknown"
+    }
+}

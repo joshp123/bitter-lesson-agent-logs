@@ -1,0 +1,60 @@
+/// Tells archives and compressed files by their name, like `mholt/archives` does for gitleaks.
+namespace gitleaks
+
+@derive(Copy, Eq)
+enum Squeeze { Brotli, Bzip2, Gzip, Lz4, Lzip, MinLz, Snappy, Xz, Zlib, Zstd }
+
+@derive(Copy, Eq)
+enum Bundle { SevenZip, Rar, Tar, Zip }
+
+/// How a file is packed. Both are there for the likes of `.tar.gz`.
+@derive(Copy, Eq)
+struct Packing {
+    squeeze: Option<Squeeze>
+    bundle: Option<Bundle>
+}
+
+/// What the name of a file says about its packing. Most endings count anywhere in the name, so
+/// `a.browser.js` is taken for a Brotli file.
+fn packing_of(path: [u8]) -> Option<Packing> {
+    let from = path.len()
+    while from > 0 && path[from - 1] != '/' { from -= 1 }
+    let out = Packing { squeeze: .None, bundle: .None }
+    let at = from
+    while at < path.len() {
+        if path[at] != '.' {
+            at += 1
+            continue
+        }
+        at += 1
+        let rest: [u8] = path[at..path.len()]
+        if out.squeeze is .None {
+            if begins(rest, b"br") { out.squeeze = .Some(.Brotli) }
+            if begins(rest, b"bz2") { out.squeeze = .Some(.Bzip2) }
+            if begins(rest, b"gz") { out.squeeze = .Some(.Gzip) }
+            if begins(rest, b"lz4") { out.squeeze = .Some(.Lz4) }
+            if begins(rest, b"sz") || begins(rest, b"s2") { out.squeeze = .Some(.Snappy) }
+            if begins(rest, b"xz") { out.squeeze = .Some(.Xz) }
+            if begins(rest, b"zz") { out.squeeze = .Some(.Zlib) }
+            if begins(rest, b"zst") { out.squeeze = .Some(.Zstd) }
+            if rest.len() == 2 && begins(rest, b"lz") { out.squeeze = .Some(.Lzip) }
+            if rest.len() == 2 && begins(rest, b"mz") { out.squeeze = .Some(.MinLz) }
+        }
+        if out.bundle is .None {
+            if begins(rest, b"7z") { out.bundle = .Some(.SevenZip) }
+            if begins(rest, b"rar") { out.bundle = .Some(.Rar) }
+            if begins(rest, b"tar") { out.bundle = .Some(.Tar) }
+            if begins(rest, b"zip") { out.bundle = .Some(.Zip) }
+        }
+    }
+    if out.squeeze is .None && out.bundle is .None { .None } else { .Some(out) }
+}
+
+priv fn begins(text: [u8], word: [u8]) -> bool {
+    if text.len() < word.len() { return false }
+    for i in 0..word.len() {
+        let b = text[i]
+        if (if b >= 'A' && b <= 'Z' { b | 0x20 } else { b }) != word[i] { return false }
+    }
+    true
+}

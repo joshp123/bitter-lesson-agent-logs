@@ -1,0 +1,183 @@
+/// Tells binary files from text by how they start, like `h2non/filetype`.
+namespace gitleaks
+
+priv fn at(b: [u8], from: u64, magic: [u8]) -> bool {
+    if from + magic.len() > b.len() { return false }
+    for i in 0..magic.len() { if b[from + i] != magic[i] { return false } }
+    true
+}
+
+/// The MIME type of an application's file, which is not worth scanning. Nothing for text, pictures,
+/// sound and film.
+pub fn binary_kind(b: [u8]) -> Option<str> {
+    if at(b, 0, b"\0asm\x01\0\0\0") { return .Some("application/wasm") }
+    if is_dex(b) { return .Some("application/vnd.android.dex") }
+    if b.len() > 100 && at(b, 0, b"dey\n") && is_dex(b[40..100]) { return .Some("application/vnd.android.dey") }
+    if is_media(b) { return .None }
+    if font_kind(b) is .Some(kind) { return .Some(kind) }
+    if document_kind(b) is .Some(kind) { return .Some(kind) }
+    archive_kind(b)
+}
+
+priv fn is_dex(b: [u8]) -> bool { b.len() > 36 && at(b, 0, b"dex\n") && b[36] == 0x70 }
+
+priv fn is_media(b: [u8]) -> bool {
+    let n = b.len()
+    if n < 2 { return false }
+    // Pictures.
+    if at(b, 0, b"\xff\xd8\xff") || at(b, 0, b"\x89PNG") || at(b, 0, b"GIF") || at(b, 8, b"WEBP") || at(b, 0, b"BM") { return true }
+    if n > 12 && at(b, 0, b"\0\0\0\x0cjP  \r\n\x87\n\0") { return true }
+    if n > 10 && (at(b, 0, b"II*\0") || at(b, 0, b"MM\0*")) { return true }
+    if at(b, 0, b"II\xbc") || at(b, 0, b"8BPS") || at(b, 0, b"\0\0\x01\0") || at(b, 0, b"AC10") || is_heif(b) { return true }
+    // Film.
+    if at(b, 0, b"\x1aE\xdf\xa3") && (is_matroska(b, b"matroska") || is_matroska(b, b"webm")) { return true }
+    if n > 15 && (at(b, 0, b"\0\0\0\x14ftyp") || at(b, 4, b"moov") || at(b, 4, b"mdat") || at(b, 12, b"mdat")) { return true }
+    if at(b, 0, b"RIFF") && (at(b, 8, b"AVI") || at(b, 8, b"WAVE")) { return true }
+    if at(b, 0, b"0&\xb2u\x8ef\xcf\x11\xa6\xd9") || at(b, 0, b"FLV\x01") { return true }
+    if n > 3 && at(b, 0, b"\0\0\x01") && b[3] >= 0xb0 && b[3] <= 0xbf { return true }
+    if at(b, 4, b"ftyp") && n > 10 {
+        if at(b, 8, b"M4V") || at(b, 8, b"M4A") || at(b, 8, b"3gp") { return true }
+        for brand in [
+            b"avc1", b"dash", b"iso2", b"iso3", b"iso4", b"iso5", b"iso6", b"isom", b"mmp4", b"mp41", b"mp42", b"mp4v", b"mp71", b"MSNV",
+            b"NDAS", b"NDSC", b"NSDC", b"NDSH", b"NDSM", b"NDSP", b"NDSS", b"NDXC", b"NDXH", b"NDXM", b"NDXP", b"NDXS", b"F4V ", b"F4P ",
+        ] { if at(b, 8, brand) { return true } }
+    }
+    // Sound.
+    if at(b, 0, b"MThd") || at(b, 0, b"ID3") || at(b, 0, b"\xff\xfb") || at(b, 0, b"OggS") || at(b, 0, b"fLaC") { return true }
+    if n > 10 && at(b, 0, b"M4A ") { return true }
+    if n > 11 && at(b, 0, b"#!AMR\n") { return true }
+    if at(b, 0, b"\xff\xf1") || at(b, 0, b"\xff\xf9") { return true }
+    at(b, 0, b"FORM") && at(b, 8, b"AIFF")
+}
+
+priv fn is_matroska(b: [u8], name: [u8]) -> bool {
+    let found = index_of(b[0..std.num.min(b.len(), 4096)], name) ?? return false
+    found >= 3 && b[found - 3] == 0x42 && b[found - 2] == 0x82
+}
+
+priv fn is_heif(b: [u8]) -> bool {
+    if b.len() < 17 || !at(b, 4, b"ftyp") { return false }
+    let len = (b[0].to_u64() << 24) | (b[1].to_u64() << 16) | (b[2].to_u64() << 8) | b[3].to_u64()
+    if b.len() < len { return false }
+    if at(b, 8, b"heic") { return true }
+    if !at(b, 8, b"mif1") && !at(b, 8, b"msf1") { return false }
+    let i: u64 = 16
+    while i < len {
+        if at(b, i, b"heic") { return true }
+        i += 4
+    }
+    false
+}
+
+priv fn font_kind(b: [u8]) -> Option<str> {
+    if at(b, 0, b"wOFF\0\x01\0\0") || at(b, 0, b"wOF2\0\x01\0\0") { return .Some("application/font-woff") }
+    if at(b, 0, b"\0\x01\0\0\0") || at(b, 0, b"OTTO\0") { return .Some("application/font-sfnt") }
+    .None
+}
+
+priv fn document_kind(b: [u8]) -> Option<str> {
+    if at(b, 0, b"\xd0\xcf\x11\xe0") {
+        let long = b.len() > 513
+        if !long || at(b, 512, b"\xec\xa5") { return .Some("application/msword") }
+        if at(b, 512, b"\x09\x08") { return .Some("application/vnd.ms-excel") }
+        if at(b, 512, b"\xa0F") { return .Some("application/vnd.ms-powerpoint") }
+    }
+    if at(b, 0, b"PK\x03\x04") { return office_kind(b) }
+    .None
+}
+
+/// Office files are archives whose third or fourth file tells what they are.
+priv fn office_kind(b: [u8]) -> Option<str> {
+    if office_folder(b, 30) is .Some(kind) { return .Some(kind) }
+    if !at(b, 30, b"[Content_Types].xml") && !at(b, 30, b"_rels/.rels") && !at(b, 30, b"docProps") { return .None }
+    let start = ((b[18].to_u64() | (b[19].to_u64() << 8) | (b[20].to_u64() << 16) | (b[21].to_u64() << 24)) + 49) & 0xffff_ffff
+    start = next_entry(b, start) ?? return .None
+    start = next_entry(b, start) ?? return .None
+    if office_folder(b, start) is .Some(kind) { return .Some(kind) }
+    start = next_entry(b, start + 26) ?? return .None
+    office_folder(b, start)
+}
+
+priv fn office_folder(b: [u8], from: u64) -> Option<str> {
+    if at(b, from, b"word/") { return .Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document") }
+    if at(b, from, b"ppt/") { return .Some("application/vnd.openxmlformats-officedocument.presentationml.presentation") }
+    if at(b, from, b"xl/") { return .Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet") }
+    .None
+}
+
+/// Where the name of the next file in a ZIP is.
+priv fn next_entry(b: [u8], from: u64) -> Option<u64> {
+    let end = std.num.min(from + 6000, b.len())
+    if from >= end { return .None }
+    let found = index_of(b[from..end], b"PK\x03\x04") ?? return .None
+    .Some(from + found + 30)
+}
+
+priv fn archive_kind(b: [u8]) -> Option<str> {
+    let n = b.len()
+    if n < 2 { return .None }
+    match b[0] {
+        'P' => {
+            if at(b, 0, b"PK\x03\x04mimetypeapplication/epub+zip") { return .Some("application/epub+zip") }
+            if n > 3 && b[1] == 'K' && (b[2] == 3 || b[2] == 5 || b[2] == 7) && (b[3] == 4 || b[3] == 6 || b[3] == 8) {
+                return .Some("application/zip")
+            }
+        },
+        'R' => if at(b, 0, b"Rar!\x1a\x07") && n > 6 && b[6] <= 1 { return .Some("application/vnd.rar") },
+        0x1f => {
+            if at(b, 1, b"\x8b\x08") { return .Some("application/gzip") }
+            if b[1] == 0xa0 || b[1] == 0x9d { return .Some("application/x-compress") }
+        },
+        'B' => if at(b, 1, b"Zh") { return .Some("application/x-bzip2") },
+        '7' => if at(b, 1, b"z\xbc\xaf'\x1c") { return .Some("application/x-7z-compressed") },
+        0xfd => if at(b, 1, b"7zXZ\0") { return .Some("application/x-xz") },
+        '%' => {
+            if at(b, 1, b"PDF") { return .Some("application/pdf") }
+            if b[1] == '!' { return .Some("application/postscript") }
+        },
+        'M' => {
+            if b[1] == 'Z' { return .Some("application/vnd.microsoft.portable-executable") }
+            if at(b, 1, b"SCF") { return .Some("application/vnd.ms-cab-compressed") }
+        },
+        'I' => if at(b, 1, b"Sc(") { return .Some("application/vnd.ms-cab-compressed") },
+        'C' => {
+            if at(b, 1, b"WS") { return .Some("application/x-shockwave-flash") }
+            if at(b, 1, b"r24") { return .Some("application/x-google-chrome-extension") }
+        },
+        'F' => if at(b, 1, b"WS") { return .Some("application/x-shockwave-flash") },
+        '{' => if at(b, 1, b"\\rtf") { return .Some("application/rtf") },
+        'S' => if at(b, 1, b"QLi") { return .Some("application/vnd.sqlite3") },
+        'N' => if at(b, 1, b"ES\x1a") { return .Some("application/x-nintendo-nes-rom") },
+        '!' => {
+            if at(b, 1, b"<arch>\ndebian-binary") { return .Some("application/vnd.debian.binary-package") }
+            if at(b, 1, b"<arch>") { return .Some("application/x-unix-archive") }
+        },
+        'L' => if at(b, 1, b"ZIP") { return .Some("application/x-lzip") },
+        0xed => if n > 96 && at(b, 1, b"\xab\xee\xdb") { return .Some("application/x-rpm") },
+        0x7f => if n > 52 && at(b, 1, b"ELF") { return .Some("application/x-executable") },
+        0xfe => if at(b, 1, b"\xed\xfa\xcf") || at(b, 1, b"\xed\xfa\xce") { return .Some("application/x-mach-binary") },
+        0xbe => if at(b, 1, b"\xba\xfe\xca") { return .Some("application/x-mach-binary") },
+        0xcf => if at(b, 1, b"\xfa\xed\xfe") { return .Some("application/x-mach-binary") },
+        0xce => if at(b, 1, b"\xfa\xed\xfe") { return .Some("application/x-mach-binary") },
+        0xca => if at(b, 1, b"\xfe\xba\xbe") { return .Some("application/x-mach-binary") },
+        _ => {},
+    }
+    if is_zstd(b) { return .Some("application/zstd") }
+    if at(b, 257, b"ustar") { return .Some("application/x-tar") }
+    if n > 35 && b[34] == 'L' && b[35] == 'P' && b[9] == 0 && ((b[8] == 2 && (b[10] == 1 || b[10] == 2)) || (b[8] == 1 && b[10] == 0)) {
+        return .Some("application/octet-stream")
+    }
+    if at(b, 128, b"DICM") { return .Some("application/dicom") }
+    if at(b, 32769, b"CD001") { return .Some("application/x-iso9660-image") }
+    .None
+}
+
+/// Zstandard, also after frames that are to be skipped.
+priv fn is_zstd(b: [u8]) -> bool {
+    let from: u64 = 0
+    while from + 8 <= b.len() && b[from] & 0xf0 == 0x50 && at(b, from + 1, b"*M\x18") {
+        from += 8 + (b[from + 4].to_u64() | (b[from + 5].to_u64() << 8) | (b[from + 6].to_u64() << 16) | (b[from + 7].to_u64() << 24))
+        if from > b.len() { return false }
+    }
+    at(b, from, b"(\xb5/\xfd")
+}

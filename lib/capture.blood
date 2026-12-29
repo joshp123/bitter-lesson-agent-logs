@@ -1,0 +1,2164 @@
+namespace bitter_logs
+
+// Bounded-memory streaming capture + zero-disk segmented incremental SQLite capture.
+//
+// Guarantees:
+// - Regular files stream in `stream_read_bytes` (default 4 MiB) windows through FastCDC
+//   and BLAKE3-256 without loading whole files into RAM.
+// - Unchanged regular files and unchanged SQLite DBs (checked against both main DB and
+//   `-wal` inode/size/mtime) reuse prior generation entries with zero disk reads.
+// - Pre-compressed containers (e.g. Codex `.jsonl.zst`) are preserved byte-identically.
+// - Live SQLite databases (`SQLite format 3\0`) are captured via official `sqlite3_backup`
+//   through a zero-disk callback VFS; page maps are stored as 1024-page content-addressed
+//   `SqlitePageSegment` pack chunks so CommitBatch manifests stay < 1 MiB even for 25+ GiB DBs.
+// - Missing configured roots and concurrently mutating files record explicit UnresolvedGaps.
+// - Sidecars (`-wal`, `-shm`, `-journal`) are skipped ONLY when their sibling base file
+//   exists and is a real SQLite database.
+
+pub const SQLITE_SEGMENT_PAGES: u64 = 1024u64
+pub const SQLITE_LOCK_BYTE_OFFSET: u64 = 1_073_741_824u64
+
+priv struct WalkItem {
+    rel_path: str
+    abs_path: str
+    kind: EntryKind
+    stat: std.sys.Stat
+}
+
+priv fn should_ignore_name(name: str, ignore_globs: [str]) -> bool {
+    for pat in ignore_globs {
+        if pat == name {
+            return true
+        }
+        if pat.starts_with("*") && pat.len() > 1 {
+            if name.ends_with(pat[1..pat.len()]) {
+                return true
+            }
+        }
+        if pat.ends_with("*") && pat.len() > 1 {
+            if name.starts_with(pat[0..pat.len() - 1]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn has_sqlite_magic(abs_path: str, file_len: u64) -> bool needs { std.sys.Fs } {
+    if file_len < 100u64 {
+        return false
+    }
+    let fd = std.sys.Fs.open(abs_path, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { .. } => return false
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let hdr = std.sys.Fs.read_exact_at(fd, 0u64, 16u64) catch {
+        std.sys.IoError { .. } => return false
+    }
+    let magic = std.bytes.of_str("SQLite format 3\0")
+    if hdr.len() != 16u64 {
+        return false
+    }
+    for i in 0u64..16u64 {
+        if hdr[i] != magic[i] {
+            return false
+        }
+    }
+    true
+}
+
+// Validates that `side_path` is a genuine SQLite sidecar regular file of `kind`
+// (1 = `-wal`, 2 = `-shm`, 3 = `-journal`), based on SQLite's documented binary
+// magic/header formats (or zero-length). Returns false for unrelated regular files.
+pub fn is_valid_sqlite_sidecar_file(side_path: str, kind: u32) -> bool needs { std.sys.Fs } {
+    let sst = std.sys.Fs.lstat(side_path) catch {
+        std.sys.IoError { .. } => return false
+    }
+    if !(sst.kind is .File) {
+        return false
+    }
+    if sst.len == 0u64 {
+        return true
+    }
+    if kind == 1u32 {
+        if sst.len < 32u64 {
+            return false
+        }
+        let hdr = read_prefix_bytes(side_path, 4u64)
+        return hdr.len() == 4u64
+            && hdr[0] == 0x37u8
+            && hdr[1] == 0x7fu8
+            && hdr[2] == 0x06u8
+            && (hdr[3] == 0x82u8 || hdr[3] == 0x83u8)
+    }
+    if kind == 2u32 {
+        if sst.len < 32768u64 || (sst.len % 32768u64) != 0u64 {
+            return false
+        }
+        let hdr = read_prefix_bytes(side_path, 136u64)
+        if hdr.len() != 136u64 {
+            return false
+        }
+        let le_ok = hdr[0] == 0x18u8 && hdr[1] == 0xe2u8 && hdr[2] == 0x2du8 && hdr[3] == 0x00u8
+            && hdr[48] == 0x18u8 && hdr[49] == 0xe2u8 && hdr[50] == 0x2du8 && hdr[51] == 0x00u8
+        let be_ok = hdr[0] == 0x00u8 && hdr[1] == 0x2du8 && hdr[2] == 0xe2u8 && hdr[3] == 0x18u8
+            && hdr[48] == 0x00u8 && hdr[49] == 0x2du8 && hdr[50] == 0xe2u8 && hdr[51] == 0x18u8
+        if le_ok || be_ok {
+            return true
+        }
+        let all_zero = for b in hdr {
+            if b != 0u8 {
+                break false
+            }
+        } else {
+            true
+        }
+        return all_zero
+    }
+    if sst.len < 8u64 {
+        return false
+    }
+    let hdr = read_prefix_bytes(side_path, 8u64)
+    if hdr.len() != 8u64 {
+        return false
+    }
+    let magic_ok = hdr[0] == 0xd9u8 && hdr[1] == 0xd5u8 && hdr[2] == 0x05u8 && hdr[3] == 0xf9u8
+        && hdr[4] == 0x20u8 && hdr[5] == 0xa1u8 && hdr[6] == 0x63u8 && hdr[7] == 0xd7u8
+    if magic_ok {
+        return true
+    }
+    if sst.len >= 512u64 {
+        let all_zero = for b in hdr {
+            if b != 0u8 {
+                break false
+            }
+        } else {
+            true
+        }
+        return all_zero
+    }
+    false
+}
+
+// Returns true ONLY if `name` ends in `-wal`, `-shm`, or `-journal`, its sibling
+// base file exists in `abs_dir` with valid SQLite header magic, AND the sibling
+// file ITSELF has genuine SQLite sidecar structure/magic (so a regular non-SQLite
+// file coincidentally named `<db>-shm`, `<db>-wal`, or `<db>-journal` is NEVER
+// skipped or silently omitted from the archive).
+priv fn is_real_sqlite_sidecar(abs_dir: str, name: str) -> bool needs { std.sys.Fs } {
+    let kind: u32 = 0u32
+    let base_name = if name.ends_with("-wal") && name.len() > 4 {
+        kind = 1u32
+        name[0..name.len() - 4]
+    } else if name.ends_with("-shm") && name.len() > 4 {
+        kind = 2u32
+        name[0..name.len() - 4]
+    } else if name.ends_with("-journal") && name.len() > 8 {
+        kind = 3u32
+        name[0..name.len() - 8]
+    } else {
+        return false
+    }
+    let base_path = "${abs_dir}/${base_name}"
+    let st = std.sys.Fs.lstat(base_path) catch {
+        std.sys.IoError { .. } => return false
+    }
+    if !(st.kind is .File) || !has_sqlite_magic(base_path, st.len) {
+        return false
+    }
+    is_valid_sqlite_sidecar_file("${abs_dir}/${name}", kind)
+}
+
+priv fn read_prefix_bytes(path: str, max_len: u64) -> Vec<u8> needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { .. } => return []
+    }
+    if !(st.kind is .File) || st.len == 0u64 {
+        return []
+    }
+    let want = if st.len < max_len { st.len } else { max_len }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { .. } => return []
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.read_exact_at(fd, 0u64, want) catch {
+        std.sys.IoError { .. } => []
+    }
+}
+
+// Computes a commit fingerprint across main DB header (100B), -wal header (32B),
+// -shm WAL-index header (136B), and stat metadata (including ctime on DB, WAL, and
+// journal). Catches every SQLite commit and in-place replacement even inside a
+// pre-allocated 128 MiB WAL or when mtime is preserved, while reading zero pages when unchanged.
+priv fn compute_sqlite_fingerprint(
+    abs_db_path: str,
+    db_stat: std.sys.Stat,
+    wal_mtime: i64,
+    wal_size: u64,
+) -> str needs { Native, std.sys.Fs } {
+    let h = std.hash.Blake3.new()
+    let db_ctime = file_ctime_ns(abs_db_path)
+    h.update(std.bytes.of_str("sqlite-fp-v3:${db_stat.inode}:${db_stat.len}:${db_stat.modified.ns}:${db_ctime}:${db_stat.mode}|").view_of())
+    let db_hdr = read_prefix_bytes(abs_db_path, 100u64)
+    h.update(db_hdr.view_of())
+    if wal_size > 0u64 {
+        let wal_ctime = file_ctime_ns("${abs_db_path}-wal")
+        h.update(std.bytes.of_str("|wal:${wal_size}:${wal_mtime}:${wal_ctime}|").view_of())
+        let wal_hdr = read_prefix_bytes("${abs_db_path}-wal", 32u64)
+        h.update(wal_hdr.view_of())
+        h.update(std.bytes.of_str("|shm|").view_of())
+        let shm_hdr = read_prefix_bytes("${abs_db_path}-shm", 136u64)
+        h.update(shm_hdr.view_of())
+    } else {
+        h.update(std.bytes.of_str("|no-wal|").view_of())
+    }
+    let jrn_path = "${abs_db_path}-journal"
+    let jrn_st = std.sys.Fs.lstat(jrn_path) catch {
+        std.sys.IoError { .. } => {
+            h.update(std.bytes.of_str("|no-journal|").view_of())
+            return std.enc.hex_32(h.finish())
+        }
+    }
+    if (jrn_st.kind is .File) && jrn_st.len > 0u64 {
+        let jrn_ctime = file_ctime_ns(jrn_path)
+        h.update(std.bytes.of_str("|journal:${jrn_st.len}:${jrn_st.modified.ns}:${jrn_ctime}|").view_of())
+    } else {
+        h.update(std.bytes.of_str("|no-journal|").view_of())
+    }
+    std.enc.hex_32(h.finish())
+}
+
+priv fn capture_path_basename(p: str) -> str {
+    let trimmed = p.trim()
+    let end = trimmed.len()
+    let bytes = std.bytes.of_str(trimmed)
+    while end > 0u64 && bytes[end - 1u64] == 0x2fu8 {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return ""
+    }
+    let i = end
+    while i > 0u64 {
+        i -= 1u64
+        if bytes[i] == 0x2fu8 {
+            return trimmed[i + 1u64..end].clone()
+        }
+    }
+    trimmed[0..end].clone()
+}
+
+priv fn walk_root_recursive(
+    root_name: str,
+    abs_dir: str,
+    rel_prefix: str,
+    ignore_globs: [str],
+    sqlite_page_deltas: bool,
+    prior_map: Map<str, FileEntry>,
+    now_wall: i64,
+    mut items: Vec<WalkItem>,
+    mut gaps: Vec<UnresolvedGap>,
+    mut telemetry: TelemetryRun,
+) needs { Native, std.sys.Fs } {
+    let entries = std.sys.Fs.list(abs_dir) catch {
+        std.sys.IoError { .. } => {
+            let gap_rel = if rel_prefix.is_empty() { root_name.clone() } else { rel_prefix.clone() }
+            gaps.push(UnresolvedGap {
+                rel_path: gap_rel,
+                reason: "list_dir_failed",
+                observed_at_unix_ns: now_wall,
+            })
+            telemetry.gaps_recorded += 1
+            return
+        }
+    }
+    let visible_count: u64 = 0
+    for e in entries {
+        if should_ignore_name(e.name, ignore_globs) {
+            continue
+        }
+        visible_count += 1
+        let child_abs = "${abs_dir}/${e.name}"
+        let child_rel = if rel_prefix.is_empty() {
+            "${root_name}/${e.name}"
+        } else {
+            "${rel_prefix}/${e.name}"
+        }
+        let st = std.sys.Fs.lstat(child_abs) catch {
+            std.sys.IoError { .. } => {
+                gaps.push(UnresolvedGap {
+                    rel_path: child_rel,
+                    reason: "lstat_failed",
+                    observed_at_unix_ns: now_wall,
+                })
+                telemetry.gaps_recorded += 1
+                continue
+            }
+        }
+        match st.kind {
+            .File => {
+                if sqlite_page_deltas && is_real_sqlite_sidecar(abs_dir, e.name) {
+                    continue
+                }
+                let is_settled_regular = match prior_map.lookup(child_rel) {
+                    .Some(prev) => {
+                        if (prev.kind is .RegularFile)
+                            && !prev.source_fingerprint.is_empty()
+                            && prev.size_bytes == st.len
+                            && prev.mtime_unix_ns == st.modified.ns
+                            && prev.source_inode == st.inode
+                            && prev.mode == st.mode.to_u32()
+                        {
+                            let ctime = file_ctime_ns(child_abs)
+                            if ctime > 0i64 && (st.len > 65_536u64 || (now_wall > ctime && (now_wall - ctime) > 5_000_000_000i64)) {
+                                let reg_fp = "reg-v1:${st.dev}:${st.inode}:${st.inode_hi}:${st.len}:${st.modified.ns}:${ctime}:${st.mode}"
+                                prev.source_fingerprint == reg_fp
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    .None => false
+                }
+                let kind: EntryKind = if is_settled_regular {
+                    .RegularFile
+                } else if sqlite_page_deltas && has_sqlite_magic(child_abs, st.len) {
+                    .SqliteSnapshot
+                } else {
+                    .RegularFile
+                }
+                items.push(WalkItem {
+                    rel_path: child_rel,
+                    abs_path: child_abs,
+                    kind: kind,
+                    stat: st,
+                })
+            }
+            .Symlink => items.push(WalkItem {
+                rel_path: child_rel,
+                abs_path: child_abs,
+                kind: .Symlink,
+                stat: st,
+            })
+            .Dir => {
+                items.push(WalkItem {
+                    rel_path: child_rel.clone(),
+                    abs_path: child_abs.clone(),
+                    kind: .Directory,
+                    stat: st,
+                })
+                walk_root_recursive(
+                    root_name,
+                    child_abs,
+                    child_rel,
+                    ignore_globs,
+                    sqlite_page_deltas,
+                    prior_map,
+                    now_wall,
+                    mut items,
+                    mut gaps,
+                    mut telemetry,
+                )
+            }
+            .Other => {}
+        }
+    }
+    let _ = visible_count
+}
+
+priv fn load_latest_state(
+    repo_dir: str,
+    stream_id: str,
+) -> (Map<str, FileEntry>, bool) needs { std.sys.Fs } fails { Error } {
+    let manifests = list_stream_manifests(repo_dir, stream_id)?
+    let had_gaps = if manifests.is_empty() {
+        false
+    } else {
+        !manifests[manifests.len() - 1].batch.gaps.is_empty()
+    }
+    (materialize_entries_from_manifests(manifests.view_of()), had_gaps)
+}
+
+// Safely pops a failed/unstable entry AND strips any pending pack backfill references
+// pointing to that entry so later pack flushes never index past `entries.len()`.
+priv fn drop_failed_entry(
+    entry_idx: u64,
+    mut entries: Vec<FileEntry>,
+    mut pending_file_refs: Vec<(u64, u64)>,
+    mut pending_seg_refs: Vec<(u64, u64)>,
+) fails { Error } {
+    if entries.len() == entry_idx + 1u64 {
+        let _ = entries.pop() catch { NotFound { .. } => fail error(.Io, "entry pop mismatch") }
+    }
+    let kept_files: Vec<(u64, u64)> = []
+    for p in pending_file_refs {
+        if p.0 != entry_idx {
+            kept_files.push(p)
+        }
+    }
+    pending_file_refs = kept_files
+
+    let kept_segs: Vec<(u64, u64)> = []
+    for p in pending_seg_refs {
+        if p.0 != entry_idx {
+            kept_segs.push(p)
+        }
+    }
+    pending_seg_refs = kept_segs
+}
+
+priv fn file_entry_unchanged(prev: FileEntry, cur: FileEntry) -> bool {
+    prev.kind == cur.kind
+        && prev.size_bytes == cur.size_bytes
+        && prev.mode == cur.mode
+        && prev.full_blake3 == cur.full_blake3
+        && prev.symlink_target == cur.symlink_target
+        && prev.sqlite_page_count == cur.sqlite_page_count
+        && prev.source_fingerprint == cur.source_fingerprint
+        && prev.chunks.len() == cur.chunks.len()
+        && prev.sqlite_segments.len() == cur.sqlite_segments.len()
+}
+
+priv fn stat_sqlite_wal(abs_db_path: str) -> (i64, u64) needs { std.sys.Fs } {
+    let wal_path = "${abs_db_path}-wal"
+    let st = std.sys.Fs.lstat(wal_path) catch {
+        std.sys.IoError { .. } => return (0i64, 0u64)
+    }
+    if !(st.kind is .File) {
+        return (0i64, 0u64)
+    }
+    (st.modified.ns, st.len)
+}
+
+priv fn spool_pack_budget(max_spool_bytes: u64) -> u64 {
+    if max_spool_bytes == 0u64 {
+        return 0u64
+    }
+    // Reserve headroom for the final Protobuf manifest and SQLite chunk index
+    // growth so packs never crowd out the commit manifest during multi-batch
+    // bootstrap (4 KiB for small <=1 MiB test caps; 1/16th capped at 16 MiB above).
+    let reserve = if max_spool_bytes <= 1_048_576u64 {
+        if max_spool_bytes > 16_384u64 { 4_096u64 } else { 0u64 }
+    } else {
+        let sixteenth = max_spool_bytes / 16u64
+        if sixteenth > 16_777_216u64 { 16_777_216u64 } else { sixteenth }
+    }
+    if max_spool_bytes > reserve { max_spool_bytes - reserve } else { max_spool_bytes }
+}
+
+priv fn flush_pack_builder(
+    repo_dir: str,
+    policy: PackPolicy,
+    now_unix_ns: i64,
+    mut pb: PackBuilder,
+    mut pending_file_refs: Vec<(u64, u64)>,
+    mut pending_seg_refs: Vec<(u64, u64)>,
+    mut pending_open_seg_pages: Map<u64, Vec<SqlitePageRef>>,
+    mut pending_sealed_refs: Map<u64, ChunkRef>,
+    mut entries: Vec<FileEntry>,
+    chunk_index: ChunkIndex,
+    mut verified_packs: Set<str>,
+    mut spool_bytes: u64,
+    mut sealed_this_run: Vec<str>,
+    mut telemetry: TelemetryRun,
+) needs { Native, std.sys.Fs } fails { Error } {
+    if pb.chunks.is_empty() {
+        return
+    }
+    let (pack_id, pack_bytes, footer) = seal_pack_bytes(pb, policy, now_unix_ns)?
+    if policy.max_spool_bytes > 0u64 {
+        let pack_budget = spool_pack_budget(policy.max_spool_bytes)
+        spool_bytes = store_spool_total_bytes(repo_dir)
+        if spool_bytes + pack_bytes.len() > pack_budget {
+            fail error(
+                .Io,
+                "local spool cap would be exceeded (${spool_bytes}B + ${pack_bytes.len()}B > ${pack_budget}B pack budget of ${policy.max_spool_bytes}B); replicate and prune spool before capturing",
+            )
+        }
+    }
+    if policy.min_free_bytes > 0u64 {
+        let avail = Native.statvfs_avail(std.bytes.of_str(repo_dir).view_of())
+        if avail < 0i64 || avail.to_u64() < policy.min_free_bytes + pack_bytes.len() {
+            fail error(
+                .Io,
+                "local disk reserve would be breached (available=${avail}B, need ${policy.min_free_bytes + pack_bytes.len()}B); replicate and prune spool before capturing",
+            )
+        }
+    }
+    let outcome = store_put_pack_unlocked(repo_dir, pack_id, pack_bytes.view_of())?
+    if outcome is .Created {
+        sealed_this_run.push(pack_id.clone())
+        spool_bytes += pack_bytes.len()
+    }
+    telemetry.physical_pack_bytes_written += pack_bytes.len()
+    telemetry.packs_sealed += 1
+
+    chunk_index_insert_footer(chunk_index, pack_id, footer)?
+    let _ = verified_packs.insert(pack_id.clone())
+
+    for pair in pending_file_refs {
+        entries[pair.0].chunks[pair.1].pack_id = pack_id.clone()
+    }
+    for pair in pending_seg_refs {
+        entries[pair.0].sqlite_segments[pair.1].pack_id = pack_id.clone()
+    }
+    let seg_keys: Vec<u64> = []
+    pending_open_seg_pages.for_each { k, _v => seg_keys.push(k) }
+    for sk in seg_keys {
+        if pending_open_seg_pages.lookup(sk) is .Some(seg_vec) {
+            let changed = false
+            for idx in 0u64..seg_vec.len() {
+                if seg_vec[idx].pack_id.is_empty() {
+                    seg_vec[idx].pack_id = pack_id.clone()
+                    changed = true
+                }
+            }
+            if changed {
+                pending_open_seg_pages.insert(sk, seg_vec)
+            }
+        }
+    }
+    let sealed_keys: Vec<u64> = []
+    pending_sealed_refs.for_each { k, _v => sealed_keys.push(k) }
+    for sk in sealed_keys {
+        if pending_sealed_refs.lookup(sk) is .Some(cref) {
+            if cref.pack_id.is_empty() {
+                cref.pack_id = pack_id.clone()
+                pending_sealed_refs.insert(sk, cref)
+            }
+        }
+    }
+    pending_file_refs.clear()
+    pending_seg_refs.clear()
+    pb.raw_buf.clear()
+    pb.chunks.clear()
+}
+
+priv fn seal_one_sqlite_segment(
+    config: ArchiveConfig,
+    seg_idx: u64,
+    pages: Vec<SqlitePageRef>,
+    now_wall: i64,
+    mut pb: PackBuilder,
+    mut pending_file_refs: Vec<(u64, u64)>,
+    mut pending_seg_refs: Vec<(u64, u64)>,
+    mut open_segments: Map<u64, Vec<SqlitePageRef>>,
+    mut sealed_refs: Map<u64, ChunkRef>,
+    mut entries: Vec<FileEntry>,
+    entry_idx: u64,
+    chunk_index: ChunkIndex,
+    confirmed_pruned: Set<str>,
+    mut verified_packs: Set<str>,
+    mut spool_bytes: u64,
+    mut sealed_this_run: Vec<str>,
+    mut telemetry: TelemetryRun,
+) -> (ChunkRef, str) needs { Native, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let sorted = pages.clone()
+    sorted.sort_by { a, b =>
+        if a.page_no < b.page_no { .Less }
+        else if a.page_no > b.page_no { .Greater }
+        else { .Equal }
+    }
+    let lh = std.hash.Blake3.new()
+    for sp in sorted {
+        lh.update(std.bytes.of_str("${sp.page_no}:${sp.chunk_id}\n").view_of())
+    }
+    let seg_logical = std.enc.hex_32(lh.finish())
+    let seg_bytes = encode_sqlite_page_segment(SqlitePageSegment {
+        segment_index: seg_idx,
+        pages: sorted,
+    })
+    let seg_cid = blake3_hex(seg_bytes.view_of())
+    telemetry.chunks_total += 1
+    let cref = match chunk_index_lookup_verified(
+        config.repo_dir,
+        chunk_index,
+        confirmed_pruned,
+        seg_cid,
+        seg_bytes.len(),
+        mut verified_packs,
+    )? {
+        .Some(loc) => {
+            telemetry.chunks_deduped += 1
+            ChunkRef {
+                pack_id: loc.pack_id,
+                chunk_id: seg_cid,
+                pack_offset: loc.offset,
+                raw_length: loc.length,
+                logical_offset: seg_idx,
+            }
+        }
+        .None => {
+            let pack_off = pack_builder_add_chunk(mut pb, seg_cid, seg_bytes.view_of())
+            telemetry.logical_bytes_written += seg_bytes.len()
+            if pack_builder_should_seal(pb, config.pack_policy, std.sys.Clock.now()) {
+                flush_pack_builder(
+                    config.repo_dir,
+                    config.pack_policy,
+                    now_wall,
+                    mut pb,
+                    mut pending_file_refs,
+                    mut pending_seg_refs,
+                    mut open_segments,
+                    mut sealed_refs,
+                    mut entries,
+                    chunk_index,
+                    mut verified_packs,
+                    mut spool_bytes,
+                    mut sealed_this_run,
+                    mut telemetry,
+                )?
+                pb.started_ns = std.sys.Clock.now()
+            }
+            match chunk_index_lookup_verified(
+                config.repo_dir,
+                chunk_index,
+                confirmed_pruned,
+                seg_cid,
+                seg_bytes.len(),
+                mut verified_packs,
+            )? {
+                .Some(loc) => ChunkRef {
+                    pack_id: loc.pack_id,
+                    chunk_id: seg_cid,
+                    pack_offset: loc.offset,
+                    raw_length: loc.length,
+                    logical_offset: seg_idx,
+                }
+                .None => ChunkRef {
+                    pack_id: "",
+                    chunk_id: seg_cid,
+                    pack_offset: pack_off,
+                    raw_length: seg_bytes.len(),
+                    logical_offset: seg_idx,
+                }
+            }
+        }
+    }
+    (cref, seg_logical)
+}
+
+priv fn capture_regular_file_streaming(
+    config: ArchiveConfig,
+    item: WalkItem,
+    prior_map: Map<str, FileEntry>,
+    gear: [u64; 256],
+    mask_s: u64,
+    mask_l: u64,
+    now_wall: i64,
+    mut pb: PackBuilder,
+    mut pending_file_refs: Vec<(u64, u64)>,
+    mut pending_seg_refs: Vec<(u64, u64)>,
+    mut entries: Vec<FileEntry>,
+    chunk_index: ChunkIndex,
+    confirmed_pruned: Set<str>,
+    mut verified_packs: Set<str>,
+    mut spool_bytes: u64,
+    mut sealed_this_run: Vec<str>,
+    mut telemetry: TelemetryRun,
+) -> bool needs { Native, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let before = std.sys.Fs.lstat(item.abs_path) catch {
+        std.sys.IoError { .. } => return false
+    }
+    if !(before.kind is .File) {
+        return false
+    }
+    let before_ctime = file_ctime_ns(item.abs_path)
+    let reg_fp = "reg-v1:${before.dev}:${before.inode}:${before.inode_hi}:${before.len}:${before.modified.ns}:${before_ctime}:${before.mode}"
+
+    // Fast path for files whose kernel-enforced ctime AND (dev, inode, size, mtime, mode)
+    // all match: either larger (>64 KiB) or settled (>5s since last ctime), so tiny files
+    // rewritten within the same filesystem clock tick are still BLAKE3-hashed while 150k+
+    // settled historical files require zero file opens or reads.
+    let settled_ok = before_ctime > 0i64
+        && (before.len > 65_536u64 || (now_wall > before_ctime && (now_wall - before_ctime) > 5_000_000_000i64))
+    if settled_ok {
+        if prior_map.lookup(item.rel_path) is .Some(prev) {
+            if (prev.kind is .RegularFile)
+                && !prev.source_fingerprint.is_empty()
+                && prev.source_fingerprint == reg_fp
+            {
+                entries.push(prev)
+                telemetry.files_captured += 1
+                return true
+            }
+        }
+    }
+
+    let fd = std.sys.Fs.open(item.abs_path, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { .. } => return false
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let entry_idx = entries.len()
+    entries.push(FileEntry {
+        rel_path: item.rel_path.clone(),
+        kind: .RegularFile,
+        size_bytes: before.len,
+        mode: before.mode.to_u32(),
+        mtime_unix_ns: before.modified.ns,
+        generation: 1u64,
+        parent_generation: 0u64,
+        full_blake3: "",
+        source_inode: before.inode,
+        source_fingerprint: reg_fp,
+    })
+
+    let full_hasher = std.hash.Blake3.new()
+    let window = std.bytes.Bytes.new()
+    let file_pos: u64 = 0
+    let logical_off: u64 = 0
+    let read_step = config.pack_policy.stream_read_bytes
+    let empty_segs: Map<u64, Vec<SqlitePageRef>> = Map.new()
+    let empty_sealed: Map<u64, ChunkRef> = Map.new()
+
+    while file_pos < before.len || !window.is_empty() {
+        while file_pos < before.len && window.len() < read_step {
+            let rem = before.len - file_pos
+            let want = if rem < read_step - window.len() { rem } else { read_step - window.len() }
+            let slice = std.sys.Fs.read_exact_at(fd, file_pos, want) catch {
+                std.sys.IoError { .. } => {
+                    drop_failed_entry(entry_idx, mut entries, mut pending_file_refs, mut pending_seg_refs)?
+                    return false
+                }
+            }
+            full_hasher.update(slice.view_of())
+            window.push_bytes(slice.view_of())
+            telemetry.logical_bytes_read += slice.len()
+            file_pos += slice.len()
+        }
+        let at_eof = file_pos >= before.len
+        let wview = window.view_of()
+        let consumed: u64 = 0
+        while consumed < wview.len {
+            let avail = wview.len - consumed
+            if !at_eof && avail < config.pack_policy.cdc_max_bytes {
+                break
+            }
+            let cut = find_cut_point(
+                wview,
+                consumed,
+                config.pack_policy.cdc_min_bytes,
+                config.pack_policy.cdc_avg_bytes,
+                config.pack_policy.cdc_max_bytes,
+                mask_s,
+                mask_l,
+                gear,
+            )
+            let clen = cut - consumed
+            let cslice = wview[consumed..cut]
+            let cid = blake3_hex(cslice)
+            telemetry.chunks_total += 1
+            match chunk_index_lookup_verified(
+                config.repo_dir,
+                chunk_index,
+                confirmed_pruned,
+                cid,
+                clen,
+                mut verified_packs,
+            )? {
+                .Some(loc) => {
+                    telemetry.chunks_deduped += 1
+                    entries[entry_idx].chunks.push(ChunkRef {
+                        pack_id: loc.pack_id,
+                        chunk_id: cid,
+                        pack_offset: loc.offset,
+                        raw_length: loc.length,
+                        logical_offset: logical_off,
+                    })
+                }
+                .None => {
+                    let pack_off = pack_builder_add_chunk(mut pb, cid, cslice)
+                    telemetry.logical_bytes_written += clen
+                    let c_idx = entries[entry_idx].chunks.len()
+                    entries[entry_idx].chunks.push(ChunkRef {
+                        pack_id: "",
+                        chunk_id: cid,
+                        pack_offset: pack_off,
+                        raw_length: clen,
+                        logical_offset: logical_off,
+                    })
+                    pending_file_refs.push((entry_idx, c_idx))
+                    if pack_builder_should_seal(pb, config.pack_policy, std.sys.Clock.now()) {
+                        flush_pack_builder(
+                            config.repo_dir,
+                            config.pack_policy,
+                            now_wall,
+                            mut pb,
+                            mut pending_file_refs,
+                            mut pending_seg_refs,
+                            mut empty_segs,
+                            mut empty_sealed,
+                            mut entries,
+                            chunk_index,
+                            mut verified_packs,
+                            mut spool_bytes,
+                            mut sealed_this_run,
+                            mut telemetry,
+                        )?
+                        pb.started_ns = std.sys.Clock.now()
+                    }
+                }
+            }
+            logical_off += clen
+            consumed = cut
+        }
+        if consumed == wview.len {
+            window.clear()
+        } else if consumed > 0 {
+            let tail = std.bytes.Bytes.with_capacity(wview.len - consumed)
+            tail.push_bytes(wview[consumed..wview.len])
+            window = tail
+        }
+    }
+
+    let after = std.sys.Fs.lstat(item.abs_path) catch {
+        std.sys.IoError { .. } => {
+            drop_failed_entry(entry_idx, mut entries, mut pending_file_refs, mut pending_seg_refs)?
+            return false
+        }
+    }
+    if before.dev != after.dev
+        || before.inode != after.inode
+        || before.inode_hi != after.inode_hi
+        || before.len != after.len
+        || before.modified.ns != after.modified.ns
+    {
+        drop_failed_entry(entry_idx, mut entries, mut pending_file_refs, mut pending_seg_refs)?
+        return false
+    }
+
+    let full_digest = std.enc.hex_32(full_hasher.finish())
+    let (gen, parent_gen) = match prior_map.lookup(item.rel_path) {
+        .Some(p) => {
+            if (p.kind is .RegularFile) && p.full_blake3 == full_digest {
+                (p.generation, p.generation)
+            } else {
+                (p.generation + 1u64, p.generation)
+            }
+        }
+        .None => (1u64, 0u64)
+    }
+    entries[entry_idx].generation = gen
+    entries[entry_idx].parent_generation = parent_gen
+    entries[entry_idx].full_blake3 = full_digest
+    telemetry.files_captured += 1
+    true
+}
+
+priv fn seg_ready_to_seal(pages: [SqlitePageRef]) -> bool {
+    if pages.len < SQLITE_SEGMENT_PAGES {
+        return false
+    }
+    for sp in pages {
+        if sp.pack_id.is_empty() {
+            return false
+        }
+    }
+    true
+}
+
+// Streaming zero-disk segmented incremental SQLite snapshot capture.
+// Seals completed 1024-page `SqlitePageSegment` chunks on the fly so peak RAM
+// stays bounded (~100 MiB) and CommitBatch manifests stay < 1 MiB even for 25+ GiB DBs.
+priv fn capture_sqlite_incremental(
+    config: ArchiveConfig,
+    item: WalkItem,
+    prior_map: Map<str, FileEntry>,
+    now_wall: i64,
+    mut pb: PackBuilder,
+    mut pending_file_refs: Vec<(u64, u64)>,
+    mut pending_seg_refs: Vec<(u64, u64)>,
+    mut entries: Vec<FileEntry>,
+    chunk_index: ChunkIndex,
+    confirmed_pruned: Set<str>,
+    mut verified_packs: Set<str>,
+    mut spool_bytes: u64,
+    mut sealed_this_run: Vec<str>,
+    mut telemetry: TelemetryRun,
+) -> bool needs { Native, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let (wal_mtime, wal_size) = stat_sqlite_wal(item.abs_path)
+    let fp = compute_sqlite_fingerprint(item.abs_path, item.stat, wal_mtime, wal_size)
+
+    // Fast path: fingerprint across DB header + WAL header + SHM header + stat + ctime.
+    // Newly-written small SQLite DBs (<= 64 KiB and < 5s since ctime) always snapshot
+    // directly so same-tick in-place replacements cannot slip past, while thousands of
+    // settled historical DBs hit the fast path with zero SQLite opens.
+    let db_ctime = file_ctime_ns(item.abs_path)
+    let settled_db = db_ctime > 0i64
+        && (item.stat.len > 65_536u64 || (now_wall > db_ctime && (now_wall - db_ctime) > 5_000_000_000i64))
+    if settled_db {
+        if prior_map.lookup(item.rel_path) is .Some(prev) {
+            if (prev.kind is .SqliteSnapshot)
+                && !prev.source_fingerprint.is_empty()
+                && prev.source_fingerprint == fp
+            {
+                entries.push(prev)
+                telemetry.files_captured += 1
+                return true
+            }
+        }
+    }
+
+    let snap = sqlite_snapshot_open(item.abs_path) catch {
+        Error { .. } => return false
+    }
+    defer sqlite_snapshot_close(snap.handle)
+
+    let page_size = snap.page_size.to_u64()
+    let batch_pages: u32 = 128u32
+    let single_page = Vec.filled<u8>(page_size, 0u8)
+
+    let entry_idx = entries.len()
+    entries.push(FileEntry {
+        rel_path: item.rel_path.clone(),
+        kind: .SqliteSnapshot,
+        size_bytes: 0u64,
+        mode: item.stat.mode.to_u32(),
+        mtime_unix_ns: item.stat.modified.ns,
+        generation: 1u64,
+        parent_generation: 0u64,
+        full_blake3: "",
+        sqlite_page_size: snap.page_size,
+        sqlite_page_count: snap.initial_page_count,
+        sqlite_wal_mtime_unix_ns: wal_mtime,
+        sqlite_wal_size_bytes: wal_size,
+        source_inode: item.stat.inode,
+        source_fingerprint: fp,
+    })
+
+    let open_segments: Map<u64, Vec<SqlitePageRef>> = Map.new()
+    let sealed_refs: Map<u64, ChunkRef> = Map.new()
+    let sealed_hashes: Map<u64, str> = Map.new()
+    let sealed_page_counts: Map<u64, u64> = Map.new()
+    let sealed_max_pages: Map<u64, u64> = Map.new()
+    let final_page_count: u64 = snap.initial_page_count
+
+    loop () {
+        let st = sqlite_snapshot_step(snap.handle, batch_pages) catch {
+            Error { .. } => {
+                drop_failed_entry(entry_idx, mut entries, mut pending_file_refs, mut pending_seg_refs)?
+                return false
+            }
+        }
+        if st.restarted {
+            drop_failed_entry(entry_idx, mut entries, mut pending_file_refs, mut pending_seg_refs)?
+            return false
+        }
+        final_page_count = st.total_page_count
+        for k in 0u64..st.pages_written {
+            let pno = sqlite_snapshot_get_page(
+                snap.handle,
+                k,
+                mut single_page.items.slice_mut(0, page_size),
+            )?
+            if final_page_count > 0u64 && pno >= final_page_count {
+                drop_failed_entry(entry_idx, mut entries, mut pending_file_refs, mut pending_seg_refs)?
+                return false
+            }
+            let pslice = single_page.view_of()
+            telemetry.logical_bytes_read += page_size
+            telemetry.sqlite_pages_total += 1
+            let cid = blake3_hex(pslice)
+
+            let pref = match chunk_index_lookup_verified(
+                config.repo_dir,
+                chunk_index,
+                confirmed_pruned,
+                cid,
+                page_size,
+                mut verified_packs,
+            )? {
+                .Some(loc) => {
+                    telemetry.sqlite_pages_skipped += 1
+                    telemetry.chunks_deduped += 1
+                    telemetry.chunks_total += 1
+                    SqlitePageRef {
+                        page_no: pno,
+                        pack_id: loc.pack_id,
+                        chunk_id: cid,
+                        pack_offset: loc.offset,
+                        raw_length: loc.length,
+                    }
+                }
+                .None => {
+                    let pack_off = pack_builder_add_chunk(mut pb, cid, pslice)
+                    telemetry.logical_bytes_written += page_size
+                    telemetry.chunks_total += 1
+                    SqlitePageRef {
+                        page_no: pno,
+                        pack_id: "",
+                        chunk_id: cid,
+                        pack_offset: pack_off,
+                        raw_length: page_size,
+                    }
+                }
+            }
+
+            let seg_idx = pno / SQLITE_SEGMENT_PAGES
+            let seg_vec: Vec<SqlitePageRef> = match open_segments.lookup(seg_idx) {
+                .Some(v) => v
+                .None => []
+            }
+            let replaced = for si in 0u64..seg_vec.len() {
+                if seg_vec[si].page_no == pno {
+                    seg_vec[si] = pref.clone()
+                    break true
+                }
+            } else {
+                false
+            }
+            if !replaced {
+                seg_vec.push(pref.clone())
+            }
+            open_segments.insert(seg_idx, seg_vec)
+
+            if pref.pack_id.is_empty() && pack_builder_should_seal(pb, config.pack_policy, std.sys.Clock.now()) {
+                flush_pack_builder(
+                    config.repo_dir,
+                    config.pack_policy,
+                    now_wall,
+                    mut pb,
+                    mut pending_file_refs,
+                    mut pending_seg_refs,
+                    mut open_segments,
+                    mut sealed_refs,
+                    mut entries,
+                    chunk_index,
+                    mut verified_packs,
+                    mut spool_bytes,
+                    mut sealed_this_run,
+                    mut telemetry,
+                )?
+                pb.started_ns = std.sys.Clock.now()
+
+                // Seal any completed segments (seg_idx > 0) now that pack_ids are populated.
+                let ready_keys: Vec<u64> = []
+                open_segments.for_each { sk, sv =>
+                    if sk > 0u64 && seg_ready_to_seal(sv.view_of()) {
+                        ready_keys.push(sk)
+                    }
+                }
+                for rk in ready_keys {
+                    if open_segments.remove(rk) is .Some(sv) {
+                        let max_p: u64 = 0
+                        for sp in sv {
+                            if sp.page_no > max_p {
+                                max_p = sp.page_no
+                            }
+                        }
+                        let sv_len = sv.len()
+                        let (cref, slog) = seal_one_sqlite_segment(
+                            config,
+                            rk,
+                            sv,
+                            now_wall,
+                            mut pb,
+                            mut pending_file_refs,
+                            mut pending_seg_refs,
+                            mut open_segments,
+                            mut sealed_refs,
+                            mut entries,
+                            entry_idx,
+                            chunk_index,
+                            confirmed_pruned,
+                            mut verified_packs,
+                            mut spool_bytes,
+                            mut sealed_this_run,
+                            mut telemetry,
+                        )?
+                        sealed_refs.insert(rk, cref)
+                        sealed_hashes.insert(rk, slog)
+                        sealed_page_counts.insert(rk, sv_len)
+                        sealed_max_pages.insert(rk, max_p)
+                    }
+                }
+            } else if seg_idx > 0u64 {
+                let is_ready = match open_segments.get_view(seg_idx) {
+                    .Some(sv) => seg_ready_to_seal(sv.view_of())
+                    .None => false
+                }
+                if is_ready {
+                    if open_segments.remove(seg_idx) is .Some(sv) {
+                        let max_p: u64 = 0
+                        for sp in sv {
+                            if sp.page_no > max_p {
+                                max_p = sp.page_no
+                            }
+                        }
+                        let sv_len = sv.len()
+                        let (cref, slog) = seal_one_sqlite_segment(
+                            config,
+                            seg_idx,
+                            sv,
+                            now_wall,
+                            mut pb,
+                            mut pending_file_refs,
+                            mut pending_seg_refs,
+                            mut open_segments,
+                            mut sealed_refs,
+                            mut entries,
+                            entry_idx,
+                            chunk_index,
+                            confirmed_pruned,
+                            mut verified_packs,
+                            mut spool_bytes,
+                            mut sealed_this_run,
+                            mut telemetry,
+                        )?
+                        sealed_refs.insert(seg_idx, cref)
+                        sealed_hashes.insert(seg_idx, slog)
+                        sealed_page_counts.insert(seg_idx, sv_len)
+                        sealed_max_pages.insert(seg_idx, max_p)
+                    }
+                }
+            }
+        }
+        if st.done {
+            break
+        }
+        continue()
+    }
+
+    // Flush any remaining page chunks so EVERY open segment's pages carry final pack_ids.
+    flush_pack_builder(
+        config.repo_dir,
+        config.pack_policy,
+        now_wall,
+        mut pb,
+        mut pending_file_refs,
+        mut pending_seg_refs,
+        mut open_segments,
+        mut sealed_refs,
+        mut entries,
+        chunk_index,
+        mut verified_packs,
+        mut spool_bytes,
+        mut sealed_this_run,
+        mut telemetry,
+    )?
+    pb.started_ns = std.sys.Clock.now()
+
+    let rem_keys: Vec<u64> = []
+    open_segments.for_each { sk, _sv => rem_keys.push(sk) }
+    rem_keys.sort()
+    for rk in rem_keys {
+        if open_segments.remove(rk) is .Some(sv) {
+            let max_p: u64 = 0
+            for sp in sv {
+                if sp.page_no > max_p {
+                    max_p = sp.page_no
+                }
+            }
+            let sv_len = sv.len()
+            let (cref, slog) = seal_one_sqlite_segment(
+                config,
+                rk,
+                sv,
+                now_wall,
+                mut pb,
+                mut pending_file_refs,
+                mut pending_seg_refs,
+                mut open_segments,
+                mut sealed_refs,
+                mut entries,
+                entry_idx,
+                chunk_index,
+                confirmed_pruned,
+                mut verified_packs,
+                mut spool_bytes,
+                mut sealed_this_run,
+                mut telemetry,
+            )?
+            sealed_refs.insert(rk, cref)
+            sealed_hashes.insert(rk, slog)
+            sealed_page_counts.insert(rk, sv_len)
+            sealed_max_pages.insert(rk, max_p)
+        }
+    }
+
+    // Strict contiguous page-coverage validation across 0..final_page_count-1:
+    // rejects any partial, restarted, or shrunk snapshot BEFORE committing, while
+    // explicitly accounting for SQLite's reserved lock-byte page at byte offset
+    // 0x40000000 (1,073,741,824), which sqlite3_backup intentionally omits for DBs > 1 GiB.
+    if final_page_count == 0u64 {
+        drop_failed_entry(entry_idx, mut entries, mut pending_file_refs, mut pending_seg_refs)?
+        return false
+    }
+    let lock_pno = SQLITE_LOCK_BYTE_OFFSET / page_size
+    let has_lock_page = final_page_count > lock_pno
+    let lock_seg = lock_pno / SQLITE_SEGMENT_PAGES
+    let expected_segs = (final_page_count + SQLITE_SEGMENT_PAGES - 1u64) / SQLITE_SEGMENT_PAGES
+    let expected_nonempty_segs: u64 = 0
+    for sk in 0u64..expected_segs {
+        let base_pno = sk * SQLITE_SEGMENT_PAGES
+        let rem_pages = final_page_count - base_pno
+        let want_cnt = if rem_pages < SQLITE_SEGMENT_PAGES { rem_pages } else { SQLITE_SEGMENT_PAGES }
+        if has_lock_page && sk == lock_seg && want_cnt > 0u64 {
+            want_cnt -= 1u64
+        }
+        if want_cnt == 0u64 {
+            continue
+        }
+        expected_nonempty_segs += 1
+        let .Some(got_cnt) = sealed_page_counts.lookup(sk) else {
+            drop_failed_entry(entry_idx, mut entries, mut pending_file_refs, mut pending_seg_refs)?
+            return false
+        }
+        let .Some(got_max) = sealed_max_pages.lookup(sk) else {
+            drop_failed_entry(entry_idx, mut entries, mut pending_file_refs, mut pending_seg_refs)?
+            return false
+        }
+        if got_cnt != want_cnt || got_max >= final_page_count {
+            drop_failed_entry(entry_idx, mut entries, mut pending_file_refs, mut pending_seg_refs)?
+            return false
+        }
+    }
+    if sealed_refs.len() != expected_nonempty_segs {
+        drop_failed_entry(entry_idx, mut entries, mut pending_file_refs, mut pending_seg_refs)?
+        return false
+    }
+
+    // Emit sorted sqlite_segments and compute pack-independent 2-level logical digest.
+    let all_seg_keys: Vec<u64> = []
+    sealed_refs.for_each { sk, _cr => all_seg_keys.push(sk) }
+    all_seg_keys.sort()
+
+    let snap_hash = std.hash.Blake3.new()
+    snap_hash.update(std.bytes.of_str("bitter-logs/sqlite-segments/v1\0").view_of())
+    for sk in all_seg_keys {
+        if sealed_refs.lookup(sk) is .Some(cref) {
+            let s_idx = entries[entry_idx].sqlite_segments.len()
+            let needs_pack = cref.pack_id.is_empty()
+            entries[entry_idx].sqlite_segments.push(cref)
+            if needs_pack {
+                pending_seg_refs.push((entry_idx, s_idx))
+            }
+        }
+        if sealed_hashes.lookup(sk) is .Some(sh) {
+            snap_hash.update(std.bytes.of_str("${sk}:${sh}\n").view_of())
+        }
+    }
+
+    let logical_digest = std.enc.hex_32(snap_hash.finish())
+    let (gen, parent_gen) = match prior_map.lookup(item.rel_path) {
+        .Some(p) => {
+            if (p.kind is .SqliteSnapshot) && p.full_blake3 == logical_digest {
+                (p.generation, p.generation)
+            } else {
+                (p.generation + 1u64, p.generation)
+            }
+        }
+        .None => (1u64, 0u64)
+    }
+
+    entries[entry_idx].sqlite_page_count = final_page_count
+    entries[entry_idx].size_bytes = final_page_count * page_size
+    entries[entry_idx].generation = gen
+    entries[entry_idx].parent_generation = parent_gen
+    entries[entry_idx].full_blake3 = logical_digest
+    telemetry.files_captured += 1
+    true
+}
+
+// Collects ALL pack IDs referenced by every stream ONLY if:
+// 1. `<repo>/packs` is a real directory (NEVER a symlink to another repository!),
+// 2. every stream's HEAD and manifest chain validates cleanly, AND
+// 3. every SQLite segment pack is present locally so its underlying page packs can be enumerated.
+// Returns `.None` on ANY ambiguity so orphan GC NEVER deletes data under uncertain ownership!
+priv fn collect_all_referenced_packs_if_healthy(
+    repo_dir: str,
+) -> Option<Set<str>> needs { Native, std.sys.Fs } {
+    let required_dirs: [str; 3] = ["packs", "manifests", "streams"]
+    for dname in required_dirs {
+        let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat("${repo_dir}/${dname}")
+        let .Ok(st) = st_res else {
+            return .None
+        }
+        if !(st.kind is .Dir) {
+            return .None
+        }
+    }
+    let confirmed_res = try load_confirmed_pruned_packs(repo_dir)
+    let .Ok(confirmed_pruned) = confirmed_res else {
+        return .None
+    }
+    let streams_res = try list_streams(repo_dir)
+    let .Ok(all_streams) = streams_res else {
+        return .None
+    }
+    let ref_set: Set<str> = Set.new()
+    for sid in all_streams {
+        let head_res = try read_stream_head(repo_dir, sid)
+        let .Ok(h) = head_res else {
+            return .None
+        }
+        let chain_res = try verify_stream_manifest_chain(repo_dir, sid, h)
+        if chain_res is .Err(_) {
+            return .None
+        }
+        let ms_res = try list_stream_manifests(repo_dir, sid)
+        let .Ok(all_ms) = ms_res else {
+            return .None
+        }
+        let rp_res = try store_collect_manifest_pack_ids_strict_with_pruned(
+            repo_dir,
+            all_ms.view_of(),
+            confirmed_pruned,
+        )
+        let .Ok(ref_list) = rp_res else {
+            return .None
+        }
+        for rp in ref_list {
+            let _ = ref_set.insert(rp.clone())
+        }
+    }
+    .Some(ref_set)
+}
+
+priv fn gc_unreferenced_repo_packs(
+    repo_dir: str,
+    chunk_index: ChunkIndex,
+) needs { Native, std.sys.Fs } fails { Error } {
+    // Take non-blocking exclusive receive lease BEFORE inspecting packs so GC can NEVER
+    // delete a pack staged by an active `serve-stdio` or local `replicate` session between
+    // `PUT_PACK` and `COMMIT_MANIFEST`.
+    let .Some(recv_lock) = try_acquire_receive_lease_exclusive(repo_dir)? else {
+        return
+    }
+    defer release_receive_lease(recv_lock)
+    let all_packs = store_list_pack_ids(repo_dir)?
+    if all_packs.is_empty() {
+        return
+    }
+    let .Some(ref_set) = collect_all_referenced_packs_if_healthy(repo_dir) else {
+        // At least one stream has an incomplete or ambiguous manifest chain:
+        // fail safe by preserving all packs instead of risking data deletion.
+        return
+    }
+    for pid in all_packs {
+        if !ref_set.contains(pid) {
+            chunk_index_delete_pack(chunk_index, pid)?
+            let _rm = (try std.sys.Fs.remove(pack_file_path(repo_dir, pid))).is_ok()
+        }
+    }
+}
+
+priv fn cleanup_unreferenced_run_packs(
+    repo_dir: str,
+    chunk_index: ChunkIndex,
+    sealed_this_run: [str],
+) needs { Native, std.sys.Fs } fails { Error } {
+    if sealed_this_run.is_empty() {
+        return
+    }
+    let .Some(ref_set) = collect_all_referenced_packs_if_healthy(repo_dir) else {
+        return
+    }
+    for sp in sealed_this_run {
+        if !ref_set.contains(sp) {
+            chunk_index_delete_pack(chunk_index, sp)?
+            let _rm = (try std.sys.Fs.remove(pack_file_path(repo_dir, sp))).is_ok()
+        }
+    }
+}
+
+priv fn pop_last_path_component(p: str) -> str {
+    if p == "/" || p.is_empty() {
+        return p.clone()
+    }
+    let parts = p.split("/")
+    let kept: Vec<str> = []
+    for i in 0u64..parts.len() {
+        if !parts[i].is_empty() {
+            kept.push(parts[i].clone())
+        }
+    }
+    if kept.len() <= 1u64 {
+        return if p.starts_with("/") { "/" } else { "" }
+    }
+    let _ = (try kept.pop()).is_ok()
+    let joined = std.text.join(kept, "/")
+    if p.starts_with("/") { "/${joined}" } else { joined }
+}
+
+// POSIX-accurate component-by-component path resolution that resolves symlinks
+// BEFORE evaluating `..` (so `cross/../data` where `cross -> src/nested` resolves
+// to `src/data`, catching overlap even before `data` exists on disk!).
+pub fn canonicalize_for_overlap(path: str) -> str needs { Native } {
+    if canonical_realpath(path) is .Some(resolved) {
+        return resolved
+    }
+    let cur = if path.starts_with("/") {
+        "/"
+    } else {
+        match canonical_realpath(".") {
+            .Some(cwd) => cwd
+            .None => "."
+        }
+    }
+    for seg in path.split("/") {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if canonical_realpath(cur) is .Some(resolved_cur) {
+                cur = resolved_cur
+            }
+            cur = pop_last_path_component(cur)
+        } else {
+            let next = if cur == "/" { "/${seg}" } else if cur.is_empty() { seg.clone() } else { "${cur}/${seg}" }
+            cur = match canonical_realpath(next) {
+                .Some(resolved_next) => resolved_next
+                .None => next
+            }
+        }
+    }
+    cur
+}
+
+pub fn paths_overlap(a_in: str, b_in: str) -> bool {
+    let a = if a_in.len() > 1u64 && a_in.ends_with("/") { a_in[0..a_in.len() - 1u64].clone() } else { a_in.clone() }
+    let b = if b_in.len() > 1u64 && b_in.ends_with("/") { b_in[0..b_in.len() - 1u64].clone() } else { b_in.clone() }
+    if a == b {
+        return true
+    }
+    if a == "/" && b.starts_with("/") {
+        return true
+    }
+    if b == "/" && a.starts_with("/") {
+        return true
+    }
+    a.starts_with("${b}/") || b.starts_with("${a}/")
+}
+
+priv fn spool_cap_blocked_path(repo_dir: str, stream_id: str) -> str {
+    "${stream_dir(repo_dir, stream_id)}/.spool_cap_blocked"
+}
+
+priv fn spool_cap_error_kind(err: Error) -> str {
+    if !(err.kind is .Io) {
+        return ""
+    }
+    if err.message.contains("local spool cap") {
+        return "spool"
+    }
+    if err.message.contains("local disk reserve") {
+        return "free"
+    }
+    ""
+}
+
+priv fn is_spool_cap_error(err: Error) -> bool {
+    !spool_cap_error_kind(err).is_empty()
+}
+
+priv fn compute_walk_tree_fingerprint(items: [WalkItem]) -> str {
+    let h = std.hash.Blake3.new()
+    h.update(std.bytes.of_str("bitter-logs/tree-fp/v1\0").view_of())
+    for it in items {
+        h.update(std.bytes.of_str("${it.rel_path}\0${it.stat.len}\0${it.stat.modified.ns}\0${it.stat.mode}\n").view_of())
+    }
+    std.enc.hex_32(h.finish())
+}
+
+priv fn write_spool_cap_backoff(
+    repo_dir: str,
+    stream_id: str,
+    reason_kind: str,
+    policy: PackPolicy,
+    head_digest: str,
+    tree_fp: str,
+) needs { Native, std.sys.Fs } {
+    let packs_now = store_packs_total_bytes(repo_dir) catch { Error { .. } => 0u64 }
+    let avail_now_i = Native.statvfs_avail(std.bytes.of_str(repo_dir).view_of())
+    let avail_now: u64 = if avail_now_i < 0i64 { 0u64 } else { avail_now_i.to_u64() }
+    let rec = "${reason_kind}:${policy.max_spool_bytes}:${policy.min_free_bytes}:${packs_now}:${avail_now}:${head_digest}:${tree_fp}\n"
+    let _ = (try write_private_durable(spool_cap_blocked_path(repo_dir, stream_id), std.bytes.of_str(rec).view_of())).is_ok()
+}
+
+priv fn check_spool_cap_backoff(
+    repo_dir: str,
+    stream_id: str,
+    policy: PackPolicy,
+    head_digest: str,
+    tree_fp: str,
+) needs { Native, std.sys.Fs } fails { Error } {
+    let bp = spool_cap_blocked_path(repo_dir, stream_id)
+    let exists = std.sys.Fs.exists(bp) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return
+    }
+    let raw = match (try std.sys.Fs.read_text(bp)).ok() {
+        .Some(s) => s.trim()
+        .None => ""
+    }
+    let parts = raw.split(":")
+    if parts.len() == 7u64 {
+        let reason_kind = parts[0]
+        let rec_cap = std.num.parse_u64(parts[1]) catch {
+            std.Malformed { .. } => 0u64
+            std.Overflow { .. } => 0u64
+        }
+        let rec_min_free = std.num.parse_u64(parts[2]) catch {
+            std.Malformed { .. } => 0u64
+            std.Overflow { .. } => 0u64
+        }
+        let rec_packs = std.num.parse_u64(parts[3]) catch {
+            std.Malformed { .. } => 0u64
+            std.Overflow { .. } => 0u64
+        }
+        let rec_avail = std.num.parse_u64(parts[4]) catch {
+            std.Malformed { .. } => 0u64
+            std.Overflow { .. } => 0u64
+        }
+        let rec_head = parts[5]
+        let rec_tfp = parts[6]
+        let cur_packs = store_packs_total_bytes(repo_dir) catch { Error { .. } => 0u64 }
+        let avail_now_i = Native.statvfs_avail(std.bytes.of_str(repo_dir).view_of())
+        let cur_avail: u64 = if avail_now_i < 0i64 { 0u64 } else { avail_now_i.to_u64() }
+        // Only hold backoff on the ACTUAL constraint that triggered it: raising
+        // `--max-spool-mb` immediately clears a `"spool"` backoff even when
+        // `--min-free-mb` stays at its 2 GiB default!
+        let still_blocked = if reason_kind == "spool" {
+            policy.max_spool_bytes > 0u64 && rec_cap > 0u64 && policy.max_spool_bytes <= rec_cap && cur_packs >= rec_packs
+        } else if reason_kind == "free" {
+            policy.min_free_bytes > 0u64 && rec_min_free > 0u64 && policy.min_free_bytes >= rec_min_free && cur_avail <= rec_avail
+        } else {
+            false
+        }
+        if still_blocked && head_digest == rec_head && tree_fp == rec_tfp {
+            fail error(
+                .Io,
+                "local spool cap backoff active (reason=${reason_kind}, packs=${cur_packs}B, max_spool=${policy.max_spool_bytes}B); 0 pack bytes written — raise --max-spool-mb, replicate --prune-spool, or reduce input size",
+            )
+        }
+    }
+    let _ = (try std.sys.Fs.remove(bp)).is_ok()
+}
+
+pub fn run_capture(
+    config: ArchiveConfig,
+) -> (CommitResult, TelemetryReport) needs { Native, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let (res, report) = run_capture_with_report(config)
+    match res {
+        .Ok(commit) => (commit, report)
+        .Err(err) => fail err
+    }
+}
+
+// Always returns a complete `TelemetryReport` even when capture fails (e.g. spool cap
+// or disk reserve reached), so CLI callers and scheduled runners record accurate metrics.
+pub fn run_capture_with_report(
+    config: ArchiveConfig,
+) -> (Result<CommitResult, Error>, TelemetryReport) needs { Native, std.sys.Fs, std.sys.Clock } {
+    let telemetry = start_telemetry("capture")
+    let res: Result<CommitResult, Error> = try run_capture_inner(config, mut telemetry)
+    (res, finish_telemetry(telemetry))
+}
+
+priv fn run_capture_inner(
+    config: ArchiveConfig,
+    mut telemetry: TelemetryRun,
+) -> CommitResult needs { Native, std.sys.Fs, std.sys.Clock } fails { Error } {
+    validate_config(config)?
+    if config.roots.is_empty() {
+        fail error(.InvalidConfig, "capture requires at least one configured --root")
+    }
+    // Reject overlapping repository and source root paths BEFORE initializing repo_dir
+    // so capture can never archive its own spool or recursively grow itself.
+    let repo_canon = canonicalize_for_overlap(config.repo_dir)
+    for root in config.roots {
+        let root_canon = canonicalize_for_overlap(root.path)
+        if paths_overlap(repo_canon, root_canon) {
+            fail error(
+                .InvalidConfig,
+                "repository path ${repo_canon} overlaps configured root ${root.name} (${root_canon}); store the spool outside source roots",
+            )
+        }
+    }
+    init_repo(config.repo_dir)?
+
+    // Serialize pack publication/pruning repo-wide first, then per-stream commits
+    // (strict lock order: repo_pack_lock -> stream_lock prevents deadlock and ensures
+    // concurrent spool pruning can never delete a pack being captured by a sibling stream).
+    let pack_lock = acquire_repo_pack_lock(config.repo_dir)?
+    defer release_repo_pack_lock(pack_lock)
+    let stream_lock = acquire_stream_lock(config.repo_dir, config.stream_id)?
+    defer release_stream_lock(stream_lock)
+
+    // Reconcile any interrupted commit right before HEAD update, and validate full chain
+    // (including verifying all durable `seen/` receipts match committed manifests).
+    let reconciled = reconcile_interrupted_stream_head_unlocked(config.repo_dir, config.stream_id)?
+    verify_stream_manifest_chain(config.repo_dir, config.stream_id, reconciled)?
+    // Fail closed if any pack referenced by this stream's committed manifests (1..HEAD)
+    // disappeared locally without ever being confirmed pruned after multi-target replication!
+    let existing_ms = list_stream_manifests(config.repo_dir, config.stream_id)?
+    if !existing_ms.is_empty() {
+        let confirmed_pruned = load_confirmed_pruned_packs(config.repo_dir)?
+        let committed_packs = store_collect_manifest_pack_ids(config.repo_dir, existing_ms.view_of())?
+        for cpid in committed_packs {
+            if !confirmed_pruned.contains(cpid) {
+                let c_ex = std.sys.Fs.exists(pack_file_path(config.repo_dir, cpid)) catch {
+                    std.sys.IoError { .. } => false
+                }
+                if !c_ex {
+                    fail error(
+                        .MissingReferencedPack,
+                        "local spool is missing unconfirmed pack ${cpid} referenced by stream ${config.stream_id}; refusing to build on broken history",
+                    )
+                }
+            }
+        }
+    }
+    let chunk_index = open_chunk_index(config.repo_dir, config.stream_id)?
+    defer chunk_index_close(chunk_index)
+
+    // Garbage-collect any uncommitted orphan packs left by a prior failed or killed capture
+    // BEFORE checking disk-reserve and spool caps so offline spools can never permanently wedge.
+    gc_unreferenced_repo_packs(config.repo_dir, chunk_index)?
+
+    // Enforce offline disk-reserve and local spool-size caps BEFORE creating any new packs.
+    if config.pack_policy.min_free_bytes > 0u64 {
+        let avail = Native.statvfs_avail(std.bytes.of_str(config.repo_dir).view_of())
+        if avail < 0i64 || avail.to_u64() < config.pack_policy.min_free_bytes {
+            fail error(
+                .Io,
+                "local disk reserve reached (available=${avail}B < min_free=${config.pack_policy.min_free_bytes}B); replicate and prune spool before capturing",
+            )
+        }
+    }
+    let spool_bytes = if config.pack_policy.max_spool_bytes > 0u64 {
+        let cur_spool = store_spool_total_bytes(config.repo_dir)
+        if cur_spool >= config.pack_policy.max_spool_bytes {
+            fail error(
+                .Io,
+                "local spool cap reached (spool=${cur_spool}B >= max_spool=${config.pack_policy.max_spool_bytes}B); replicate and prune spool before capturing",
+            )
+        }
+        cur_spool
+    } else {
+        0u64
+    }
+
+    let head = issue_writer_epoch_unlocked(config.repo_dir, config.stream_id)?
+    let (prior_map, prior_had_gaps) = load_latest_state(config.repo_dir, config.stream_id)?
+
+    let now_mono = std.sys.Clock.now()
+    let now_wall = std.sys.Clock.wall().ns
+    let items: Vec<WalkItem> = []
+    let gaps: Vec<UnresolvedGap> = []
+
+    for root in config.roots {
+        let exists = std.sys.Fs.exists(root.path) catch {
+            std.sys.IoError { path, .. } => fail error(.Io, "exists root failed: ${path}")
+        }
+        if !exists {
+            gaps.push(UnresolvedGap {
+                rel_path: root.name.clone(),
+                reason: "configured_root_missing",
+                observed_at_unix_ns: now_wall,
+            })
+            telemetry.gaps_recorded += 1
+            continue
+        }
+        let root_st = std.sys.Fs.stat(root.path) catch {
+            std.sys.IoError { .. } => {
+                gaps.push(UnresolvedGap {
+                    rel_path: root.name.clone(),
+                    reason: "stat_root_failed",
+                    observed_at_unix_ns: now_wall,
+                })
+                telemetry.gaps_recorded += 1
+                continue
+            }
+        }
+        if root_st.kind is .File {
+            let bname = capture_path_basename(root.path)
+            if bname.is_empty() || !is_valid_segment(bname) {
+                gaps.push(UnresolvedGap {
+                    rel_path: root.name.clone(),
+                    reason: "configured_root_invalid_filename",
+                    observed_at_unix_ns: now_wall,
+                })
+                telemetry.gaps_recorded += 1
+                continue
+            }
+            items.push(WalkItem {
+                rel_path: root.name.clone(),
+                abs_path: root.path.clone(),
+                kind: .Directory,
+                stat: std.sys.Stat {
+                    kind: .Dir,
+                    len: 0u64,
+                    modified: root_st.modified,
+                    inode: root_st.inode,
+                    mode: 0o700u16,
+                },
+            })
+            let file_kind: EntryKind = if config.sqlite_page_deltas && has_sqlite_magic(root.path, root_st.len) {
+                .SqliteSnapshot
+            } else {
+                .RegularFile
+            }
+            items.push(WalkItem {
+                rel_path: "${root.name}/${bname}",
+                abs_path: root.path.clone(),
+                kind: file_kind,
+                stat: root_st,
+            })
+            continue
+        }
+        if !(root_st.kind is .Dir) {
+            gaps.push(UnresolvedGap {
+                rel_path: root.name.clone(),
+                reason: "configured_root_not_directory",
+                observed_at_unix_ns: now_wall,
+            })
+            telemetry.gaps_recorded += 1
+            continue
+        }
+        // Record the configured root directory itself so empty roots and exact
+        // root POSIX permissions (e.g. 0755 vs 0700) survive capture and restore!
+        items.push(WalkItem {
+            rel_path: root.name.clone(),
+            abs_path: root.path.clone(),
+            kind: .Directory,
+            stat: root_st,
+        })
+        walk_root_recursive(
+            root.name,
+            root.path,
+            "",
+            root.ignore_globs.view_of(),
+            config.sqlite_page_deltas,
+            prior_map,
+            now_wall,
+            mut items,
+            mut gaps,
+            mut telemetry,
+        )
+    }
+    items.sort_by { a, b =>
+        if a.rel_path < b.rel_path { .Less }
+        else if a.rel_path > b.rel_path { .Greater }
+        else { .Equal }
+    }
+    let tree_fp = compute_walk_tree_fingerprint(items.view_of())
+    check_spool_cap_backoff(config.repo_dir, config.stream_id, config.pack_policy, head.digest, tree_fp)?
+
+    let confirmed_pruned_run = load_confirmed_pruned_packs(config.repo_dir)?
+    let verified_packs: Set<str> = Set.new()
+    let gear = build_gear_table()
+    let (mask_s, mask_l) = masks_for_avg(config.pack_policy.cdc_avg_bytes)
+    let pb = pack_builder_new(now_mono)
+    let entries: Vec<FileEntry> = []
+    let pending_file_refs: Vec<(u64, u64)> = []
+    let pending_seg_refs: Vec<(u64, u64)> = []
+    let empty_segs: Map<u64, Vec<SqlitePageRef>> = Map.new()
+    let empty_sealed: Map<u64, ChunkRef> = Map.new()
+    let sealed_this_run: Vec<str> = []
+    let committed_ok = false
+    let pack_budget = spool_pack_budget(config.pack_policy.max_spool_bytes)
+    let captured_new_files: u64 = 0
+    let spool_deferred = false
+    let spool_deferred_count: u64 = 0
+    let spool_deferred_first = ""
+    defer {
+        if !committed_ok {
+            let _gc = (try cleanup_unreferenced_run_packs(config.repo_dir, chunk_index, sealed_this_run.view_of())).is_ok()
+        }
+    }
+
+    for item in items {
+        if spool_deferred {
+            match prior_map.lookup(item.rel_path) {
+                .Some(prev) => {
+                    entries.push(prev)
+                }
+                .None => {}
+            }
+            if (item.kind is .RegularFile) || (item.kind is .SqliteSnapshot) {
+                if spool_deferred_first.is_empty() {
+                    spool_deferred_first = item.rel_path.clone()
+                }
+                spool_deferred_count += 1
+            }
+            continue
+        }
+        match item.kind {
+            .Directory => {
+                let (gen, parent_gen) = match prior_map.lookup(item.rel_path) {
+                    .Some(p) => {
+                        if (p.kind is .Directory) && p.mode == item.stat.mode.to_u32() {
+                            (p.generation, p.generation)
+                        } else {
+                            (p.generation + 1u64, p.generation)
+                        }
+                    }
+                    .None => (1u64, 0u64)
+                }
+                entries.push(FileEntry {
+                    rel_path: item.rel_path.clone(),
+                    kind: .Directory,
+                    size_bytes: 0u64,
+                    mode: item.stat.mode.to_u32(),
+                    mtime_unix_ns: item.stat.modified.ns,
+                    generation: gen,
+                    parent_generation: parent_gen,
+                    full_blake3: "",
+                })
+                telemetry.files_captured += 1
+            }
+            .Symlink => {
+                let target = std.sys.Fs.read_link(item.abs_path) catch {
+                    std.sys.IoError { .. } => {
+                        gaps.push(UnresolvedGap {
+                            rel_path: item.rel_path.clone(),
+                            reason: "read_link_failed",
+                            observed_at_unix_ns: now_wall,
+                        })
+                        telemetry.gaps_recorded += 1
+                        continue
+                    }
+                }
+                let digest = blake3_hex(std.bytes.of_str(target).view_of())
+                let (gen, parent_gen) = match prior_map.lookup(item.rel_path) {
+                    .Some(p) => {
+                        if (p.kind is .Symlink) && p.symlink_target == target {
+                            (p.generation, p.generation)
+                        } else {
+                            (p.generation + 1u64, p.generation)
+                        }
+                    }
+                    .None => (1u64, 0u64)
+                }
+                entries.push(FileEntry {
+                    rel_path: item.rel_path.clone(),
+                    kind: .Symlink,
+                    size_bytes: target.len(),
+                    mode: item.stat.mode.to_u32(),
+                    mtime_unix_ns: item.stat.modified.ns,
+                    generation: gen,
+                    parent_generation: parent_gen,
+                    full_blake3: digest,
+                    symlink_target: target,
+                })
+                telemetry.files_captured += 1
+            }
+            .RegularFile | .SqliteSnapshot => {
+                let is_sqlite = item.kind is .SqliteSnapshot
+                // Under a tight `--max-spool-mb`, seal already-completed files in `pb` BEFORE
+                // starting a next file whose size could push us over `pack_budget`, so
+                // multi-file bootstrap commits the completed prefix cleanly and defers the rest!
+                if pack_budget > 0u64
+                    && captured_new_files > 0u64
+                    && !pb.chunks.is_empty()
+                    && spool_bytes + pb.raw_buf.len() + item.stat.len > pack_budget
+                {
+                    let pre_flush_res: Result<(), Error> = try flush_pack_builder(
+                        config.repo_dir,
+                        config.pack_policy,
+                        now_wall,
+                        mut pb,
+                        mut pending_file_refs,
+                        mut pending_seg_refs,
+                        mut empty_segs,
+                        mut empty_sealed,
+                        mut entries,
+                        chunk_index,
+                        mut verified_packs,
+                        mut spool_bytes,
+                        mut sealed_this_run,
+                        mut telemetry,
+                    )
+                    if pre_flush_res is .Err(err) {
+                        if is_spool_cap_error(err) {
+                            let _gc = (try cleanup_unreferenced_run_packs(config.repo_dir, chunk_index, sealed_this_run.view_of())).is_ok()
+                            write_spool_cap_backoff(config.repo_dir, config.stream_id, spool_cap_error_kind(err), config.pack_policy, head.digest, tree_fp)
+                        }
+                        fail err
+                    }
+                    pb.started_ns = std.sys.Clock.now()
+                }
+                if pack_budget > 0u64
+                    && captured_new_files > 0u64
+                    && pb.chunks.is_empty()
+                    && spool_bytes >= pack_budget
+                {
+                    if prior_map.lookup(item.rel_path) is .Some(prev) {
+                        entries.push(prev)
+                    }
+                    if spool_deferred_first.is_empty() {
+                        spool_deferred_first = item.rel_path.clone()
+                    }
+                    spool_deferred_count += 1
+                    spool_deferred = true
+                    continue
+                }
+                let saved_entries_len = entries.len()
+                let saved_sealed_len = sealed_this_run.len()
+                let can_defer_on_cap = captured_new_files > 0u64
+                    && pending_file_refs.is_empty()
+                    && pending_seg_refs.is_empty()
+                    && pb.chunks.is_empty()
+                let cap_res: Result<bool, Error> = try {
+                    let ok = if is_sqlite {
+                        capture_sqlite_incremental(
+                            config,
+                            item,
+                            prior_map,
+                            now_wall,
+                            mut pb,
+                            mut pending_file_refs,
+                            mut pending_seg_refs,
+                            mut entries,
+                            chunk_index,
+                            confirmed_pruned_run,
+                            mut verified_packs,
+                            mut spool_bytes,
+                            mut sealed_this_run,
+                            mut telemetry,
+                        )?
+                    } else {
+                        for _attempt in 0u64..3u64 {
+                            if capture_regular_file_streaming(
+                                config,
+                                item,
+                                prior_map,
+                                gear,
+                                mask_s,
+                                mask_l,
+                                now_wall,
+                                mut pb,
+                                mut pending_file_refs,
+                                mut pending_seg_refs,
+                                mut entries,
+                                chunk_index,
+                                confirmed_pruned_run,
+                                mut verified_packs,
+                                mut spool_bytes,
+                                mut sealed_this_run,
+                                mut telemetry,
+                            )? {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    if ok && pack_budget > 0u64 && !pb.chunks.is_empty() {
+                        if spool_bytes + pb.raw_buf.len() + 65_536u64 > pack_budget {
+                            flush_pack_builder(
+                                config.repo_dir,
+                                config.pack_policy,
+                                now_wall,
+                                mut pb,
+                                mut pending_file_refs,
+                                mut pending_seg_refs,
+                                mut empty_segs,
+                                mut empty_sealed,
+                                mut entries,
+                                chunk_index,
+                                mut verified_packs,
+                                mut spool_bytes,
+                                mut sealed_this_run,
+                                mut telemetry,
+                            )?
+                            pb.started_ns = std.sys.Clock.now()
+                        }
+                    }
+                    ok
+                }
+                match cap_res {
+                    .Ok(captured) => {
+                        if !captured {
+                            gaps.push(UnresolvedGap {
+                                rel_path: item.rel_path.clone(),
+                                reason: if is_sqlite { "sqlite_snapshot_failed" } else { "unstable_concurrent_mutation_or_vanished" },
+                                observed_at_unix_ns: now_wall,
+                            })
+                            telemetry.gaps_recorded += 1
+                        } else if entries.len() > saved_entries_len {
+                            let is_unchanged = match prior_map.lookup(item.rel_path) {
+                                .Some(prev) => file_entry_unchanged(prev, entries[entries.len() - 1u64])
+                                .None => false
+                            }
+                            if !is_unchanged {
+                                captured_new_files += 1
+                            }
+                        }
+                    }
+                    .Err(err) => {
+                        if is_spool_cap_error(err) && can_defer_on_cap {
+                            while entries.len() > saved_entries_len {
+                                let _ = (try entries.pop()).is_ok()
+                            }
+                            while sealed_this_run.len() > saved_sealed_len {
+                                if (try sealed_this_run.pop()).ok() is .Some(orphan_pid) {
+                                    let _d = (try chunk_index_delete_pack(chunk_index, orphan_pid)).is_ok()
+                                    let _r = (try std.sys.Fs.remove(pack_file_path(config.repo_dir, orphan_pid))).is_ok()
+                                }
+                            }
+                            spool_bytes = store_spool_total_bytes(config.repo_dir)
+                            pending_file_refs.clear()
+                            pending_seg_refs.clear()
+                            pb.raw_buf.clear()
+                            pb.chunks.clear()
+                            if prior_map.lookup(item.rel_path) is .Some(prev) {
+                                entries.push(prev)
+                            }
+                            if spool_deferred_first.is_empty() {
+                                spool_deferred_first = item.rel_path.clone()
+                            }
+                            spool_deferred_count += 1
+                            spool_deferred = true
+                        } else {
+                            if is_spool_cap_error(err) {
+                                let _gc = (try cleanup_unreferenced_run_packs(config.repo_dir, chunk_index, sealed_this_run.view_of())).is_ok()
+                                write_spool_cap_backoff(config.repo_dir, config.stream_id, spool_cap_error_kind(err), config.pack_policy, head.digest, tree_fp)
+                            }
+                            fail err
+                        }
+                    }
+                }
+            }
+            .Unspecified => {}
+        }
+    }
+
+    if spool_deferred_count > 0u64 {
+        let gap_label = if spool_deferred_count == 1u64 {
+            spool_deferred_first
+        } else {
+            "${spool_deferred_first} (+${spool_deferred_count - 1u64} more)"
+        }
+        gaps.push(UnresolvedGap {
+            rel_path: gap_label,
+            reason: "spool_cap_deferred",
+            observed_at_unix_ns: now_wall,
+        })
+        telemetry.gaps_recorded += 1
+    }
+
+    let final_flush_res: Result<(), Error> = try flush_pack_builder(
+        config.repo_dir,
+        config.pack_policy,
+        now_wall,
+        mut pb,
+        mut pending_file_refs,
+        mut pending_seg_refs,
+        mut empty_segs,
+        mut empty_sealed,
+        mut entries,
+        chunk_index,
+        mut verified_packs,
+        mut spool_bytes,
+        mut sealed_this_run,
+        mut telemetry,
+    )
+    if final_flush_res is .Err(err) {
+        if is_spool_cap_error(err) {
+            let _gc = (try cleanup_unreferenced_run_packs(config.repo_dir, chunk_index, sealed_this_run.view_of())).is_ok()
+            write_spool_cap_backoff(config.repo_dir, config.stream_id, spool_cap_error_kind(err), config.pack_policy, head.digest, tree_fp)
+        }
+        fail err
+    }
+
+    // Compute exact delta against prior committed state.
+    let current_paths: Set<str> = Set.new()
+    let changed_entries: Vec<FileEntry> = []
+    for e in entries {
+        let _ = current_paths.insert(e.rel_path.clone())
+        let is_same = match prior_map.lookup(e.rel_path) {
+            .Some(prev) => file_entry_unchanged(prev, e)
+            .None => false
+        }
+        if !is_same {
+            changed_entries.push(e.clone())
+        }
+    }
+    let deleted_paths: Vec<str> = []
+    prior_map.for_each { k, _v =>
+        if !current_paths.contains(k) {
+            deleted_paths.push(k.clone())
+        }
+    }
+    deleted_paths.sort()
+
+    // Zero-change no-op fast return: clean up any orphan packs and emit zero manifests!
+    // Never skip emitting a new generation when the prior generation had unresolved gaps
+    // that are now resolved (e.g., a missing root recreated as an empty directory).
+    if head.sequence > 0u64
+        && !prior_had_gaps
+        && changed_entries.is_empty()
+        && deleted_paths.is_empty()
+        && gaps.is_empty()
+    {
+        cleanup_unreferenced_run_packs(config.repo_dir, chunk_index, sealed_this_run.view_of())?
+        return CommitResult {
+            already_committed: true,
+            committed_digest: head.digest,
+            sequence: head.sequence,
+        }
+    }
+
+    let next_seq = head.sequence + 1u64
+    let emit_delta = head.sequence > 0u64 && (next_seq % 64u64 != 0u64)
+    let batch_entries = if emit_delta { changed_entries } else { entries }
+    let batch_deleted = if emit_delta { deleted_paths } else { [] }
+
+    let bid_hash = std.hash.Blake3.new()
+    bid_hash.update(std.bytes.of_str("${config.stream_id}:${head.writer_epoch}:${next_seq}:${head.digest}:${now_wall}").view_of())
+    for e in batch_entries {
+        bid_hash.update(std.bytes.of_str(e.rel_path).view_of())
+        bid_hash.update(std.bytes.of_str(e.full_blake3).view_of())
+    }
+    for dp in batch_deleted {
+        bid_hash.update(std.bytes.of_str("del:${dp}").view_of())
+    }
+    let batch_id = std.enc.hex_32(bid_hash.finish())
+
+    let req_features: u64 = if emit_delta { FEATURE_DELTA_MANIFESTS } else { 0u64 }
+    for e in batch_entries {
+        if !e.sqlite_segments.is_empty() {
+            req_features = req_features | FEATURE_SQLITE_SEGMENTS
+        }
+    }
+
+    let batch = CommitBatch {
+        format_version: FORMAT_VERSION_CURRENT,
+        required_features: req_features,
+        stream_id: config.stream_id.clone(),
+        writer_epoch: head.writer_epoch,
+        sequence: next_seq,
+        prev_batch_digest: head.digest.clone(),
+        expected_parent_digest: head.digest.clone(),
+        batch_id: batch_id,
+        committed_at_unix_ns: now_wall,
+        entries: batch_entries,
+        gaps: gaps,
+        is_delta: emit_delta,
+        deleted_paths: batch_deleted,
+    }
+    let batch_bytes = encode_commit_batch(batch)
+    if config.pack_policy.max_spool_bytes > 0u64 {
+        let cur_spool = store_spool_total_bytes(config.repo_dir)
+        if cur_spool + batch_bytes.len() > config.pack_policy.max_spool_bytes {
+            let _gc = (try cleanup_unreferenced_run_packs(config.repo_dir, chunk_index, sealed_this_run.view_of())).is_ok()
+            write_spool_cap_backoff(config.repo_dir, config.stream_id, "spool", config.pack_policy, head.digest, tree_fp)
+            fail error(
+                .Io,
+                "local spool cap would be exceeded by manifest (${cur_spool}B + ${batch_bytes.len()}B > ${config.pack_policy.max_spool_bytes}B); replicate and prune spool before capturing",
+            )
+        }
+    }
+    telemetry.logical_bytes_written += batch_bytes.len()
+    let commit = store_commit_manifest_unlocked(config.repo_dir, batch_bytes.view_of(), false)?
+    committed_ok = true
+    let _clr_bo = (try std.sys.Fs.remove(spool_cap_blocked_path(config.repo_dir, config.stream_id))).is_ok()
+    cleanup_unreferenced_run_packs(config.repo_dir, chunk_index, sealed_this_run.view_of())?
+    commit
+}

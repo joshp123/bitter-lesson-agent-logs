@@ -1,0 +1,799 @@
+/// The tests of gitleaks. What they work with is in `testdata`, written down by `compare/upstream/dump.py`.
+namespace gitleaks
+
+/// Why a test can't go on.
+priv struct BadCase { why: str }
+
+/// The test data, from wherever the tests run.
+priv fn data_root() -> str needs { std.os.Libc } { if exists(b"testdata/cases.jsonl") { "testdata/" } else { "../testdata/" } }
+
+priv fn load(name: str) -> Vec<u8> needs { std.os.Libc } fails { BadCase } {
+    try { read_file(std.bytes.of_str("${data_root()}$name"))? } catch { std.os.Errno { code } => fail BadCase { why: "$name: ${go_errno(code)}" } }
+}
+
+/// The cases of a test, where one line is one case.
+priv fn cases_in(text: [u8], group: str) -> Vec<std.json.Value> needs { std.os.Libc } fails { BadCase } {
+    let out: Vec<std.json.Value> = []
+    let place = replace_all(text, b"../testdata/", std.bytes.of_str(data_root()))
+    for line in std.text.from_utf8_lossy(place).split("\n") {
+        if !line.contains("\"group\":\"$group\"") { continue }
+        out.push(try { std.json.Value.parse(line)? } catch { std.json.Bad { .. } => fail BadCase { why: "not JSON: $line" } })
+    }
+    assert !out.is_empty()
+    out
+}
+
+priv fn cases(group: str) -> Vec<std.json.Value> needs { std.os.Libc } fails { BadCase } { cases_in(load("cases.jsonl")?, group)? }
+
+priv fn text_at_key(v: std.json.Value, name: str) -> str { if v.get_view(name) is .Some(x) { x.as_str() ?? "" } else { "" } }
+priv fn bytes_at_key(v: std.json.Value, name: str) -> Vec<u8> { std.bytes.of_str(text_at_key(v, name)) }
+
+priv fn list_at_key(v: std.json.Value, name: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v.get_view(name) is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(x) { out.push(x.to_owned()) } } }
+    out
+}
+
+priv fn keys_of(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys, .. } { for i in 0..keys.len() { out.push(keys[i].clone()) } }
+    out
+}
+
+priv fn texts_at_key(v: std.json.Value, name: str) -> Vec<str> { [x.as_str() ?? "" for x in list_at_key(v, name)] }
+
+priv fn finding_in(v: std.json.Value) -> Finding fails { BadCase } {
+    let f = try { read_finding(v)? } catch { NotAReport { .. } => fail BadCase { why: "not a finding" } }
+    f.line = bytes_at_key(v, "Line")
+    f.tags = texts_at_key(v, "Tags")
+    f
+}
+
+priv fn findings_in(v: std.json.Value, name: str) -> Vec<Finding> fails { BadCase } { [finding_in(x)? for x in list_at_key(v, name)] }
+
+/// Everything about a finding, as text. Without `all` only what the tests of fragments look at.
+priv fn describe(f: Finding, all: bool) -> str {
+    let out = "${quoted(f.file)}:${f.start_line}:${f.start_column}-${f.end_line}:${f.end_column} ${f.rule} ${quoted(std.bytes.of_str(f.description))} ${quoted(f.secret)} in ${quoted(f.matched)} on ${quoted(f.line)} link ${quoted(f.symlink)} [${std.text.join(f.tags, ",")}] ${(f.entropy.to_f64() * 1000.0 + 0.5).to_i64()}"
+    if all { out.push(" ${quoted(f.fingerprint)} ${f.commit} ${quoted(f.author)} ${quoted(f.email)} ${f.date} ${quoted(f.message)} ${quoted(f.link)}") }
+    out
+}
+
+priv fn same_findings(name: str, got: Vec<Finding>, want: Vec<Finding>, all: bool) needs { std.test.Asserts } {
+    let a = [describe(f, all) for f in got]
+    let b = [describe(f, all) for f in want]
+    a.sort()
+    b.sort()
+    std.test.assert_eq_str(name, std.text.join(a, "\n"), std.text.join(b, "\n"))
+}
+
+priv fn config_from(text: str, path: str) -> Config needs { std.sys.Fs } fails { BadCase } {
+    let logs = Logs.new(.Fatal)
+    try { Config.parse(text, path, mut logs)? } catch { BadConfig { message, .. } => fail BadCase { why: "$path: $message" } }
+}
+
+priv fn config_named(name: str) -> Config needs { std.os.Libc, std.sys.Fs } fails { BadCase } {
+    config_from(std.text.from_utf8_lossy(load("config/$name.toml")?), "${data_root()}config/$name.toml")?
+}
+
+/// A copy of the configs in `to`, where those that extend another one find it.
+priv fn copy_configs(to: str) needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Fs } fails { BadCase } {
+    run_tool("rm", ["-rf", to.clone()])?
+    run_tool("cp", ["-R", "${data_root()}config", to.clone()])?
+    run_tool("sh", ["-c", "sed -i.old 's#\\.\\./testdata/config#$to#' $to/*/*.toml"])?
+}
+
+priv fn config_at(path: str) -> str needs { std.os.Libc } fails { BadCase } {
+    std.text.from_utf8_lossy(try { read_file(std.bytes.of_str(path))? } catch { std.os.Errno { .. } => fail BadCase { why: "no $path" } })
+}
+
+priv fn default_config() -> Config needs { std.sys.Fs } fails { BadCase } {
+    let logs = Logs.new(.Fatal)
+    try { Config.default(mut logs)? } catch { BadConfig { message, .. } => fail BadCase { why: message } }
+}
+
+/// Scan a fragment as gitleaks keeps it.
+priv fn scan_fragment(d: Detector, v: std.json.Value) -> Vec<Finding> {
+    let origin = Origin { file: bytes_at_key(v, "FilePath"), windows_file: bytes_at_key(v, "WindowsFilePath"), symlink: bytes_at_key(v, "SymlinkFile") }
+    let sha = text_at_key(v, "CommitSHA")
+    if !sha.is_empty() { origin.commit = .Some(Commit { sha: sha.clone(), author: [], email: [], date: "", message: [] }) }
+    let s = d.scanner(.Fatal)
+    d.detect(mut s, bytes_at_key(v, "Raw"), origin, 0)
+}
+
+/// A config with only this rule.
+priv fn rule_config(rule: std.json.Value) -> Config needs { std.sys.Fs } fails { BadCase } {
+    let out = "[[rules]]\n"
+    for (name, key) in [("id", "RuleID"), ("regex", "Regex"), ("path", "Path")] {
+        let text = text_at_key(rule, key)
+        if !text.is_empty() { out.push("$name = ${quoted(std.bytes.of_str(text))}\n") }
+    }
+    for a in list_at_key(rule, "Allowlists") {
+        out.push("[[rules.allowlists]]\ncondition = \"${text_at_key(a, "MatchCondition")}\"\nregexTarget = \"${text_at_key(a, "RegexTarget")}\"\n")
+        for (name, key) in [("commits", "Commits"), ("paths", "Paths"), ("regexes", "Regexes"), ("stopwords", "StopWords")] {
+            let list = texts_at_key(a, key)
+            if !list.is_empty() { out.push("$name = [${std.text.join([quoted(std.bytes.of_str(x)) for x in list], ", ")}]\n") }
+        }
+    }
+    config_from(out, "")?
+}
+
+priv fn check_rules(group: str) needs { std.os.Libc, std.sys.Fs, std.test.Asserts } fails { BadCase } {
+    for c in cases(group)? {
+        let rule = c.get("rule") ?? fail BadCase { why: "no rule" }
+        let fragment = c.get("fragment") ?? fail BadCase { why: "no fragment" }
+        same_findings(text_at_key(c, "name"), scan_fragment(Detector.new(rule_config(rule)?, Options {}), fragment), findings_in(c, "expected")?, false)
+    }
+}
+
+test "TestDetect" {
+    provide { std.sys.Host, std.os.Libc } {
+        for c in cases("detect")? {
+            let d = Detector.new(config_named(text_at_key(c, "config"))?, Options { max_decode_depth: 8 })
+            d.baseline_path = text_at_key(c, "baseline")
+            let got = scan_fragment(d, c.get("fragment") ?? fail BadCase { why: "no fragment" })
+            let name = text_at_key(c, "name")
+            same_findings(name, got, findings_in(c, "expected")?, false)
+            let required = text_at_key(c, "required")
+            if !required.is_empty() {
+                let shown = ""
+                for f in got { for r in f.required { shown.push("Required:    ${r.rule}:${r.start_line}:${std.text.from_utf8_lossy(r.secret)}\n") } }
+                std.test.assert_eq_str("$name, required", shown, required)
+            }
+        }
+    }
+}
+
+test "TestDetectRuleAllowlist" { provide { std.sys.Host, std.os.Libc } { check_rules("rule allowlist")? } }
+test "TestWindowsFileSeparator_RulePath" { provide { std.sys.Host, std.os.Libc } { check_rules("rule path")? } }
+test "TestWindowsFileSeparator_RuleAllowlistPaths" { provide { std.sys.Host, std.os.Libc } { check_rules("rule allowlist paths")? } }
+
+/// Run a command that has to work.
+priv fn run_tool(name: str, args: Vec<str>) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { BadCase } {
+    let command = std.sys.command(name)
+    for a in args { std.sys.arg(mut command, a) }
+    let out = try { std.sys.IoChild.close(std.sys.spawn_io(command, git_options(false))?)? } catch {
+        std.sys.IoError { .. } => fail BadCase { why: "can't run $name" },
+    }
+    if exit_code(out.status) != 0 { fail BadCase { why: "$name: ${out.stderr}" } }
+}
+
+/// A copy of one of the repositories, with its `.git` where git looks for it.
+priv fn repository(source: str, to: str) -> Vec<u8> needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { BadCase } {
+    run_tool("rm", ["-rf", to.clone()])?
+    run_tool("cp", ["-R", source.clone(), to.clone()])?
+    run_tool("mv", ["$to/dotGit", "$to/.git"])?
+    std.bytes.of_str(to)
+}
+
+/// Leave out what the `.gitleaksignore` next to `source` says.
+priv fn read_ignored(mut d: Detector, source: str) needs { std.os.Libc } fails { BadCase } {
+    let logs = Logs.new(.Fatal)
+    let folder = source[0..std.text.rfind(source, "/") ?? 0].clone()
+    for name in ["$source/.gitleaksignore", "$folder/.gitleaksignore"] {
+        let text = try { read_file(std.bytes.of_str(name))? } catch { std.os.Errno { .. } => continue }
+        d.ignore(replace_all(text, b"../testdata/", std.bytes.of_str(data_root())), mut logs)
+    }
+}
+
+test "TestFromGit" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        for c in cases("git")? {
+            let folder = repository(text_at_key(c, "source"), "/tmp/gitleaks-blood-small")?
+            let d = Detector.new(config_named("simple")?, Options { max_archive_depth: 8, max_decode_depth: 0 })
+            read_ignored(mut d, text_at_key(c, "source"))?
+            let logs = Logs.new(.Fatal)
+            d.remote = .Some(find_remote(folder, .Unknown, mut logs))
+            let scan = try { d.scan_git(folder, .History { options: text_at_key(c, "options") }, move logs)? } catch { NoGit { message } => fail BadCase { why: message } }
+            same_findings(text_at_key(c, "name"), scan.findings, findings_in(c, "expected")?, true)
+        }
+    }
+}
+
+test "TestFromGitStaged" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        for c in cases("staged")? {
+            let folder = repository(text_at_key(c, "source"), "/tmp/gitleaks-blood-staged")?
+            let d = Detector.new(config_named("simple")?, Options { max_decode_depth: 0 })
+            read_ignored(mut d, text_at_key(c, "source"))?
+            let scan = try { d.scan_git(folder, .Changes { staged: true }, Logs.new(.Fatal))? } catch { NoGit { message } => fail BadCase { why: message } }
+            same_findings(text_at_key(c, "name"), scan.findings, findings_in(c, "expected")?, true)
+        }
+    }
+}
+
+test "TestFromFiles" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, FileSys } {
+        for c in cases("files")? {
+            let source = text_at_key(c, "source")
+            let d = Detector.new(config_named(text_at_key(c, "config"))?, Options { follow_symlinks: true, max_decode_depth: 0 })
+            read_ignored(mut d, source)?
+            same_findings(source, d.scan_path(std.bytes.of_str(source), .Fatal).findings, findings_in(c, "expected")?, true)
+        }
+    }
+}
+
+test "TestDetectWithArchives" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, FileSys } {
+        for c in cases("archives")? {
+            let source = text_at_key(c, "source")
+            let late = (c.get("late") ?? fail BadCase { why: "no time" }) is .Bool(true)
+            let d = Detector.new(config_named(text_at_key(c, "config"))?, Options { max_archive_depth: 8, max_decode_depth: 0, deadline: if late { 1 } else { 0 } })
+            let scan = d.scan_path(std.bytes.of_str(source), .Fatal)
+            assert scan.is_late == late
+            same_findings(source, scan.findings, findings_in(c, "expected")?, true)
+        }
+    }
+}
+
+test "TestDetectWithSymlinks" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, FileSys } {
+        for c in cases("symlinks")? {
+            let source = text_at_key(c, "source")
+            let d = Detector.new(config_named("simple")?, Options { follow_symlinks: true, max_decode_depth: 0 })
+            same_findings(source, d.scan_path(std.bytes.of_str(source), .Fatal).findings, findings_in(c, "expected")?, true)
+        }
+    }
+}
+
+test "TestNormalizeGitleaksIgnorePaths" {
+    provide { std.sys.Host, std.os.Libc } {
+        let d = Detector.new(default_config()?, Options {})
+        let logs = Logs.new(.Fatal)
+        d.ignore(load("gitleaksignore/.windowspaths")?, mut logs)
+        assert d.ignored.len() == 3
+        assert d.ignored.contains(b"foo/bar/gitleaks-false-positive.yaml:aws-access-token:4".to_vec())
+        assert d.ignored.contains(b"foo/bar/gitleaks-false-positive.yaml:aws-access-token:5".to_vec())
+        assert d.ignored.contains(b"b55d88dc151f7022901cda41a03d43e0e508f2b7:test_data/test_local_repo_three_leaks.json:aws-access-token:73".to_vec())
+    }
+}
+
+test "TestDecode" {
+    provide { std.sys.Host, std.os.Libc } {
+        for c in cases("decode")? {
+            let decoder = Decoder { passes: [] }
+            let logs = Logs.new(.Fatal)
+            let text = bytes_at_key(c, "text")
+            while decoder.decode(text, mut logs) is .Some(next) { text = next }
+            std.test.assert_eq_str(text_at_key(c, "name"), std.text.from_utf8_lossy(text), text_at_key(c, "expected"))
+        }
+    }
+}
+
+test "Test_createScmLink" {
+    provide { std.sys.Host, std.os.Libc } {
+        for c in cases("link")? {
+            let remote = Remote { platform: Platform.parse(text_at_key(c, "platform")) ?? fail BadCase { why: "no platform" }, url: text_at_key(c, "url") }
+            let link = remote.link(finding_in(c.get("finding") ?? fail BadCase { why: "no finding" })?)
+            std.test.assert_eq_str(text_at_key(c, "name"), std.text.from_utf8_lossy(link), text_at_key(c, "expected"))
+        }
+    }
+}
+
+test "TestIsNew" {
+    provide { std.sys.Host, std.os.Libc } {
+        for c in cases("is new")? {
+            let redact = (c.get("redact") ?? fail BadCase { why: "no percentage" }).as_i64() ?? 0
+            let got = is_new(finding_in(c.get("finding") ?? fail BadCase { why: "no finding" })?, redact.to_u64(), findings_in(c, "baseline")?)
+            std.test.assert_eq(text_at_key(c, "name"), got, (c.get("expected") ?? fail BadCase { why: "no answer" }) is .Bool(true))
+        }
+    }
+}
+
+test "TestFileLoadBaseline" {
+    provide { std.sys.Host, std.os.Libc } {
+        for c in cases("load baseline")? {
+            let path = text_at_key(c, "path")
+            let got = try { if read_report(read_file(std.bytes.of_str(path))?) is .None { "the format of the file $path is not supported" } else { "" } } catch {
+                std.os.Errno { .. } => "could not open $path",
+            }
+            std.test.assert_eq_str(path, got, text_at_key(c, "expected"))
+        }
+    }
+}
+
+test "TestIgnoreIssuesInBaseline" {
+    provide { std.sys.Host, std.os.Libc } {
+        for c in cases("in baseline")? {
+            let d = Detector.new(default_config()?, Options {})
+            d.baseline = .Some(findings_in(c, "baseline")?)
+            let scan = Scan { findings: [], logs: Logs.new(.Fatal), bytes: 0, commits: 0 }
+            d.keep(findings_in(c, "findings")?, mut scan)
+            assert scan.findings.len().to_i64() == ((c.get("expected") ?? fail BadCase { why: "no count" }).as_i64() ?? 99)
+        }
+    }
+}
+
+/// An allowlist as text. The patterns of a kind are one in ours.
+priv fn describe_list(a: Allowlist) -> str {
+    let target = match a.target { .Secret => "", .Match => "match", .Line => "line" }
+    let paths = if a.paths is .Some(p) { p.source.clone() } else { "" }
+    let regexes = if a.regexes is .Some(p) { p.source.clone() } else { "" }
+    let commits = a.commits.clone()
+    let words = a.stop_words.clone()
+    commits.sort()
+    words.sort()
+    "\n  ${a.description} ${if a.all { "AND" } else { "OR" }} $target $commits $paths $regexes $words"
+}
+
+priv fn expected_list(v: std.json.Value) -> str {
+    let paths = texts_at_key(v, "Paths")
+    let regexes = texts_at_key(v, "Regexes")
+    let commits = texts_at_key(v, "Commits")
+    let words = texts_at_key(v, "StopWords")
+    commits.sort()
+    words.sort()
+    "\n  ${text_at_key(v, "Description")} ${if text_at_key(v, "MatchCondition") == "AND" { "AND" } else { "OR" }} ${text_at_key(v, "RegexTarget")} $commits ${any_of_text(paths)} ${any_of_text(regexes)} $words"
+}
+
+priv fn any_of_text(list: Vec<str>) -> str { if list.is_empty() { "" } else { "(?:${std.text.join(list, "|")})" } }
+
+test "TestTranslate, TestTranslateAllowlists, TestTranslateExtend" {
+    provide { std.sys.Host, std.os.Libc } {
+        let folder = "/tmp/gitleaks-blood-configs"
+        copy_configs(folder)?
+        for c in cases("translate")? {
+            let name = text_at_key(c, "config")
+            let path = "$folder/$name.toml"
+            let logs = Logs.new(.Fatal)
+            let problem = text_at_key(c, "error")
+            let text = config_at(path)?
+            let config = try { Config.parse(text, path, mut logs)? } catch {
+                BadConfig { message, .. } => {
+                    std.test.assert_eq_str(name, message, problem)
+                    continue
+                },
+            }
+            std.test.assert_eq_str(name, "", problem)
+            std.test.assert_eq_str("$name, title", config.title, text_at_key(c, "title"))
+            let only = texts_at_key(c, "only")
+            let got: Vec<str> = []
+            for r in config.rules {
+                if !only.is_empty() && !only.contains(r.id) { continue }
+                let lists = std.text.join([describe_list(a) for a in r.allowlists], "")
+                let regex = if r.regex is .Some(p) { p.source.clone() } else { "" }
+                let place = if r.path is .Some(p) { p.source.clone() } else { "" }
+                let words = r.keywords.clone()
+                let tags = r.tags.clone()
+                words.sort()
+                tags.sort()
+                got.push("${r.id} ${r.description} $regex $place ${r.entropy} ${r.secret_group} $words $tags$lists")
+            }
+            let want: Vec<str> = []
+            if c.get_view("rules") is .Some(rules) {
+                for id in keys_of(rules) {
+                    let r = rules.get(id) ?? fail BadCase { why: "no rule $id" }
+                    let lists = std.text.join([expected_list(a) for a in list_at_key(r, "Allowlists")], "")
+                    let entropy = if r.get_view("Entropy") is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 }
+                    let group = if r.get_view("SecretGroup") is .Some(x) { x.as_i64() ?? 0 } else { 0 }
+                    let words = texts_at_key(r, "Keywords")
+                    let tags = texts_at_key(r, "Tags")
+                    words.sort()
+                    tags.sort()
+                    want.push("$id ${text_at_key(r, "Description")} ${text_at_key(r, "Regex")} ${text_at_key(r, "Path")} $entropy $group $words $tags$lists")
+                }
+            }
+            got.sort()
+            want.sort()
+            std.test.assert_eq_str("$name, rules", std.text.join(got, "\n"), std.text.join(want, "\n"))
+            std.test.assert_eq_str(
+                "$name, allowlists", std.text.join([describe_list(a) for a in config.allowlists], ""), std.text.join([expected_list(a) for a in list_at_key(c, "allowlists")], ""),
+            )
+        }
+    }
+}
+
+test "TestExtendedRuleKeywordsAreDowncase" {
+    provide { std.sys.Host, std.os.Libc } {
+        let folder = "/tmp/gitleaks-blood-more-configs"
+        copy_configs(folder)?
+        for c in cases("keywords")? {
+            let path = "$folder/${text_at_key(c, "config")}.toml"
+            let logs = Logs.new(.Fatal)
+            let made = try Config.parse(config_at(path)?, path, mut logs)
+            let config = match move made {
+                .Ok(c) => c,
+                .Err(e) => {
+                    // The original refuses this one too. Its test only gets past that because of what earlier tests leave behind.
+                    assert e.message == "aws-rule-that-is-not-in-base: both |regex| and |path| are empty, this rule will have no effect"
+                    continue
+                },
+            }
+            let found = false
+            for r in config.rules { if r.keywords.contains(text_at_key(c, "expected")) { found = true } }
+            assert found
+        }
+    }
+}
+
+/// A detector whose only allowlist has these lines.
+priv fn with_allowlist(lines: str) -> Detector needs { std.sys.Fs } fails { BadCase } { Detector.new(config_from("[[allowlists]]\n$lines", "")?, Options {}) }
+
+test "TestCommitAllowed" {
+    provide { std.sys.Host } {
+        for i in 0..3u64 {
+            let sha = if i < 2 { "commitA" } else { "" }
+            let d = with_allowlist("commits = [\"${if i == 0 { "commitA" } else { "commitB" }}\"]")?
+            assert commit_allowed(d.config.allowlists[0], Origin { commit: .Some(Commit { sha, author: [], email: [], date: "", message: [] }) }) == (i == 0)
+        }
+    }
+}
+
+test "TestRegexAllowed" {
+    provide { std.sys.Host } {
+        let d = with_allowlist("regexes = [\"matchthis\"]")?
+        let s = d.scanner(.Fatal)
+        assert s.matches(d.config.allowlists[0].regexes, b"a secret: matchthis, done")
+        assert !s.matches(d.config.allowlists[0].regexes, b"a secret")
+    }
+}
+
+test "TestPathAllowed" {
+    provide { std.sys.Host } {
+        let d = with_allowlist("paths = [\"path\"]")?
+        let s = d.scanner(.Fatal)
+        assert s.path_allowed(d, b"a path")
+        assert !s.path_allowed(d, b"a ???")
+    }
+}
+
+test "TestValidate" {
+    provide { std.sys.Host } {
+        let logs = Logs.new(.Fatal)
+        let made = try Config.parse("[[allowlists]]\ndescription = \"\"", "", mut logs)
+        match made {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.message.ends_with("must contain at least one check for: commits, paths, regexes, or stopwords"),
+        }
+        let d = with_allowlist("commits = [\"commitA\", \"commitB\", \"commitA\"]\nstopwords = [\"stopwordA\", \"stopwordB\", \"stopwordA\"]")?
+        assert d.config.allowlists[0].commits == ["commita", "commitb"]
+        assert d.config.allowlists[0].stop_words == ["stopworda", "stopwordb"]
+    }
+}
+
+test "TestWriteJSON, TestWriteCSV, TestWriteJunit, TestWriteSarif, TestWriteTemplate" {
+    provide { std.sys.Host, std.os.Libc } {
+        for c in cases("report")? {
+            let findings = findings_in(c, "findings")?
+            let got = match text_at_key(c, "format") {
+                "json" => json_report(findings).view_of().to_vec(),
+                "csv" => csv_report(findings).view_of().to_vec(),
+                "junit" => junit_report(findings).view_of().to_vec(),
+                "sarif" => {
+                    let text = ""
+                    for r in list_at_key(c, "rules") { text.push("[[rules]]\nid = \"${text_at_key(r, "RuleID")}\"\ndescription = \"${text_at_key(r, "Description")}\"\nregex = \"x\"\n") }
+                    sarif_report(findings, config_from(text, "")?).view_of().to_vec()
+                },
+                _ => {
+                    let source = try { read_file(bytes_at_key(c, "template"))? } catch { std.os.Errno { .. } => fail BadCase { why: "no template" } }
+                    let t = try { Template.read(source)? } catch { BadTemplate { message } => fail BadCase { why: message } }
+                    let (text, problem) = t.render(findings, .None)
+                    assert problem is .None
+                    text
+                },
+            }
+            if (c.get("empty") ?? fail BadCase { why: "no size" }) is .Bool(true) {
+                assert got.is_empty()
+                continue
+            }
+            let want = try { read_file(bytes_at_key(c, "file"))? } catch { std.os.Errno { .. } => fail BadCase { why: "no report" } }
+            std.test.assert_eq_str(text_at_key(c, "name"), std.text.from_utf8_lossy(got), std.text.from_utf8_lossy(replace_all(want, b"\r", b"")))
+        }
+    }
+}
+
+test "TestWriteStdout" { assert !json_report([]).view_of().is_empty() }
+
+test "TestTemplateDangerousFunctions" {
+    provide { std.sys.Host, std.os.Libc } {
+        for c in cases("template functions")? {
+            let made = try Template.read(bytes_at_key(c, "text"))
+            let want = text_at_key(c, "expected")
+            match made {
+                .Ok(_) => assert want.is_empty(),
+                .Err(e) => assert !want.is_empty() && e.message.contains(want),
+            }
+        }
+    }
+}
+
+priv fn secret_finding(matched: str, secret: str) -> Finding {
+    Finding {
+        rule: "", description: "", start_line: 0, end_line: 0, start_column: 0, end_column: 0, line: [], matched: std.bytes.of_str(matched),
+        secret: std.bytes.of_str(secret), file: [], symlink: [], commit: "", link: [], entropy: 0.0f32, author: [], email: [], date: "", message: [],
+        tags: [], fingerprint: [], required: [],
+    }
+}
+
+test "TestRedact" {
+    let f = secret_finding("line containing secret", "secret")
+    f.redact(100)
+    assert f.secret == b"REDACTED".to_vec()
+    assert f.matched == b"line containing REDACTED".to_vec()
+}
+
+test "TestMask" {
+    for (matched, secret, new_matched, new_secret) in [
+        ("line containing secret", "secret", "line containing se...", "se..."), ("line containing", "", "line containing", ""), ("line containing", "ss", "line containing", "..."),
+    ] {
+        let f = secret_finding(matched, secret)
+        f.redact(75)
+        assert f.secret == std.bytes.of_str(new_secret)
+        assert f.matched == std.bytes.of_str(new_matched)
+    }
+}
+
+test "TestMaskSecret" {
+    for (percent, want) in [(75u64, "se..."), (90, "s..."), (10, "secre..."), (1000, "...")] { assert mask(b"secret", percent) == std.bytes.of_str(want) }
+}
+
+test "Test_readUntilSafeBoundary" {
+    for (text, want) in [
+        ("abc\n\ndefghijklmnop\n\nqrstuvwxyz", "abc\n\n"), ("a\r\n\r\nbcdefghijklmnop\n", "a\r\n\r\n"),
+        ("abcdefg\nhijklmnop\n\nqrstuvwxyz", "abcdefg\nhijklmnop\n\n"), ("abcdefg\r\nhijklmnop\r\n\r\nqrstuvwxyz", "abcdefg\r\nhijklmnop\r\n\r\n"),
+        ("abcdefg\nhijklmnop\n\t  \t\nqrstuvwxyz", "abcdefg\nhijklmnop\n\t  \t\n"), ("abcdefg\nhijklmnopqrstuvwxyz", "abcdefg\nhijklmnopqrstuvwx"),
+    ] {
+        let (stop, _) = safe_end(std.bytes.of_str(text), 0, 5, 20)
+        assert stop == want.len()
+    }
+}
+
+/// How many secrets are in `text`, for the rules of gitleaks.
+priv fn count_secrets(text: str, end: End) -> (u64, u64) needs { std.sys.Fs } fails { BadCase } {
+    let d = Detector.new(default_config()?, Options {})
+    let s = d.scanner(.Error)
+    let found: Vec<Finding> = []
+    let _ = d.scan_stream(mut s, std.bytes.of_str(text), [], 0, end, Origin {}, mut found)
+    (found.len(), s.logs.list.len())
+}
+
+test "TestDetectReader, TestStreamDetectReader" {
+    let secret = "AKIAIRYLJVKMPEGZMPJS"
+    provide { std.sys.Host } {
+        assert count_secrets(secret, End {})? == (1, 0)
+        assert count_secrets("", End {})? == (0, 0)
+        assert count_secrets("$secret\n$secret", End {})? == (2, 0)
+        assert count_secrets("", End { fault: "simulated read error" })? == (0, 1)
+        assert count_secrets("${std.text.repeat("blah", 1000)}$secret", End { fault: "simulated read error" })? == (0, 1)
+    }
+}
+
+/// Where a match is: its first and last line and column, and where those lines start and end.
+priv fn locate(start: u64, end: u64) -> str {
+    let text = std.bytes.of_str("\n${std.text.repeat("a", 39)}\n${std.text.repeat("b", 15)}\n")
+    let p = Piece { first_line: 0, breaks: .None }
+    let l = p.locate(text, start, end)
+    "${l.start_line}:${l.start_column} ${l.end_line}:${l.end_column} ${l.line_start} ${l.line_end}"
+}
+
+test "TestGetLocation" {
+    assert locate(35, 38) == "1:36 1:38 0 40"
+    assert locate(40, 44) == "2:1 2:4 40 56"
+}
+
+priv fn check_patterns(group: str) needs { std.os.Libc } fails { BadCase } {
+    for c in cases(group)? {
+        let regex = try { compile(text_at_key(c, "pattern"))? } catch { BadConfig { message, .. } => fail BadCase { why: message } }
+        let cache = goregexp.Cache.new(regex)
+        for text in texts_at_key(c, "fits") { if !regex.is_match(mut cache, std.bytes.of_str(text)) { fail BadCase { why: "${text_at_key(c, "name")}: no match in $text" } } }
+        for text in texts_at_key(c, "misses") { if regex.is_match(mut cache, std.bytes.of_str(text)) { fail BadCase { why: "${text_at_key(c, "name")}: a match in $text" } } }
+    }
+}
+
+test "TestGenerateSemiGenericRegex" { provide { std.sys.Host, std.os.Libc } { check_patterns("semi-generic pattern")? } }
+test "TestGenerateUniqueTokenRegex" { provide { std.sys.Host, std.os.Libc } { check_patterns("unique token pattern")? } }
+
+test "TestConfigAllowlistRegexes, TestConfigAllowlistPaths" {
+    provide { std.sys.Host, std.os.Libc } {
+        let d = Detector.new(default_config()?, Options {})
+        let s = d.scanner(.Fatal)
+        for group in ["allowed text", "allowed paths"] {
+            for c in cases(group)? {
+                for a in d.config.allowlists {
+                    let p = if group == "allowed text" { a.regexes.clone() } else { a.paths.clone() }
+                    for text in texts_at_key(c, "allowed") { if !s.matches(p, std.bytes.of_str(text)) { fail BadCase { why: "$text isn't allowed" } } }
+                    for text in texts_at_key(c, "others") { if s.matches(p, std.bytes.of_str(text)) { fail BadCase { why: "$text is allowed" } } }
+                }
+            }
+        }
+    }
+}
+
+/// The examples that come with every rule of gitleaks. They are stored in ROT13, so that no one takes them for secrets.
+priv fn rule_samples() -> Vec<u8> needs { std.os.Libc } fails { BadCase } {
+    let text = load("rules.rot13")?
+    for i in 0..text.len() {
+        let b = text[i]
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+            let first: u8 = if b >= 'a' { 'a' } else { 'A' }
+            text[i] = first + (b - first + 13) % 26
+        }
+    }
+    text
+}
+
+test "looking near the words of a rule finds as much as looking everywhere" {
+    provide { std.sys.Host, std.os.Libc } {
+        let d = Detector.new(default_config()?, Options {})
+        let s = d.scanner(.Fatal)
+        let all = rule_samples()?
+        let text = goregexp.readable(all) ?? all.clone()
+        s.hits.clear()
+        d.words.find(text, mut s.hits)
+        for i in 0..s.hits.len() {
+            let (word, start) = s.hits[i]
+            if word.to_u64() < d.word_rules.len() { for rule in d.word_rules[word.to_u64()] { s.places[rule.to_u64()].push(start) } }
+        }
+        let checked: u64 = 0
+        for i in 0..d.active.len() {
+            let rule = d.config.rules[d.active[i]]
+            let .Some(regex) = rule.regex else { continue }
+            let at = s.tool(regex, rule.keywords) ?? fail BadCase { why: "no tool" }
+            let places = s.places[i].clone()
+            let near = s.tools[at].find(text, places)
+            let everywhere = if rule.keywords.is_empty() || !places.is_empty() { s.tools[at].find(text, []) } else { [] }
+            let same = near.len() == everywhere.len()
+            for k in 0..std.num.min(near.len(), everywhere.len()) { if near[k].0 != everywhere[k].0 || near[k].1 != everywhere[k].1 { same = false } }
+            if !same { fail BadCase { why: "${rule.id}: ${near.len()} and ${everywhere.len()}" } }
+            checked += near.len()
+        }
+        assert checked > 1000
+    }
+}
+
+test "every rule finds its examples, and nothing in the others" {
+    provide { std.sys.Host, std.os.Libc } {
+        let text = rule_samples()?
+        let checked: u64 = 0
+        for group in ["rule", "rule paths"] {
+            for c in cases_in(text, group)? {
+                let name = text_at_key(c, "name")
+                let config = default_config()?
+                // Some rules are only in the source of gitleaks.
+                let .Some(at) = config.places.lookup(name) else { continue }
+                let d = Detector.with_rules(move config, Options { max_decode_depth: 0 }, [at])
+                let s = d.scanner(.Fatal)
+                for kind in ["fits", "misses"] {
+                    let samples: Vec<(str, str)> = [("", x.clone()) for x in texts_at_key(c, kind)]
+                    if group == "rule paths" {
+                        let list = c.get(kind) ?? fail BadCase { why: "no samples" }
+                        samples = [(path.clone(), text_at_key(list, path)) for path in keys_of(list)]
+                    }
+                    for (path, sample) in samples {
+                        let found = d.detect(mut s, std.bytes.of_str(sample), Origin { file: std.bytes.of_str(path) }, 0)
+                        if (kind == "fits") == found.is_empty() { fail BadCase { why: "$name: $kind, ${found.len()} secrets in $sample" } }
+                        checked += 1
+                    }
+                }
+            }
+        }
+        assert checked > 1000
+    }
+}
+
+// `4.rar` and `5.rar` use the filters for x86 and tables, `4-text.rar` packs text with PPMd.
+test "RAR files unpack to what was packed" {
+    provide { std.sys.Host, std.os.Libc } {
+        for name in ["4.rar", "4-text.rar", "5.rar", "stored.rar"] {
+            let text = load("rar/$name")?
+            let a = Rar { text: text, flow: Flow { hold: .Buffer, len: text.len() }, fault: "", seeks: true }
+            assert a.open()
+            let got: Vec<str> = []
+            while true {
+                let f = try { a.next()? } catch { _ => fail BadCase { why: "$name: broken" } } ?? break
+                let part = ""
+                if f.version > 0 {
+                    let s = a.unpack(f, false, 0)
+                    part = "${s.text.len()} ${std.hash.crc32(s.text)}${s.end.fault}"
+                } else {
+                    let (from, to, end) = a.stored(f)
+                    a.flow.go_to(to, 0)
+                    part = "${to - from} ${std.hash.crc32(text[from..to])}${end.fault}"
+                }
+                assert (f.version == 0) == (name == "stored.rar")
+                got.push("${std.text.from_utf8_lossy(f.name)} $part")
+            }
+            std.slice.sort(mut got)
+            std.test.assert_eq_str(name, std.text.join(got, ", "), "a.txt 444 2409443705, b.txt 90 2637690733, c.bin 3200 2526993834, d.bin 3600 2872607733")
+        }
+    }
+}
+
+test "bcrypt makes the hashes that others do" {
+    let salt: Vec<u8> = [0x10, 0x41, 0x04, 0x10, 0x41, 0x04, 0x10, 0x41, 0x04, 0x10, 0x41, 0x04, 0x10, 0x41, 0x04, 0x10]
+    std.test.assert_eq_str("three characters", bcrypt_with(b"U*U", salt, 5), "$$2a$$05$$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW")
+    std.test.assert_eq_str("four characters", bcrypt_with(b"U*U*", salt, 5), "$$2a$$05$$CCCCCCCCCCCCCCCCCCCCC.VGOzA784oUp/Z0DY336zx7pLYAy0lwK")
+}
+
+test "large numbers for keys" {
+    let p = go_curve("P-256").p
+    let m = Modulus.new(p)
+    let less = p.sub(std.bigint.BigInt.one())
+    // Fermat: any number to the power of p - 1 leaves 1, and to p - 2 its inverse.
+    for hex in ["2", "ffffffffffffffffffffffff", "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b"] {
+        let n = big(hex)
+        std.test.assert_eq_str("power of $hex", m.pow(n, less).to_str(), "1")
+        std.test.assert_eq_str("inverse of $hex", m.pow(n, less.sub(std.bigint.BigInt.one())).to_str(), (big_inverse(n, p) ?? big("0")).to_str())
+    }
+    std.test.assert_eq_str("no inverse", if big_inverse(big("6"), big("9")) is .Some(_) { "one" } else { "none" }, "none")
+}
+
+test "the public point of a key" {
+    let want = "047cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc4766997807775510db8ed040293d9ac69f7430dbba7dade63ce982299e04b79d227873d1"
+    std.test.assert_eq_str("two", std.enc.hex_str(ec_public(go_curve("P-256"), big("2"))), want)
+}
+
+test "points of the curves" {
+    for (name, want) in [
+        ("P-224", "db2f6be630e246a5cf7d99b85194b123d487e2d466b94b24a03c3e28"),
+        ("P-256", "8e533b6fa0bf7b4625bb30667c01fb607ef9f8b8a80fef5b300628703187b2a3"),
+        ("P-384", "283c1d7365ce4788f29f8ebf234edffead6fe997fbea5ffa2d58cc9dfa7b1c508b05526f55b9ebb2040f05b48fb6d0e1"),
+        ("P-521", "56d5d1d99d5b7f6346eeb65fda0b073a0c5f22e0e8f5483228f018d2c2f7114c5d8c308d0abfc698d8c9a6df30dce3bbc46f953f50fdc2619a01cead882816ecd4"),
+    ] {
+        let c = go_curve(name)
+        let base: Option<(std.bigint.BigInt, std.bigint.BigInt)> = .Some((c.x.clone(), c.y.clone()))
+        assert c.holds(c.x, c.y)
+        let .Some((x, y)) = c.times(base, big("7")) else { fail BadCase { why: "$name: no point" } }
+        std.test.assert_eq_str("$name: seven times", x.to_str_radix(16), want)
+        assert c.holds(x, y)
+        // One step before the end is the mirrored point, and the end is infinity.
+        let .Some((x, y)) = c.times(base, c.n.sub(std.bigint.BigInt.one())) else { fail BadCase { why: "$name: no last point" } }
+        assert big_same(x, c.x)
+        assert big_same(y.add(c.y), c.p)
+        assert c.times(base, c.n) is .None
+    }
+}
+
+test "a signature fits its key" {
+    provide { std.sys.Host } {
+        let c = go_curve("P-384")
+        let (d, hash) = (big("123456789abcdef"), big("fedcba987654321"))
+        let b = ec_sign(c, d, big_bytes(hash, 48))?
+        let end = 4 + b[3].to_u64()
+        let (r, s) = (big_of(b[4..end]), big_of(b[end + 2..b.len()]))
+        let k = big_mod((big_inverse(s, c.n) ?? std.bigint.BigInt.zero()).mul(hash.add(r.mul(d))), c.n)
+        let .Some((x, _)) = c.times(.Some((c.x.clone(), c.y.clone())), k) else { fail BadCase { why: "no point" } }
+        assert big_same(big_mod(x, c.n), r)
+    }
+}
+
+test "addresses of certificates" {
+    for (text, want) in [("1.2.3.4", "01020304"), ("::1", "00000000000000000000000000000001"), ("fe80::1:2", "fe800000000000000000000000010002"), ("01.2.3.4", ""), ("1.2.3", ""), ("1::%a", "")] {
+        let got = if read_address(std.bytes.of_str(text)) is .Some(b) { std.enc.hex_str(b) } else { "" }
+        if want.len() == 8 && got.len() == 32 { got = got[24..].clone() }
+        std.test.assert_eq_str(text, got, want)
+    }
+}
+
+priv fn last_february(year: i64) -> Civil {
+    Civil { year, month: 2, day: 28, hour: 1, minute: 2, second: 3, nanos: 0, week_day: 0, year_day: 59, offset: 0, zone: "UTC", summer: false }
+}
+
+test "certificates are made and read" {
+    provide { std.sys.Host } {
+        let wish = CertificateWish { name: b"a".to_vec(), addresses: [], hosts: [b"a.b".to_vec()], from: last_february(2026), until: last_february(2050), is_ca: true, flaw: .None }
+        for kind in ["ed25519", "ecdsa"] {
+            let key = make_key_text(std.bytes.of_str(kind))?
+            let ca = make_certificate(wish, .Some(key.clone()), .None)?
+            assert ca.key == key
+            let leaf = make_certificate(wish, .Some(key.clone()), .Some(ca.clone()))?
+            let read = check_certificate(std.bytes.of_str(std.enc.base64_str(leaf.cert, .Standard)), std.bytes.of_str(std.enc.base64_str(key, .Standard)))?
+            assert read.cert == leaf.cert
+        }
+        let none: Result<GoKey, BadTemplate> = try read_key(b"x")
+        assert none is .Err(_)
+        if none is .Err(e) { std.test.assert_eq_str("no key", e.message, "no PEM data in input") }
+    }
+}
+
+test "patterns that aren't UTF-8" {
+    for (pattern, want) in [
+        (b"a\xff*".to_vec(), "invalid UTF-8: `\u{FFFD}*`"),
+        (b"*\xff".to_vec(), "missing argument to repetition operator: `*`"),
+        (b"\\Qa\xf0\x9f\\Eb".to_vec(), "invalid UTF-8: `\u{FFFD}\u{FFFD}`"),
+        (b"(?P<n\xff>a)".to_vec(), "invalid UTF-8: `\u{FFFD}`"),
+        (b"(\xff".to_vec(), "invalid UTF-8: `\u{FFFD}`"),
+    ] {
+        let made: Result<goregexp.Regexp, goregexp.BadPattern> = try goregexp.Regexp.compile_bytes(pattern)
+        std.test.assert_eq_str(want, if made is .Err(e) { e.message() } else { "" }, "error parsing regexp: $want")
+    }
+}

@@ -1,0 +1,734 @@
+/// Reads the output of `git log -p` and `git diff`, like `gitleaks/go-gitdiff`.
+namespace gitleaks
+
+/// The added lines of one hunk.
+@derive(Copy)
+struct Hunk {
+    /// Where the lines are in `Patches.added`.
+    from: u64
+    to: u64
+    first_line: i64
+}
+
+/// Goes through the files of a patch, one by one. The text is passed to every call.
+struct Patches {
+    /// Where the current line and the two after it start, and where the last one ends.
+    at: [u64; 4]
+    eof: bool
+    /// Whether the text can't be understood from here on. gitleaks stops there.
+    broken: bool
+    /// The commit of the current file.
+    commit: Option<Commit>
+    /// The current file.
+    name: Vec<u8>
+    is_deleted: bool
+    is_binary: bool
+    hunks: Vec<Hunk>
+    added: Vec<u8>
+}
+
+/// Something in a patch that isn't as it should be.
+priv struct BadPatch {}
+
+/// What the header of a file says.
+priv struct FileHead {
+    old_name: Vec<u8>
+    new_name: Vec<u8>
+    is_new: bool
+    is_deleted: bool
+    /// The text before it.
+    note_from: u64
+    note_to: u64
+}
+
+fn Patches.new(text: [u8]) -> Patches {
+    let p = Patches {
+        at: [0, 0, 0, 0], eof: false, broken: false,
+        commit: .Some(Commit { sha: "", author: [], email: [], date: "0001-01-01T00:00:00Z", message: [] }), name: [], is_deleted: false,
+        is_binary: false, hunks: [], added: [],
+    }
+    for _ in 0..3 { p.shift(text) }
+    p.eof = p.at[1] == 0
+    p
+}
+
+@inline
+priv fn Patches.line(p: Patches, text: [u8], ahead: u64) -> [u8] from { text } { text[p.at[ahead]..p.at[ahead + 1]] }
+
+@inline
+priv fn Patches.shift(mut p: Patches, text: [u8]) {
+    p.at[0] = p.at[1]
+    p.at[1] = p.at[2]
+    p.at[2] = p.at[3]
+    p.at[3] = std.num.min(std.bytes.find_byte(text, p.at[2], text.len(), '\n') + 1, text.len())
+}
+
+/// Go to the next line. False when there is none.
+@inline
+priv fn Patches.step(mut p: Patches, text: [u8]) -> bool {
+    if p.eof { return false }
+    p.shift(text)
+    if p.at[0] == p.at[1] { p.eof = true }
+    !p.eof
+}
+
+/// Go to the next file. False when there is none.
+fn Patches.next(mut p: Patches, text: [u8]) -> bool needs { std.sys.Clock } {
+    while !p.broken && !p.eof {
+        let found: Option<FileHead> = try { p.next_head(text)? } catch {
+            BadPatch { .. } => {
+                let _ = p.step(text)
+                continue
+            },
+        }
+        let .Some(head) = move found else { return false }
+        let FileHead { new_name, is_new, is_deleted, note_from, note_to, .. } = move head
+        p.name = move new_name
+        p.is_deleted = is_deleted
+        p.is_binary = false
+        p.hunks.clear()
+        p.added.clear()
+        let note: [u8] = text[note_from..note_to]
+        if index_of(note, "commit").is_some() { p.commit = read_commit(note) }
+        try {
+            while p.next_hunk(text, is_new, is_deleted)? {}
+            if p.hunks.is_empty() { p.skip_binary(text)? }
+        } catch {
+            BadPatch { .. } => {
+                p.broken = true
+                return false
+            },
+        }
+        return true
+    }
+    false
+}
+
+priv fn Patches.next_head(mut p: Patches, text: [u8]) -> Option<FileHead> fails { BadPatch } {
+    let note_from = p.at[0]
+    while true {
+        let line: [u8] = p.line(text, 0)
+        let first = if line.is_empty() { 0u8 } else { line[0] }
+        if first == '@' && starts(line, "@@ -") {
+            if read_hunk_head(line) is .Some(_) {
+                let _ = p.step(text)
+                fail BadPatch {}
+            }
+        } else if first == 'c' && starts(line, "commit") {
+            note_from = p.at[0]
+        } else if first == 'd' && starts(line, "diff --git ") {
+            let note_to = p.at[0]
+            let head = p.git_head(text)?
+            head.note_from = note_from
+            head.note_to = note_to
+            return .Some(head)
+        } else if first == '-' && starts(line, "--- ") && starts(p.line(text, 1), "+++ ") && p.at[3] - p.at[2] >= 12 && starts(p.line(text, 2), "@@ -") {
+            let note_to = p.at[0]
+            let head = p.plain_head(text)?
+            head.note_from = note_from
+            head.note_to = note_to
+            return .Some(head)
+        }
+        if !p.step(text) { return .None }
+    }
+    .None
+}
+
+@inline
+fn starts(text: [u8], word: [u8]) -> bool { text.len() >= word.len() && text[0..word.len()] == word }
+
+/// A line without the line break.
+priv fn bare_line(line: [u8]) -> [u8] { if !line.is_empty() && line[line.len() - 1] == '\n' { line[0..line.len() - 1] } else { line } }
+
+priv fn Patches.git_head(mut p: Patches, text: [u8]) -> FileHead fails { BadPatch } {
+    let line: [u8] = p.line(text, 0)
+    let usual = usual_name(bare_line(line[11..line.len()]))?
+    let f = FileHead { old_name: [], new_name: [], is_new: false, is_deleted: false, note_from: 0, note_to: 0 }
+    while true {
+        let done = f.read_line(bare_line(p.line(text, 1)), usual)?
+        if !p.step(text) || done { break }
+    }
+    if f.old_name.is_empty() && f.new_name.is_empty() {
+        if usual.is_empty() { fail BadPatch {} }
+        f.old_name = usual.clone()
+        f.new_name = usual
+    }
+    if (f.new_name.is_empty() && !f.is_deleted) || (f.old_name.is_empty() && !f.is_new) { fail BadPatch {} }
+    f
+}
+
+/// Read one line of a file's header. True when it isn't part of the header.
+priv fn FileHead.read_line(mut f: FileHead, line: [u8], usual: [u8]) -> bool fails { BadPatch } {
+    if starts(line, "@@ -") { return true }
+    if starts(line, "--- ") {
+        let name = read_name(line[4..line.len()], '\t', 1)?
+        if f.old_name.is_empty() && !f.is_new { f.old_name = name } else { check_name(name, f.old_name, f.is_new)? }
+    } else if starts(line, "+++ ") {
+        let name = read_name(line[4..line.len()], '\t', 1)?
+        if f.new_name.is_empty() && !f.is_deleted { f.new_name = name } else { check_name(name, f.new_name, f.is_deleted)? }
+    } else if starts(line, "old mode ") || starts(line, "new mode ") {
+        check_mode(line[9..line.len()])?
+    } else if starts(line, "deleted file mode ") {
+        f.is_deleted = true
+        f.old_name = usual.to_vec()
+        check_mode(line[18..line.len()])?
+    } else if starts(line, "new file mode ") {
+        f.is_new = true
+        f.new_name = usual.to_vec()
+        check_mode(line[14..line.len()])?
+    } else if starts(line, "copy from ") {
+        f.old_name = read_name(line[10..line.len()], 0, 0)?
+    } else if starts(line, "copy to ") {
+        f.new_name = read_name(line[8..line.len()], 0, 0)?
+    } else if starts(line, "rename old ") {
+        f.old_name = read_name(line[11..line.len()], 0, 0)?
+    } else if starts(line, "rename new ") {
+        f.new_name = read_name(line[11..line.len()], 0, 0)?
+    } else if starts(line, "rename from ") {
+        f.old_name = read_name(line[12..line.len()], 0, 0)?
+    } else if starts(line, "rename to ") {
+        f.new_name = read_name(line[10..line.len()], 0, 0)?
+    } else if starts(line, "similarity index ") || starts(line, "dissimilarity index ") {
+        let skip: u64 = if line[0] == 's' { 17 } else { 20 }
+        let score: [u8] = line[skip..line.len()]
+        if !score.is_empty() && score[score.len() - 1] == '%' { score = score[0..score.len() - 1] }
+        let n = read_int(score, 10) ?? fail BadPatch {}
+        if n > 0x7fff_ffff || n < -0x8000_0000 { fail BadPatch {} }
+    } else if starts(line, "index ") {
+        let space = std.bytes.find_byte(line, 6, line.len(), ' ')
+        if index_of(line[6..space], "..").is_none() { fail BadPatch {} }
+        if space < line.len() { check_mode(line[space + 1..line.len()])? }
+    } else { return true }
+    false
+}
+
+priv fn check_mode(text: [u8]) fails { BadPatch } {
+    let mode = read_int(text, 8) ?? fail BadPatch {}
+    if mode > 0x7fff_ffff || mode < -0x8000_0000 { fail BadPatch {} }
+}
+
+/// Compare a name with what the lines before it said.
+priv fn check_name(name: [u8], known: [u8], is_null: bool) fails { BadPatch } {
+    if !known.is_empty() && (is_null || known != name) { fail BadPatch {} }
+    if is_null && name != b"/dev/null" { fail BadPatch {} }
+}
+
+/// The header of a patch that isn't from git.
+priv fn Patches.plain_head(mut p: Patches, text: [u8]) -> FileHead fails { BadPatch } {
+    let (start, middle, end) = (p.at[0], p.at[1], p.at[2])
+    let old_line: [u8] = text[start..middle]
+    let new_line: [u8] = text[middle..end]
+    let _ = p.step(text)
+    let _ = p.step(text)
+    let old_name = read_name(old_line[4..old_line.len()], '\t', 0)?
+    let new_name = read_name(new_line[4..new_line.len()], '\t', 0)?
+    let f = FileHead { old_name: [], new_name: [], is_new: false, is_deleted: false, note_from: 0, note_to: 0 }
+    if old_name.view_of() == b"/dev/null" || at_epoch(old_line) {
+        f.is_new = true
+        f.new_name = new_name
+    } else if new_name.view_of() == b"/dev/null" || at_epoch(new_line) {
+        f.is_deleted = true
+        f.old_name = old_name
+    } else if starts(new_name, old_name) {
+        f.new_name = old_name
+    } else { f.new_name = new_name }
+    f
+}
+
+/// Whether a line ends with the start of 1970, which GNU diff writes for files that aren't there.
+priv fn at_epoch(line: [u8]) -> bool {
+    let tab = std.bytes.find_byte(line, 0, line.len(), '\t')
+    if tab == line.len() { return false }
+    let time = bare_line(line[tab + 1..line.len()]).to_vec()
+    let n = time.len()
+    if n >= 3 && time[n - 3] == ':' { let _ = try time.remove(n - 3) }
+    read_time("Y-m-d H:M:S z", time) == .Some((0, true))
+}
+
+/// The name from the `diff --git` line. Empty when the two names on it differ.
+priv fn usual_name(head: [u8]) -> Vec<u8> fails { BadPatch } {
+    if head.is_empty() { return [] }
+    let quote = std.bytes.find_byte(head, 0, head.len(), '"')
+    if quote < head.len() {
+        let first: Vec<u8> = []
+        let second: Vec<u8> = []
+        if quote > 0 {
+            if !is_gap(head[quote - 1]) { fail BadPatch {} }
+            first = head[0..quote - 1].to_vec()
+            let (name, _) = read_quoted(head[quote..head.len()])?
+            second = name
+        } else {
+            let (name, end) = read_quoted(head)?
+            first = name
+            while end < head.len() && is_gap(head[end]) { end += 1 }
+            if end == head.len() { return [] }
+            if head[end] == '"' {
+                let (other, _) = read_quoted(head[end..head.len()])?
+                second = other
+            } else { second = head[end..head.len()].to_vec() }
+        }
+        let a: [u8] = without_top(first)
+        if !second.is_empty() { return if a == without_top(second) { a.to_vec() } else { [] } }
+        return equal_halves(a)
+    }
+    equal_halves(without_top(head))
+}
+
+/// `name` from `name b/name`.
+priv fn equal_halves(text: [u8]) -> Vec<u8> {
+    if text.is_empty() { return [] }
+    for i in 0..text.len() - 1 {
+        if is_gap(text[i]) && text[0..i] == without_top(text[i + 1..text.len()]) { return text[0..i].to_vec() }
+    }
+    []
+}
+
+priv fn is_gap(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' }
+
+/// A path without its first folder.
+priv fn without_top(name: [u8]) -> [u8] {
+    let slash = std.bytes.find_byte(name, 0, name.len(), '/')
+    if slash == name.len() { name[name.len()..name.len()] } else { name[slash + 1..name.len()] }
+}
+
+/// The name at the start of `text`, up to `end` if that isn't 0, without its first `drop` folders.
+priv fn read_name(text: [u8], end: u8, drop: u64) -> Vec<u8> fails { BadPatch } {
+    let name: Vec<u8> = []
+    if !text.is_empty() && text[0] == '"' {
+        let (quoted, _) = read_quoted(text)?
+        name = quoted
+    } else {
+        let stop = std.bytes.find_byte(text, 0, text.len(), '\n')
+        if end != 0 { stop = std.bytes.find_byte(text, 0, stop, end) }
+        if stop == 0 { fail BadPatch {} }
+        name = text[0..stop].to_vec()
+    }
+    if name.view_of() == b"/dev/null" { return name }
+    let out: Vec<u8> = Vec.with_capacity(name.len())
+    let left = drop
+    for i in 0..name.len() {
+        if name[i] == '/' {
+            if i + 1 < name.len() && name[i + 1] == '/' { continue }
+            if left > 0 {
+                left -= 1
+                out.clear()
+                continue
+            }
+        }
+        out.push(name[i])
+    }
+    out
+}
+
+/// A name in quotes, and where it ends.
+priv fn read_quoted(text: [u8]) -> (Vec<u8>, u64) fails { BadPatch } {
+    let end: u64 = 1
+    while end < text.len() {
+        end += 1
+        if text[end - 1] == '"' && text[end - 2] != '\\' { break }
+    }
+    if end <= 2 || text[end - 1] != '"' { fail BadPatch {} }
+    let out: Vec<u8> = []
+    let i: u64 = 1
+    while i < end - 1 {
+        let b = text[i]
+        i += 1
+        if b == '"' || b == '\n' { fail BadPatch {} }
+        if b != '\\' {
+            out.push(b)
+            continue
+        }
+        if i == end - 1 { fail BadPatch {} }
+        let e = text[i]
+        i += 1
+        match e {
+            'a' => out.push(7),
+            'b' => out.push(8),
+            'f' => out.push(12),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'v' => out.push(11),
+            '\\' | '"' => out.push(e),
+            _ => {
+                if e < '0' || e > '7' || i + 2 > end - 1 { fail BadPatch {} }
+                let v = (e - '0').to_u64()
+                for _ in 0..2 {
+                    if text[i] < '0' || text[i] > '7' { fail BadPatch {} }
+                    v = v * 8 + (text[i] - '0').to_u64()
+                    i += 1
+                }
+                if v > 255 { fail BadPatch {} }
+                out.push(v.to_u8())
+            },
+        }
+    }
+    (out, end)
+}
+
+/// Go's `strconv.ParseInt`.
+priv fn read_int(text: [u8], base: i64) -> Option<i64> {
+    let at: u64 = 0
+    let negative = false
+    if !text.is_empty() && (text[0] == '-' || text[0] == '+') {
+        negative = text[0] == '-'
+        at = 1
+    }
+    if at == text.len() { return .None }
+    let v: i64 = 0
+    while at < text.len() {
+        if text[at] < '0' || text[at] > '9' { return .None }
+        let digit = (text[at] - '0').to_i64()
+        if digit >= base || v > (std.i64.MAX - digit) / base { return .None }
+        v = v * base + digit
+        at += 1
+    }
+    .Some(if negative { 0 - v } else { v })
+}
+
+/// The numbers of `@@ -1,2 +3,4 @@`: old lines, start of the new lines, new lines.
+priv fn read_hunk_head(line: [u8]) -> Option<(i64, i64, i64)> {
+    let end = index_of(line, " @@") ?? return .None
+    if end < 4 { return .None }
+    let ranges: [u8] = line[4..end]
+    let plus = index_of(ranges, " +") ?? return .None
+    if index_of(ranges[plus + 2..ranges.len()], " +").is_some() { return .None }
+    let (_, old_lines) = read_range(ranges[0..plus]) ?? return .None
+    let (start, new_lines) = read_range(ranges[plus + 2..ranges.len()]) ?? return .None
+    .Some((old_lines, start, new_lines))
+}
+
+priv fn read_range(text: [u8]) -> Option<(i64, i64)> {
+    let comma = std.bytes.find_byte(text, 0, text.len(), ',')
+    let start = read_int(text[0..comma], 10) ?? return .None
+    if comma == text.len() { return .Some((start, 1)) }
+    .Some((start, read_int(text[comma + 1..text.len()], 10) ?? return .None))
+}
+
+/// Read a hunk. False when there is none.
+priv fn Patches.next_hunk(mut p: Patches, text: [u8], is_new: bool, is_deleted: bool) -> bool fails { BadPatch } {
+    if !starts(p.line(text, 0), "@@ -") { return false }
+    let (old, first_line, new) = read_hunk_head(p.line(text, 0)) ?? fail BadPatch {}
+    let _ = p.step(text)
+    if (is_new && old > 0) || (is_deleted && new > 0) { fail BadPatch {} }
+    if p.eof { fail BadPatch {} }
+    let from = p.added.len()
+    let changes: u64 = 0
+    let last: u8 = 0
+    while old > 0 || new > 0 {
+        let start = p.at[0]
+        let end = p.at[1]
+        let op = text[start]
+        match op {
+            '+' => {
+                new -= 1
+                changes += 1
+                p.added.push_bytes(text[start + 1..end])
+                last = op
+            },
+            '-' => {
+                old -= 1
+                changes += 1
+                last = op
+            },
+            ' ' | '\n' => {
+                old -= 1
+                new -= 1
+                last = op
+            },
+            '\\' => {
+                if !is_end_note(text[start..end]) { fail BadPatch {} }
+                if last == '+' { p.cut_break(from) }
+            },
+            _ => fail BadPatch {},
+        }
+        if !p.step(text) { break }
+    }
+    if old != 0 || new != 0 || changes == 0 { fail BadPatch {} }
+    if is_end_note(p.line(text, 0)) {
+        if last == '+' { p.cut_break(from) }
+        let _ = p.step(text)
+    }
+    p.hunks.push(Hunk { from, to: p.added.len(), first_line })
+    true
+}
+
+/// Take back the last line break, as the file has none there.
+priv fn Patches.cut_break(mut p: Patches, from: u64) {
+    if p.added.len() > from && p.added[p.added.len() - 1] == '\n' { p.added.truncate(p.added.len() - 1) }
+}
+
+/// The likes of `\ No newline at end of file`.
+priv fn is_end_note(line: [u8]) -> bool { line.len() >= 12 && line[0] == '\\' && line[1] == ' ' }
+
+/// Read what git writes for a binary file.
+priv fn Patches.skip_binary(mut p: Patches, text: [u8]) fails { BadPatch } {
+    let line: [u8] = p.line(text, 0)
+    let has_data = line == b"GIT binary patch\n"
+    let marked = has_data || line == b"Binary files differ\n" || line == b"Files differ\n"
+        || (starts(line, "Binary files ") && line.len() >= 7 && line[line.len() - 7..line.len()] == b"differ\n")
+    if !marked { return }
+    p.is_binary = true
+    let _ = p.step(text)
+    if !has_data { return }
+    if !p.skip_data(text)? { fail BadPatch {} }
+    let _ = p.skip_data(text)?
+}
+
+/// Skip lines of binary data. False when there are none.
+priv fn Patches.skip_data(mut p: Patches, text: [u8]) -> bool fails { BadPatch } {
+    let line: [u8] = bare_line(p.line(text, 0))
+    let size: [u8] = if starts(line, "delta ") { line[6..line.len()] } else if starts(line, "literal ") { line[8..line.len()] } else { return false }
+    if read_int(size, 10).is_none() { fail BadPatch {} }
+    let _ = p.step(text)
+    while true {
+        let data: [u8] = p.line(text, 0)
+        if data == b"\n" { break }
+        if data.len() < 7 || (data.len() - 2) % 5 != 0 { fail BadPatch {} }
+        if !p.step(text) { fail BadPatch {} }
+    }
+    let _ = p.step(text)
+    true
+}
+
+/// The commit that the text before a file is about. Nothing when it can't be read.
+priv fn read_commit(note: [u8]) -> Option<Commit> needs { std.sys.Clock } {
+    let at: u64 = 0
+    let head: [u8] = note[0..0]
+    while at < note.len() && head.is_empty() { head = trim_space(next_line(note, mut at) ?? return .None) }
+    if !starts(head, "commit ") { return .None }
+    let sha: [u8] = head[7..head.len()]
+    let space = std.bytes.find_byte(sha, 0, sha.len(), ' ')
+    if space > 0 { sha = sha[0..space] }
+    let c = Commit { sha: goregexp.lossy(sha), author: [], email: [], date: "0001-01-01T00:00:00Z", message: [] }
+    while at < note.len() {
+        let line: [u8] = next_line(note, mut at) ?? return .None
+        if trim_space(line).is_empty() { break }
+        if starts(line, "Author:") {
+            let (name, email) = read_person(line[7..line.len()]) ?? return .None
+            c.author = name
+            c.email = email
+        } else if starts(line, "Commit:") {
+            let _ = read_person(line[7..line.len()]) ?? return .None
+        } else if starts(line, "Date:") {
+            c.date = read_date(trim_space(line[5..line.len()])) ?? return .None
+        } else if starts(line, "AuthorDate:") {
+            c.date = read_date(trim_space(line[11..line.len()])) ?? return .None
+        } else if starts(line, "CommitDate:") {
+            let _ = read_date(trim_space(line[11..line.len()])) ?? return .None
+        }
+    }
+
+    // The title is everything up to an empty line.
+    let indent: [u8] = note[0..0]
+    let first = true
+    while at < note.len() {
+        let line: [u8] = next_line(note, mut at) ?? return .None
+        let words: [u8] = trim_space(line)
+        if words.is_empty() { break }
+        if first {
+            let skip = index_of(line, words) ?? 0
+            indent = line[0..skip]
+            first = false
+        }
+        if !c.message.is_empty() { c.message.push(' ') }
+        c.message.push_bytes(words)
+    }
+    if c.message.is_empty() { return .Some(c) }
+
+    let has_body = false
+    let gap = false
+    while at < note.len() {
+        let line: [u8] = next_line(note, mut at) ?? return .None
+        let words: [u8] = trim_space(line)
+        // Spaces stay at the start.
+        let end = if words.is_empty() { 0 } else { (index_of(line, words) ?? 0) + words.len() }
+        let kept: [u8] = line[0..end]
+        if starts(kept, indent) { kept = kept[indent.len()..kept.len()] }
+        if kept.is_empty() {
+            gap = true
+            continue
+        }
+        c.message.push_str(if !has_body || gap { "\n\n" } else { "\n" })
+        has_body = true
+        gap = false
+        c.message.push_bytes(kept)
+    }
+    .Some(c)
+}
+
+/// The line at `at`, which moves on. Nothing when the line is too long for Go's `bufio.Scanner`.
+priv fn next_line(text: [u8], mut at: u64) -> Option<[u8]> {
+    let start = at
+    let end = std.bytes.find_byte(text, start, text.len(), '\n')
+    at = end + 1
+    if end - start >= 65536 { return .None }
+    .Some(text[start..if end > start && text[end - 1] == '\r' { end - 1 } else { end }])
+}
+
+/// Name and address from `Name <address>`.
+priv fn read_person(text: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let open = std.bytes.find_byte(text, 0, text.len(), '<')
+    if open == text.len() { return .Some(([], [])) }
+    let close = std.bytes.find_byte(text, open, text.len(), '>')
+    if close == text.len() { return .None }
+    .Some((trim_space(text[0..open]).to_vec(), trim_space(text[open + 1..close]).to_vec()))
+}
+
+/// Seconds since 1970 for a time that a clock here shows.
+priv fn from_local(seconds: i64) -> i64 needs { std.sys.Clock } {
+    let offset = zone_offset(seconds)
+    if offset == 0 { seconds } else { seconds - zone_offset(seconds - offset) }
+}
+
+priv fn zone_offset(seconds: i64) -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.zone_offset(std.time.Timestamp { ns: seconds * 1_000_000_000 }) catch { std.sys.IoError { .. } => 0 }
+}
+
+/// A date in any form that git writes, in UTC.
+priv fn read_date(text: [u8]) -> Option<str> needs { std.sys.Clock } {
+    if text.is_empty() { return .Some("0001-01-01T00:00:00Z") }
+    let layouts = ["Y-m-d H:M:S z", "Y-m-dTH:M:SZ", "w, D b Y H:M:S z", "Y-m-d", "w b D H:M:S Y z", "w b D H:M:S Y"]
+    for layout in layouts { if read_time(layout, text) is .Some((seconds, has_zone)) { return .Some(show_time(if has_zone { seconds } else { from_local(seconds) })) } }
+    if read_int(text, 10) is .Some(seconds) { return .Some(show_time(seconds)) }
+    let space = std.bytes.find_byte(text, 0, text.len(), ' ')
+    if space == 0 || space == text.len() { return .None }
+    let seconds = read_int(text[0..space], 10) ?? return .None
+    if read_zone(text[space + 1..text.len()], false) is .None { return .None }
+    .Some(show_time(seconds))
+}
+
+/// Read a time that looks like `layout`: seconds since 1970, and whether it had a zone. `d`, `m`, `M`
+/// and `S` are two digits, `D` and `H` one or two, `w` and `b` names of a day and a month.
+priv fn read_time(layout: str, text: [u8]) -> Option<(i64, bool)> {
+    let at: u64 = 0
+    let year: i64 = 1970
+    let month: i64 = 1
+    let day: i64 = 1
+    let clock: i64 = 0
+    let zone: Option<i64> = .None
+    for mark in std.bytes.of_str(layout) {
+        let left: [u8] = text[std.num.min(at, text.len())..text.len()]
+        match mark {
+            'Y' => {
+                if left.len() < 4 { return .None }
+                year = read_digits(left[0..4]) ?? return .None
+                at += 4
+            },
+            'm' | 'd' | 'M' | 'S' | 'D' | 'H' => {
+                let two = left.len() >= 2 && is_digit(left[1])
+                if !two && (mark != 'D' && mark != 'H') { return .None }
+                if left.is_empty() { return .None }
+                let v = read_digits(left[0..if two { 2 } else { 1 }]) ?? return .None
+                at += if two { 2 } else { 1 }
+                match mark {
+                    'm' => {
+                        if v < 1 || v > 12 { return .None }
+                        month = v
+                    },
+                    'd' | 'D' => day = v,
+                    'H' => {
+                        if v > 23 { return .None }
+                        clock += v * 3600
+                    },
+                    'M' => {
+                        if v > 59 { return .None }
+                        clock += v * 60
+                    },
+                    _ => {
+                        if v > 59 { return .None }
+                        clock += v
+                        // Go takes a fraction after the seconds in any case.
+                        if at + 1 < text.len() && (text[at] == '.' || text[at] == ',') && is_digit(text[at + 1]) {
+                            at += 1
+                            while at < text.len() && is_digit(text[at]) { at += 1 }
+                        }
+                    },
+                }
+            },
+            'w' | 'b' => {
+                let names: str = if mark == 'w' { "sunmontuewedthufrisat" } else { "janfebmaraprmayjunjulaugsepoctnovdec" }
+                if left.len() < 3 { return .None }
+                let found = index_of(std.bytes.of_str(names), lower_bytes(left[0..3])) ?? return .None
+                if found % 3 != 0 { return .None }
+                if mark == 'b' { month = (found / 3).to_i64() + 1 }
+                at += 3
+            },
+            'z' | 'Z' => {
+                let size: u64 = if mark == 'z' { 5 } else { 6 }
+                if mark == 'Z' && !left.is_empty() && left[0] == 'Z' {
+                    zone = .Some(0)
+                    size = 1
+                } else {
+                    if left.len() < size { return .None }
+                    zone = .Some(read_zone(left[0..size], mark == 'Z') ?? return .None)
+                }
+                at += size
+            },
+            ' ' => {
+                if !left.is_empty() && left[0] != ' ' { return .None }
+                while at < text.len() && text[at] == ' ' { at += 1 }
+            },
+            _ => {
+                if left.is_empty() || left[0] != mark { return .None }
+                at += 1
+            },
+        }
+    }
+    if at != text.len() { return .None }
+    if day < 1 || day > month_length(year, month) { return .None }
+    .Some((days_before(year, month, day) * 86400 + clock - (zone ?? 0), zone.is_some()))
+}
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn read_digits(text: [u8]) -> Option<i64> { if is_digit(text[0]) { read_int(text, 10) } else { .None } }
+
+/// Seconds from `+0130` or `+01:30`.
+priv fn read_zone(text: [u8], colon: bool) -> Option<i64> {
+    let from: u64 = if colon { 4 } else { 3 }
+    if text.len() != from + 2 || (text[0] != '+' && text[0] != '-') || (colon && text[3] != ':') { return .None }
+    let hours = read_digits(text[1..3]) ?? return .None
+    let minutes = read_digits(text[from..from + 2]) ?? return .None
+    if hours > 24 || minutes > 60 { return .None }
+    let seconds = hours * 3600 + minutes * 60
+    .Some(if text[0] == '-' { 0 - seconds } else { seconds })
+}
+
+fn month_length(year: i64, month: i64) -> i64 {
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    if month == 2 { if leap { 29 } else { 28 } } else if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+}
+
+/// Days from 1970 to a date.
+priv fn days_before(year: i64, month: i64, day: i64) -> i64 {
+    // Years start in March here, so that the leap day comes last.
+    let y = if month <= 2 { year - 1 } else { year }
+    let m = if month <= 2 { month + 9 } else { month - 3 }
+    365 * y + floor_div(y, 4) - floor_div(y, 100) + floor_div(y, 400) + (153 * m + 2) / 5 + day - 1 - 719468
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 { if a % b < 0 { a / b - 1 } else { a / b } }
+
+/// A time as RFC 3339, in UTC.
+fn show_time(seconds: i64) -> str {
+    let days = floor_div(seconds, 86400)
+    let rest = seconds - days * 86400
+    // The other way round from `days_before`.
+    let z = days + 719468
+    let era = floor_div(z, 146097)
+    let of_era = z - era * 146097
+    let year_of_era = (of_era - of_era / 1460 + of_era / 36524 - of_era / 146096) / 365
+    let of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let m = (5 * of_year + 2) / 153
+    let day = of_year - (153 * m + 2) / 5 + 1
+    let month = if m < 10 { m + 3 } else { m - 9 }
+    let year = year_of_era + era * 400 + if month <= 2 { 1 } else { 0 }
+    "${padded(year, 4)}-${padded(month, 2)}-${padded(day, 2)}T${padded(rest / 3600, 2)}:${padded(rest / 60 % 60, 2)}:${padded(rest % 60, 2)}Z"
+}
+
+priv fn padded(v: i64, digits: u64) -> str {
+    let out = "${if v < 0 { 0 - v } else { v }}"
+    while out.len() < digits { out = "0$out" }
+    if v < 0 { "-$out" } else { out }
+}

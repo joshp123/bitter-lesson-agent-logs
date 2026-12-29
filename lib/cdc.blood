@@ -1,0 +1,103 @@
+namespace bitter_logs
+
+// Streaming pure-Blood FastCDC (deterministic Gear hash) + BLAKE3-256.
+// Enables bounded-memory chunking over arbitrarily large log files in fixed
+// streaming read windows (e.g. 4 MiB) without loading whole files into RAM.
+
+@derive(Copy, Eq, Show)
+pub struct ChunkSpan {
+    pub offset: u64
+    pub length: u64
+}
+
+@overflow(wrap)
+priv fn gear_entry(b: u8) -> u64 {
+    let z = (b.to_u64() + 1u64) * 0x9e3779b97f4a7c15u64
+    let z1 = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    let z2 = (z1 ^ (z1 >> 27u64)) * 0x94d049bb133111ebu64
+    z2 ^ (z2 >> 31u64)
+}
+
+pub fn build_gear_table() -> [u64; 256] {
+    let tbl: [u64; 256] = [0u64; 256]
+    for i in 0u64..256u64 {
+        tbl[i] = gear_entry(i.to_u8())
+    }
+    tbl
+}
+
+pub fn masks_for_avg(avg_bytes: u64) -> (u64, u64) {
+    let log2 = if avg_bytes >= 65536 {
+        16u64
+    } else if avg_bytes >= 32768 {
+        15u64
+    } else if avg_bytes >= 16384 {
+        14u64
+    } else {
+        12u64
+    }
+    let shift_s = if log2 + 1u64 >= 63u64 { 63u64 } else { log2 + 1u64 }
+    let shift_l = if log2 > 1u64 { log2 - 1u64 } else { 1u64 }
+    ((1u64 << shift_s) - 1u64, (1u64 << shift_l) - 1u64)
+}
+
+@overflow(wrap)
+pub fn find_cut_point(
+    data: [u8],
+    start: u64,
+    min_size: u64,
+    avg_size: u64,
+    max_size: u64,
+    mask_s: u64,
+    mask_l: u64,
+    gear: [u64; 256],
+) -> u64 {
+    let rem = data.len - start
+    if rem <= min_size {
+        return data.len
+    }
+    let limit = if rem < max_size { rem } else { max_size }
+    let normal = if limit < avg_size { limit } else { avg_size }
+    let fp: u64 = 0
+    let i = min_size
+    while i < normal {
+        fp = (fp << 1u64) + gear[data[start + i].to_u64()]
+        if (fp & mask_s) == 0u64 {
+            return start + i
+        }
+        i += 1
+    }
+    while i < limit {
+        fp = (fp << 1u64) + gear[data[start + i].to_u64()]
+        if (fp & mask_l) == 0u64 {
+            return start + i
+        }
+        i += 1
+    }
+    start + limit
+}
+
+pub fn chunk_bytes_fastcdc(
+    data: [u8],
+    min_size: u64,
+    avg_size: u64,
+    max_size: u64,
+) -> Vec<ChunkSpan> {
+    let out: Vec<ChunkSpan> = []
+    if data.len == 0 {
+        return out
+    }
+    let gear = build_gear_table()
+    let (mask_s, mask_l) = masks_for_avg(avg_size)
+    let pos: u64 = 0
+    while pos < data.len {
+        let cut = find_cut_point(data, pos, min_size, avg_size, max_size, mask_s, mask_l, gear)
+        out.push(ChunkSpan { offset: pos, length: cut - pos })
+        pos = cut
+    }
+    out
+}
+
+pub fn blake3_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.hash.blake3(data))
+}

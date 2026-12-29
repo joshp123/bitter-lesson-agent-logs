@@ -1,0 +1,803 @@
+/// Reads 7z archives, like `bodgit/sevenzip`.
+namespace gitleaks
+
+struct SevenZip {
+    entries: Vec<SevenEntry>
+    groups: Vec<Group>
+    /// The group that was unpacked last, and why that didn't work.
+    open: Option<u64>
+    /// How many mistakes in it were told already.
+    past: u64
+    stream: Stream
+    broken: str
+}
+
+struct SevenEntry {
+    name: Vec<u8>
+    folder: bool
+    /// Whether it has no bytes. Otherwise they are `size` bytes at `at` in what a group unpacks to.
+    empty: bool
+    group: u64
+    at: u64
+    size: u64
+}
+
+/// Files that are packed together, and the steps to unpack them.
+priv struct Group {
+    coders: Vec<Coder>
+    /// Which input of all steps gets the output of which step.
+    pairs: Vec<(u64, u64)>
+    /// How much each step gives.
+    sizes: Vec<u64>
+    /// Which inputs come from the archive, and where those are.
+    packed: Vec<u64>
+    places: Vec<(u64, u64)>
+}
+
+priv struct Coder {
+    id: Vec<u8>
+    inputs: u64
+    outputs: u64
+    properties: Vec<u8>
+}
+
+priv const SIGNATURE: [u8; 6] = ['7', 'z', 0xbc, 0xaf, 0x27, 0x1c]
+priv const SIGNATURE_LIMIT: u64 = 1 << 20
+/// More of anything than this means that the archive is broken.
+priv const MOST_ITEMS: u64 = 1 << 28
+
+priv fn broken_seven() -> Broken { Broken { reason: "" } }
+
+/// Read what is in an archive. Nothing when it is broken.
+fn read_seven(text: [u8]) -> Option<SevenZip> {
+    let at: u64 = 0
+    while true {
+        at = std.bytes.find(text, at, text.len(), SIGNATURE)
+        if at >= std.num.min(text.len(), SIGNATURE_LIMIT) || text.len() - at < 32 { return .None }
+        if std.hash.crc32(text[at + 12..at + 32]) == std.bytes.load_u32_le(text, at + 8) { break }
+        if at == 0 { return .None }
+        at += 1
+    }
+    let start = at + 32
+    let left = text.len() - start
+    let (offset, size) = (std.bytes.load_u64_le(text, at + 12), std.bytes.load_u64_le(text, at + 20))
+    if offset > left || size > left - offset { return .None }
+    let end = start + offset
+    let head = text[end..end + size]
+    if head.is_empty() || std.hash.crc32(head) != std.bytes.load_u32_le(text, at + 28) { return .None }
+    try {
+        let c = Cursor { at: 1 }
+        if head[0] == 1 {
+            let z = c.header(head, start, end)?
+            if c.at != size { return .None }
+            return .Some(z)
+        }
+        if head[0] != 23 { return .None }
+        let s = c.streams(head, start, end)?
+        if c.at != size || s.groups.len() != 1 { return .None }
+        let inner = s.groups[0].unpack(text, 0)?
+        if inner.text.is_empty() || inner.text[0] != 1 { return .None }
+        c.at = 1
+        let z = c.header(inner.text, start, end)?
+        if s.sum != 0 && std.hash.crc32(inner.text[0..c.at]) != s.sum { return .None }
+        .Some(z)
+    } catch { Broken { .. } => .None }
+}
+
+/// Reads the numbers and lists that a header is made of.
+priv struct Cursor { at: u64 }
+
+/// How the packed bytes are split into groups and files.
+priv struct Streams {
+    groups: Vec<Group>
+    /// The sum of the first group.
+    sum: u32
+    /// How many files are in each group, and how large they are. Nothing when that wasn't told.
+    counts: Option<Vec<u64>>
+    sizes: Vec<u64>
+    sums: u64
+}
+
+priv fn Cursor.byte(mut c: Cursor, b: [u8]) -> u8 fails { Broken } {
+    if c.at >= b.len() { fail broken_seven() }
+    c.at += 1
+    b[c.at - 1]
+}
+
+priv fn Cursor.number(mut c: Cursor, b: [u8]) -> u64 fails { Broken } {
+    let first = c.byte(b)?.to_u64()
+    let more: u64 = 0
+    while more < 8 && first >> (7 - more) & 1 == 1 { more += 1 }
+    let v: u64 = if more < 7 { (first & (1 << (8 - more)) - 1) << (8 * more) } else { 0 }
+    for i in 0..more { v |= c.byte(b)?.to_u64() << (8 * i) }
+    v
+}
+
+priv fn Cursor.count(mut c: Cursor, b: [u8]) -> u64 fails { Broken } {
+    let n = c.number(b)?
+    if n > MOST_ITEMS { fail broken_seven() }
+    n
+}
+
+priv fn Cursor.bytes(mut c: Cursor, b: [u8], n: u64) -> Vec<u8> fails { Broken } {
+    // An empty read at the end is an error too.
+    if b.len() - c.at < n || c.at == b.len() { fail broken_seven() }
+    c.at += n
+    b[c.at - n..c.at].to_vec()
+}
+
+priv fn Cursor.flags(mut c: Cursor, b: [u8], n: u64) -> Vec<bool> fails { Broken } {
+    let out: Vec<bool> = []
+    let v: u8 = 0
+    for i in 0..n {
+        if i % 8 == 0 { v = c.byte(b)? }
+        out.push(v >> (7 - i % 8).to_u8() & 1 == 1)
+    }
+    out
+}
+
+/// Flags that are left out when all are set.
+priv fn Cursor.maybe_flags(mut c: Cursor, b: [u8], n: u64) -> Vec<bool> fails { Broken } {
+    if c.byte(b)? == 0 { return c.flags(b, n)? }
+    Vec.filled(n, true)
+}
+
+priv fn Cursor.word(mut c: Cursor, b: [u8]) -> u32 fails { Broken } {
+    if b.len() - c.at < 4 { fail broken_seven() }
+    c.at += 4
+    std.bytes.load_u32_le(b, c.at - 4)
+}
+
+/// Read some sums and return how many and the first.
+priv fn Cursor.sums(mut c: Cursor, b: [u8], n: u64) -> (u64, u32) fails { Broken } {
+    let first: u32 = 0
+    let there = c.maybe_flags(b, n)?
+    for i in 0..n {
+        if !there[i] { continue }
+        let sum = c.word(b)?
+        if i == 0 { first = sum }
+    }
+    (n, first)
+}
+
+priv fn Cursor.coder(mut c: Cursor, b: [u8]) -> Coder fails { Broken } {
+    let kind = c.byte(b)?
+    let id = c.bytes(b, (kind & 15).to_u64())?
+    let (inputs, outputs): (u64, u64) = (1, 1)
+    if kind & 16 != 0 {
+        inputs = c.count(b)?
+        outputs = c.count(b)?
+    }
+    let properties: Vec<u8> = []
+    if kind & 32 != 0 {
+        let n = c.count(b)?
+        properties = c.bytes(b, n)?
+    }
+    Coder { id, inputs, outputs, properties }
+}
+
+priv fn Cursor.group(mut c: Cursor, b: [u8]) -> Group fails { Broken } {
+    let g = Group { coders: [], pairs: [], sizes: [], packed: [], places: [] }
+    let (inputs, outputs): (u64, u64) = (0, 0)
+    for _ in 0..c.count(b)? {
+        let coder = c.coder(b)?
+        inputs += coder.inputs
+        outputs += coder.outputs
+        if inputs > 1000 || outputs > 1000 { fail broken_seven() }
+        g.coders.push(move coder)
+    }
+    if outputs == 0 || inputs < outputs - 1 { fail broken_seven() }
+    for _ in 1..outputs {
+        let input = c.number(b)?
+        g.pairs.push((input, c.number(b)?))
+    }
+    let n = inputs - (outputs - 1)
+    if n == 1 {
+        for i in 0..inputs { if g.source(i) is .None { g.packed.push(i) } }
+    } else { for _ in 0..n { g.packed.push(c.number(b)?) } }
+    for p in g.packed { if p >= inputs { fail broken_seven() } }
+    g
+}
+
+/// The step whose output goes into this input.
+priv fn Group.source(g: Group, input: u64) -> Option<u64> {
+    for (to, from) in g.pairs { if to == input { return .Some(from) } }
+    .None
+}
+
+priv fn Group.is_bound(g: Group, output: u64) -> bool {
+    for (_, from) in g.pairs { if from == output { return true } }
+    false
+}
+
+priv fn Group.size(g: Group) -> u64 {
+    let i = g.sizes.len()
+    while i > 0 {
+        i -= 1
+        if !g.is_bound(i) { return g.sizes[i] }
+    }
+    if g.sizes.is_empty() { 0 } else { g.sizes[g.sizes.len() - 1] }
+}
+
+/// Read where things are. `from` and `to` are where the packed bytes start and end in the archive.
+priv fn Cursor.streams(mut c: Cursor, b: [u8], from: u64, to: u64) -> Streams fails { Broken } {
+    let s = Streams { groups: [], sum: 0, counts: .None, sizes: [], sums: 0 }
+    let (position, packed): (u64, Vec<u64>) = (0, [])
+    let has_groups = false
+    let id = c.byte(b)?
+    if id == 6 {
+        position = c.number(b)?
+        let n = c.number(b)?
+        id = c.byte(b)?
+        if id == 9 {
+            for _ in 0..n { packed.push(c.number(b)?) }
+            id = c.byte(b)?
+        }
+        if id == 10 {
+            if n > MOST_ITEMS { fail broken_seven() }
+            let _ = c.sums(b, n)?
+            id = c.byte(b)?
+        }
+        if id != 0 { fail broken_seven() }
+        id = c.byte(b)?
+    }
+    if id == 7 {
+        has_groups = true
+        if c.byte(b)? != 11 { fail broken_seven() }
+        let n = c.count(b)?
+        if c.byte(b)? != 0 { fail broken_seven() }
+        for _ in 0..n { s.groups.push(c.group(b)?) }
+        if c.byte(b)? != 12 { fail broken_seven() }
+        for i in 0..n {
+            let outputs: u64 = 0
+            for coder in s.groups[i].coders { outputs += coder.outputs }
+            for _ in 0..outputs { s.groups[i].sizes.push(c.number(b)?) }
+        }
+        id = c.byte(b)?
+        if id == 10 {
+            s.sum = c.sums(b, n)?.1
+            id = c.byte(b)?
+        }
+        if id != 0 { fail broken_seven() }
+        id = c.byte(b)?
+    }
+    if id == 8 {
+        if !has_groups { fail broken_seven() }
+        id = c.byte(b)?
+        let counts: Vec<u64> = Vec.filled(s.groups.len(), 1u64)
+        if id == 13 {
+            for i in 0..counts.len() { counts[i] = c.count(b)? }
+            id = c.byte(b)?
+        }
+        let files: u64 = 0
+        for n in counts { files += n }
+        if files > MOST_ITEMS { fail broken_seven() }
+        if id == 9 {
+            for i in 0..counts.len() {
+                let total: u64 = 0
+                for _ in 1..std.num.max(counts[i], 1) {
+                    let size = c.number(b)?
+                    if size > 1 << 62 { fail broken_seven() }
+                    total += size
+                    s.sizes.push(size)
+                }
+                // The original writes the last one even for a group without files, and then crashes.
+                if s.sizes.len() == files { fail broken_seven() }
+                let whole = s.groups[i].size()
+                s.sizes.push(if whole >= total { whole - total } else { std.u64.MAX - (total - whole) + 1 })
+            }
+            id = c.byte(b)?
+        }
+        if id == 10 {
+            s.sums = c.sums(b, files)?.0
+            id = c.byte(b)?
+        }
+        if id != 0 { fail broken_seven() }
+        s.counts = .Some(move counts)
+        id = c.byte(b)?
+    }
+    if id != 0 { fail broken_seven() }
+
+    // Find the packed bytes of each group.
+    let next: u64 = 0
+    let at = from + std.num.min(position, to - from)
+    for i in 0..s.groups.len() {
+        for _ in 0..s.groups[i].packed.len() {
+            if next >= packed.len() { fail broken_seven() }
+            let end = at + std.num.min(packed[next], to - at)
+            s.groups[i].places.push((at, end))
+            at = end
+            next += 1
+        }
+    }
+    s
+}
+
+priv struct SevenFile {
+    name: Vec<u8>
+    attributes: u32
+    no_stream: bool
+    empty: bool
+}
+
+priv fn Cursor.header(mut c: Cursor, b: [u8], from: u64, to: u64) -> SevenZip fails { Broken } {
+    let s = Streams { groups: [], sum: 0, counts: .None, sizes: [], sums: 0 }
+    let id = c.byte(b)?
+    if id == 4 {
+        s = c.streams(b, from, to)?
+        id = c.byte(b)?
+    }
+    let files: Vec<SevenFile> = []
+    if id == 5 {
+        files = c.files(b)?
+        id = c.byte(b)?
+    }
+    if id != 0 { fail broken_seven() }
+
+    let entries: Vec<SevenEntry> = []
+    // The next file in a group, and in which group that is.
+    let (j, group, used, at): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    for f in move files {
+        let SevenFile { name, attributes, no_stream, empty } = move f
+        let folder = if attributes & 0xf000_0000 != 0 { attributes >> 28 == 4 } else { attributes & 16 != 0 }
+        if no_stream || empty {
+            entries.push(SevenEntry { name, folder, empty: true, group: 0, at: 0, size: 0 })
+            continue
+        }
+        let alone = true
+        if s.counts is .Some(counts) {
+            if j >= s.sums { fail broken_seven() }
+            while group + 1 < counts.len() && used >= counts[group] {
+                group += 1
+                used = 0
+                at = 0
+            }
+            if group < counts.len() { alone = counts[group] == 1 }
+        }
+        if group >= s.groups.len() || s.groups[group].coders.len() > s.groups[group].sizes.len() || s.groups[group].coders.is_empty() || (!alone && j >= s.sizes.len()) { fail broken_seven() }
+        let size = if alone { s.groups[group].sizes[s.groups[group].coders.len() - 1] } else { s.sizes[j] }
+        entries.push(SevenEntry { name, folder, empty: false, group, at, size })
+        if size > std.u64.MAX - at { fail broken_seven() }
+        at += size
+        used += 1
+        j += 1
+    }
+    let Streams { groups, .. } = move s
+    SevenZip { entries, groups, open: .None, past: 0, stream: Stream {}, broken: "" }
+}
+
+priv fn Cursor.files(mut c: Cursor, b: [u8]) -> Vec<SevenFile> fails { Broken } {
+    let n = c.count(b)?
+    let out: Vec<SevenFile> = []
+    for _ in 0..n { out.push(SevenFile { name: [], attributes: 0, no_stream: false, empty: false }) }
+    let without: u64 = 0
+    while true {
+        let kind = c.byte(b)?
+        if kind == 0 { return out }
+        let len = c.number(b)?
+        match kind {
+            14 => {
+                let flags = c.flags(b, n)?
+                for i in 0..n {
+                    out[i].no_stream = flags[i]
+                    if flags[i] { without += 1 }
+                }
+            },
+            15 => {
+                let flags = c.flags(b, without)?
+                let j: u64 = 0
+                for i in 0..n {
+                    if !out[i].no_stream { continue }
+                    if j >= flags.len() { fail broken_seven() }
+                    out[i].empty = flags[j]
+                    j += 1
+                }
+            },
+            17 => {
+                if c.byte(b)? != 0 || len == 0 { fail broken_seven() }
+                let end = c.at + std.num.min(len - 1, b.len() - c.at)
+                for i in 0..n {
+                    if c.at >= end { fail broken_seven() }
+                    out[i].name = c.name(b, end)
+                }
+                if c.at < end { fail broken_seven() }
+            },
+            18 | 19 | 20 => {
+                let flags = c.maybe_flags(b, n)?
+                if c.byte(b)? != 0 { fail broken_seven() }
+                for f in flags { if f { let _ = c.bytes(b, 8)? } }
+            },
+            21 => {
+                let flags = c.maybe_flags(b, n)?
+                if c.byte(b)? != 0 { fail broken_seven() }
+                for i in 0..n { if flags[i] { out[i].attributes = c.word(b)? } }
+            },
+            25 => {
+                if b.len() - c.at < len { fail broken_seven() }
+                c.at += len
+            },
+            _ => fail broken_seven(),
+        }
+    }
+    out
+}
+
+/// Read a name in UTF-16 up to the zero after it.
+priv fn Cursor.name(mut c: Cursor, b: [u8], end: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    while c.at < end {
+        if end - c.at < 2 {
+            c.at = end
+            push_rune(mut out, 0xfffd)
+            break
+        }
+        let v = std.bytes.load_u16_le(b, c.at).to_u32()
+        c.at += 2
+        if v == 0 { break }
+        if v >> 11 == 27 {
+            let next = if end - c.at >= 2 { std.bytes.load_u16_le(b, c.at).to_u32() } else { 0 }
+            if v < 0xdc00 && next >> 10 == 55 {
+                v = 0x1_0000 + ((v & 0x3ff) << 10 | next & 0x3ff)
+                c.at += 2
+            } else { v = 0xfffd }
+        }
+        push_rune(mut out, v)
+    }
+    out
+}
+
+// Unpacking.
+
+/// What is said when LZMA runs out of input that comes right from the archive.
+priv const OUT_OF_BYTES: str = "lzma: error multi byte reading: EOF"
+
+/// What Go says when a filter gives nothing but doesn't say that this is the end.
+priv const NO_PROGRESS: str = "multiple Read calls return no data or error"
+
+/// Unpack the group that a file is in, unless that was done last.
+fn SevenZip.load(mut z: SevenZip, text: [u8], group: u64, mut flow: Flow) {
+    if z.open is .Some(g) && g == group { return }
+    z.open = .Some(group)
+    z.past = 0
+    z.unpack(text, group)
+    flow = std.mem.replace(mut z.stream.flow, Flow {})
+    flow.hold = z.stream.end.hold
+}
+
+/// Go on after `past` mistakes. Only LZMA and bzip2 can do that; the others say the same again.
+fn SevenZip.retry(mut z: SevenZip, text: [u8], group: u64, past: u64, mut flow: Flow) {
+    if past == z.past { return }
+    z.past = past
+    for c in z.groups[group].coders {
+        if c.id != b"\x03\x01\x01" && c.id != b"\x04\x02\x02" { continue }
+        z.unpack(text, group)
+        flow.gaps = std.mem.replace(mut z.stream.flow.gaps, [])
+        flow.jumps = std.mem.replace(mut z.stream.flow.jumps, [])
+        return
+    }
+}
+
+/// Unpack all of a group that is nothing but LZMA, with the places of its mistakes.
+fn SevenZip.unpack_shaky(z: SevenZip, text: [u8], group: u64) -> Option<Stream> {
+    let g = z.groups[group]
+    if g.coders.len() != 1 || g.places.len() != 1 || g.coders[0].id != b"\x03\x01\x01" || g.coders[0].properties.len() != 5 { return .None }
+    let p = g.coders[0].properties
+    let (from, to) = g.places[0]
+    try { .Some(unlzma(text[from..to], 0, p[0], std.bytes.load_u32_le(p, 1).to_u64(), g.sizes[0], OUT_OF_BYTES, 0, true, true)?) } catch { Broken { .. } => .None }
+}
+
+/// How a mistake in a group is told about when a file in it is read.
+fn seven_fault(why: str) -> str { if why == OUT_OF_BYTES { why.clone() } else { "sevenzip: read error: lzma: error reading: $why" } }
+
+priv fn SevenZip.unpack(mut z: SevenZip, text: [u8], group: u64) {
+    z.broken = ""
+    z.stream = try { z.groups[group].unpack(text, z.past)? } catch { Broken { reason } => {
+        z.broken = reason
+        Stream {}
+    } }
+}
+
+/// Where a file is in the unpacked group and how reading it ends, or why it can't be opened.
+fn SevenZip.find(z: SevenZip, i: u64, mut flow: Flow) -> (u64, u64, End) fails { Broken } {
+    let e = z.entries[i]
+    if !z.broken.is_empty() { fail Broken { reason: "sevenzip: read error: ${z.broken}" } }
+    let s = z.stream
+    let there = std.num.min(std.num.min(s.text.len(), s.end.sure), s.end.most)
+    if e.at > there { fail Broken { reason: "sevenzip: read error: sevenzip: error seeking: ${if s.end.fault.is_empty() { "EOF" } else { s.end.fault }}" } }
+    let len = s.text.len()
+    let end = End { hold: s.end.hold }
+    if end.hold != .None {
+        // What is in between is read as well.
+        flow.len = len
+        flow.go_to(e.at, SKIP_SIZE)
+    }
+    if e.size <= there - e.at {
+        let to = e.at + e.size
+        end.late = to == len && s.end.late && s.end.fault.is_empty()
+        return (e.at, to, end)
+    }
+    if !s.end.fault.is_empty() {
+        end.fault = if s.end.fault == OUT_OF_BYTES { s.end.fault.clone() } else { "sevenzip: read error: ${s.end.fault}" }
+        if s.end.sure < std.u64.MAX { end.sure = s.end.sure - e.at }
+        if s.end.most < std.u64.MAX { end.most = s.end.most - e.at }
+    }
+    if s.end.fault.is_empty() { end.again = s.end.again.clone() }
+    end.late = s.end.late
+    (e.at, len, end)
+}
+
+/// An input of a step: from the archive, or the output of another step.
+@derive(Copy)
+priv enum Source { Archive { from: u64, to: u64 }, Step { i: u64 } }
+
+priv fn Group.unpack(g: Group, text: [u8], past: u64) -> Stream fails { Broken } {
+    let sources: Vec<Option<Source>> = []
+    for c in g.coders { for _ in 0..c.inputs { sources.push(.None) } }
+    for i in 0..g.packed.len() {
+        let (from, to) = g.places[i]
+        sources[g.packed[i]] = .Some(.Archive { from, to })
+    }
+    let outs: Vec<Stream> = []
+    let input: u64 = 0
+    for i in 0..g.coders.len() {
+        let c = g.coders[i]
+        if c.outputs != 1 { fail Broken { reason: "more than one output stream" } }
+        let own: Vec<Source> = []
+        for j in input..input + c.inputs {
+            if sources[j] is .Some(s) {
+                own.push(s)
+                continue
+            }
+            match g.source(j) {
+                .Some(from) => if from < i { own.push(.Step { i: from }) } else { fail Broken { reason: "cannot find bound stream" } },
+                .None => fail Broken { reason: "cannot find bound stream" },
+            }
+        }
+        input += c.inputs
+        let s = c.unpack(text, own, outs, g.sizes[i], past, g.is_filtered(i))?
+        // Nothing is read after the size that was told.
+        let size = g.sizes[i]
+        if size <= std.num.min(std.num.min(s.text.len(), s.end.sure), s.end.most) {
+            s.end = End { late: s.end.late && s.end.fault.is_empty() && size == s.text.len(), gaps: std.mem.replace(mut s.end.gaps, []), hold: s.end.hold }
+            s.text.truncate(size)
+        }
+        outs.push(move s)
+    }
+    let last: Option<u64> = .None
+    for i in 0..outs.len() {
+        if g.is_bound(i) { continue }
+        if last is .Some(_) { fail Broken { reason: "expecting one unbound output stream" } }
+        last = .Some(i)
+    }
+    let .Some(i) = last else { fail Broken { reason: "expecting one unbound output stream" } }
+    outs.swap_remove(i) catch { _ => fail Broken { reason: "expecting one unbound output stream" } }
+}
+
+/// Whether the output of this step goes to a filter for machine code.
+priv fn Group.is_filtered(g: Group, i: u64) -> bool {
+    let input: u64 = 0
+    for c in g.coders {
+        for j in input..input + c.inputs {
+            if g.source(j) is .Some(from) && from == i && c.inputs == 1 && c.id.len() == 4 && c.id[0..2] == b"\x03\x03" { return true }
+        }
+        input += c.inputs
+    }
+    false
+}
+
+priv fn need_one(n: u64, name: str) fails { Broken } { if n != 1 { fail Broken { reason: "$name: need exactly one reader" } } }
+
+/// Name the step in what went wrong.
+priv fn Stream.blame(mut s: Stream, name: str) {
+    if s.end.fault.is_empty() { return }
+    s.end.fault = "$name: error reading: ${s.end.fault}"
+    if !s.end.again.is_empty() { s.end.again = "$name: error reading: ${s.end.again}" }
+}
+
+/// Drop what is never handed out. A read that needs more than that runs into the fault.
+priv fn Stream.keep_sure(mut s: Stream) {
+    if s.end.sure < s.text.len() { s.text.truncate(s.end.sure) }
+    s.end.sure = std.u64.MAX
+}
+
+priv fn Coder.unpack(c: Coder, text: [u8], sources: [Source], outs: [Stream], size: u64, past: u64, filtered: bool) -> Stream fails { Broken } {
+    // The bytes of the number after a one.
+    let id: u64 = 1
+    for b in c.id[0..std.num.min(c.id.len(), 7)] { id = id << 8 | b.to_u64() }
+    if id == 0x1_0303_011b { return unpack_bcj2(text, sources, outs)? }
+    let name = match id {
+        0x100 => "copy", 0x103 => "delta", 0x121 => "lzma2", 0x103_0101 => "lzma",
+        0x1_0303_0103 | 0x1_0303_0205 | 0x1_0303_0501 | 0x1_0303_0805 => "bra",
+        0x104_0108 => "deflate", 0x104_0202 => "bzip2", 0x1_04f7_1101 => "zstd", 0x1_04f7_1102 => "brotli", 0x1_04f7_1104 => "lz4",
+        0x1_06f1_0701 => "aes7z",
+        _ => fail Broken { reason: "sevenzip: unsupported compression algorithm" },
+    }
+    need_one(sources.len(), name)?
+    let (input, direct) = view_source(text, sources[0], outs)
+    let before = match sources[0] { .Archive { .. } => End {}, .Step { i } => outs[i].end.clone() }
+    let input = input[0..std.num.min(input.len(), std.num.min(before.sure, before.most))]
+    let fault = before.fault.clone()
+    match name {
+        "lzma" => {
+            if c.properties.len() != 5 { fail Broken { reason: "lzma: error creating reader: lzma: unexpected EOF" } }
+            let ended = if direct { OUT_OF_BYTES } else { cut_short(fault) }
+            let reach = std.bytes.load_u32_le(c.properties, 1).to_u64()
+            let s = unlzma(input, 0, c.properties[0], reach, size, ended, past, false) catch { Broken { reason } => fail Broken { reason: "lzma: error creating reader: $reason" } }
+            if filtered && s.end.fault == OUT_OF_BYTES { s = unlzma(input, 0, c.properties[0], reach, size, ended, past, true)? }
+            if s.end.fault != OUT_OF_BYTES { s.blame(name) }
+            s.keep_sure()
+            return s
+        },
+        "lzma2" => {
+            if c.properties.len() != 1 { fail Broken { reason: "lzma2: not enough properties" } }
+            let p = c.properties[0].to_u64()
+            if p >= 40 { fail Broken { reason: "lzma2: error verifying config: lzma: dictionary capacity is out of range" } }
+            let s = unlzma2(input, (2 | p & 1) << (p / 2 + 11), fault)
+            s.blame(name)
+            s.keep_sure()
+            return s
+        },
+        "deflate" => {
+            let s = Stream {}
+            let at: u64 = 0
+            inflate(input, mut at, fault, mut s)
+            s.blame(name)
+            return s
+        },
+        "bzip2" => {
+            let s = bunzip2(input, fault)
+            if !s.end.fault.is_empty() { s = bunzip2_like_go(input, fault, past) }
+            s.blame(name)
+            return s
+        },
+        "zstd" => {
+            let s = unzstd(input, fault)
+            s.blame(name)
+            return s
+        },
+        "lz4" => {
+            let s = unlz4(input, fault)
+            s.blame(name)
+            return s
+        },
+        "brotli" => {
+            // 7-Zip puts a frame before it.
+            if input.len() < 16 { fail Broken { reason: if input.is_empty() { "EOF" } else { "brotli: error reading frame: unexpected EOF" } } }
+            let framed = std.bytes.load_u32_le(input, 0) == 0x184d_2a50 && std.bytes.load_u32_le(input, 4) == 8 && input[12..14] == b"BR"
+            let from: u64 = if framed { 16 } else { 0 }
+            let s = unbrotli(input[from..input.len()], read_ends(Flow {}, [if framed { 4080u64 } else { 16u64 }], 0, input.len() - from, .None, BROTLI_INPUT), fault)
+            s.blame(name)
+            return s
+        },
+        "aes7z" => return c.decrypt(input, fault)?,
+        _ => {},
+    }
+    let s = Stream { text: input.to_vec(), cuts: if direct { [] } else { before_cuts(sources[0], outs) }, end: before }
+    // A step that gives what it gets keeps the way the one before it reads.
+    match sources[0] { .Archive { .. } => { s.end.hold = .Buffer }, .Step { i } => { s.flow = outs[i].flow.clone() } }
+    let hold = s.end.hold
+    match name {
+        "copy" => {},
+        "delta" => {
+            if c.properties.len() != 1 { fail Broken { reason: "delta: not enough properties" } }
+            undelta(mut s.text, 0, c.properties[0].to_u64() + 1)
+            if s.end.fault.is_empty() { s.end = End { again: NO_PROGRESS } }
+            s.end.hold = hold
+            s.blame(name)
+        },
+        _ => {
+            let f: Filter = match id { 0x1_0303_0103 => .X86, 0x1_0303_0205 => .PowerPc, 0x1_0303_0501 => .Arm, _ => .Sparc }
+            s.cuts = []
+            s.flow = Flow {}
+            s.flow.gaps = std.mem.replace(mut s.end.gaps, [])
+            if f == .X86 {
+                let len = s.text.len()
+                let _ = unfilter_x86(mut s.text, 0, len, 0, mut s.flow.jumps)
+            } else { let _ = unfilter(f, mut s.text, 0, s.text.len(), 0) }
+            // It wants all of a read before it gives any of it.
+            s.end = if fault.is_empty() { End { again: NO_PROGRESS } } else { End { fault: "bra: error buffering: $fault", most: if s.text.is_empty() { 0 } else { s.text.len() - 1 } } }
+            s.end.hold = if f == .X86 { .Bytes } else { .Words }
+        },
+    }
+    s
+}
+
+priv fn view_source(text: [u8], source: Source, outs: [Stream]) -> ([u8], bool) { match source { .Archive { from, to } => (text[from..to], true), .Step { i } => (outs[i].text.view_of(), false) } }
+
+priv fn before_cuts(source: Source, outs: [Stream]) -> Vec<u64> { match source { .Archive { .. } => [], .Step { i } => outs[i].cuts.clone() } }
+
+/// Put the targets of jumps, which are packed on their own, back where they belong.
+@overflow(wrap)
+priv fn unpack_bcj2(text: [u8], sources: [Source], outs: [Stream]) -> Stream fails { Broken } {
+    if sources.len() != 4 { fail Broken { reason: "bcj2: need exactly four readers" } }
+    for source in sources { if source is .Step { i } && !outs[i].end.fault.is_empty() { fail Broken { reason: "bcj2: error reading byte: ${outs[i].end.fault}" } } }
+    let (input, _) = view_source(text, sources[0], outs)
+    let (calls, _) = view_source(text, sources[1], outs)
+    let (jumps, _) = view_source(text, sources[2], outs)
+    let (range, _) = view_source(text, sources[3], outs)
+    if range.len() < 5 { fail Broken { reason: if range.is_empty() { "EOF" } else { "bcj2: error reading initial state: unexpected EOF" } } }
+    let s = Stream { text: Vec.with_capacity(input.len()), end: End { hold: .Jumps } }
+    let code = range[0].to_u64() << 32 | std.bytes.load_u32_be(range, 1).to_u64()
+    let width: u64 = 0xffff_ffff
+    let (at, call, jump): (u64, u64, u64) = (5, 0, 0)
+    let odds: Vec<u64> = Vec.filled(258, 1024u64)
+    let written: u32 = 0
+    let last: u8 = 0
+    for b in input {
+        s.text.push(b)
+        written += 1
+        if b & 0xfe != 0xe8 && !(last == 15 && b & 0xf0 == 0x80) {
+            last = b
+            continue
+        }
+        let i: u64 = if b == 0xe8 { last.to_u64() } else if b == 0xe9 { 256 } else { 257 }
+        let bound = (width >> 11) * odds[i]
+        let hit = code >= bound
+        if hit {
+            width -= bound
+            code -= bound
+            odds[i] -= odds[i] >> 5
+        } else {
+            width = bound
+            odds[i] += 2048 - odds[i] >> 5
+        }
+        if width < 1 << 24 {
+            code = code << 8 | (if at < range.len() { range[at].to_u64() } else { 0 })
+            at += 1
+            width <<= 8
+        }
+        last = b
+        let whole: u64 = 0
+        if hit {
+            let from = if b == 0xe8 { calls } else { jumps }
+            let place = if b == 0xe8 { call } else { jump }
+            if from.len() - place >= 4 {
+                let v = std.bytes.load_u32_be(from, place) - (written + 4)
+                for k in 0u32..4u32 { s.text.push((v >> (8 * k) & 255).to_u8()) }
+                last = (v >> 24).to_u8()
+                whole = 1
+                written += 4
+                if b == 0xe8 { call += 4 } else { jump += 4 }
+            } else if from.len() > place {
+                s.end = End { fault: "bcj2: error reading uint32: unexpected EOF", most: s.text.len() - 1, hold: .Jumps }
+                break
+            }
+        }
+        s.flow.jumps.push(2 * s.text.len() + whole)
+    }
+    s
+}
+
+/// Decrypt with an empty password, which is all that gitleaks tries.
+priv fn Coder.decrypt(c: Coder, input: [u8], fault: str) -> Stream fails { Broken } {
+    let p = c.properties
+    if p.len() < 2 { fail Broken { reason: "aes7z: not enough properties" } }
+    if p[0] & 0xc0 == 0 { fail Broken { reason: "aes7z: unsupported compression method" } }
+    let salt = (p[0] >> 7 & 1).to_u64() + (p[1] >> 4).to_u64()
+    let start = (p[0] >> 6 & 1).to_u64() + (p[1] & 15).to_u64()
+    let cycles = (p[0] & 63).to_u64()
+    if p.len() != 2 + salt + start { fail Broken { reason: "aes7z: not enough properties" } }
+    if cycles > 30 && cycles != 63 { fail Broken { reason: "aes7z: too many cycles" } }
+    let key: [u8; 32] = [0; 32]
+    if cycles == 63 { for i in 0..std.num.min(salt, 32) { key[i] = p[2 + i] } } else {
+        let h = std.crypto.Sha256.new()
+        let block: Vec<u8> = []
+        for i in 0u64..1 << cycles {
+            block.push_bytes(p[2..2 + salt])
+            for k in 0u64..8u64 { block.push((i >> (8 * k) & 255).to_u8()) }
+            if block.len() >= 32_768 {
+                h.update(block)
+                block.clear()
+            }
+        }
+        h.update(block)
+        key = h.finish()
+    }
+    let first: [u8; 16] = [0; 16]
+    for i in 0..std.num.min(start, 16) { first[i] = p[2 + salt + i] }
+    let s = Stream {}
+    let whole = input.len() / 16 * 16
+    decrypt_blocks(key, first, input[0..whole], mut s.text)
+    if !fault.is_empty() || whole < input.len() { s.end = End { fault: "aes7z: error reading block: ${cut_short(fault)}", most: if whole == 0 { 0 } else { whole - 1 } } }
+    s
+}

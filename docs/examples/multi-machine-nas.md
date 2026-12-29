@@ -1,5 +1,8 @@
 # Several machines
 
+> [!NOTE]
+> This example documents the stable **v0.1 Go shipper and projector (`main`)**. For the composable Blood `v0.0.25` archive primitives on `blood-primitives`, see [DESIGN.md](../../DESIGN.md) and [docs/blood-primitives.md](../blood-primitives.md).
+
 Each machine ships its raw logs to one place. One Linux host turns them into text, and agents on every machine search that host over ssh. The raw logs can live on the Linux host's own disk or on a NAS share it mounts; this example uses a NAS.
 
 ```text

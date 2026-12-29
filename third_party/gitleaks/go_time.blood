@@ -1,0 +1,808 @@
+/// Go's `time`, as far as templates reach it: zones, layouts, parsing and durations.
+namespace gitleaks
+
+@derive(Copy)
+struct GoTime {
+    /// Seconds since 1970 in UTC.
+    secs: i64
+    nanos: i64
+    /// Its place in `GoHeap.zones`.
+    zone: u64
+    /// Nanoseconds since the start of the program, for times that come from `now`.
+    steady: Option<i64>
+}
+
+/// Go's `time.Time{}`.
+const NO_TIME: GoTime = GoTime { secs: -62_135_596_800, nanos: 0, zone: 0, steady: .None }
+
+struct GoZone {
+    name: str
+    /// Nothing for a zone that is always `fixed` seconds east of UTC.
+    rules: Option<time.TimeZone>
+    fixed: i64
+    /// Every abbreviation with its offset.
+    kinds: Vec<(str, i64)>
+}
+
+/// The places of the zones that are always there.
+const UTC_ZONE: u64 = 0
+const LOCAL_ZONE: u64 = 1
+
+priv const SECOND: i64 = 1_000_000_000
+/// What turns seconds since 1970 into seconds since the first of March of the year Go counts from.
+priv const TO_ABSOLUTE: u64 = 9_223_372_028_741_760_000
+priv const FIRST_YEAR: i64 = -292_277_022_400
+
+const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+const DAYS: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+/// How `Time.String` writes a time.
+priv const PLAIN_LAYOUT: str = "2006-01-02 15:04:05.999999999 -0700 MST"
+const JSON_LAYOUT: str = "2006-01-02T15:04:05.999999999Z07:00"
+
+fn utc_zone() -> GoZone { GoZone { name: "UTC", rules: .None, fixed: 0, kinds: [("UTC", 0)] } }
+
+/// The zone of this machine.
+fn local_zone(tz: Option<str>) -> GoZone needs { std.os.Libc } {
+    let found: Option<GoZone> = match tz {
+        .None => zone_from_file("Local", "/etc/localtime"),
+        .Some(name) => {
+            let wanted = if name.starts_with(":") { name[1..].clone() } else { name.clone() }
+            if wanted.starts_with("/") {
+                zone_from_file(if wanted == "/etc/localtime" { "Local" } else { wanted }, wanted)
+            } else if wanted.is_empty() || wanted == "UTC" { .None } else { system_zone("Local", wanted) }
+        },
+    }
+    found ?? utc_zone()
+}
+
+priv fn system_zone(shown: str, name: str) -> Option<GoZone> needs { std.os.Libc } {
+    for dir in ["/usr/share/zoneinfo/", "/usr/share/lib/zoneinfo/", "/usr/lib/locale/TZ/", "/etc/zoneinfo/"] {
+        if zone_from_file(shown, "$dir$name") is .Some(zone) { return .Some(zone) }
+    }
+    .None
+}
+
+priv fn zone_from_file(name: str, path: str) -> Option<GoZone> needs { std.os.Libc } {
+    let .Ok(bytes) = try read_file(std.bytes.of_str(path)) else { return .None }
+    let .Ok(rules) = try time.TimeZone.parse(bytes) else { return .None }
+    .Some(GoZone { name: name.clone(), rules: .Some(move rules), fixed: 0, kinds: zone_kinds(bytes) })
+}
+
+/// The abbreviations in a zone file that was already checked.
+priv fn zone_kinds(bytes: [u8]) -> Vec<(str, i64)> {
+    let at: u64 = 0
+    let wide: u64 = 4
+    if bytes[4] >= '2' {
+        let n = [std.bytes.load_u32_be(bytes, 20 + 4 * i).to_u64() for i in 0..6u64]
+        at = 44 + n[3] * 5 + n[4] * 6 + n[5] + n[2] * 8 + n[1] + n[0]
+        wide = 8
+    }
+    let (count, kinds, letters) = (std.bytes.load_u32_be(bytes, at + 32).to_u64(), std.bytes.load_u32_be(bytes, at + 36).to_u64(), std.bytes.load_u32_be(bytes, at + 40).to_u64())
+    let first = at + 44 + count * (wide + 1)
+    let names = first + kinds * 6
+    let out: Vec<(str, i64)> = []
+    for i in 0..kinds {
+        let from = names + bytes[first + 6 * i + 5].to_u64()
+        let to = from
+        while to < names + letters && bytes[to] != 0 { to += 1 }
+        let raw = std.bytes.load_u32_be(bytes, first + 6 * i).to_i64()
+        out.push((goregexp.lossy(bytes[from..to]), if raw >= 0x8000_0000 { raw - 0x1_0000_0000 } else { raw }))
+    }
+    out
+}
+
+/// Go's `time.LoadLocation`. A name that isn't known gives UTC, like Sprig does.
+fn GoHeap.load_zone(mut h: GoHeap, name: str) -> u64 needs { std.os.Libc } {
+    if name == "Local" { return LOCAL_ZONE }
+    if name.is_empty() || name == "UTC" || name.contains("..") || name.starts_with("/") || name.starts_with("\\") { return UTC_ZONE }
+    let .Some(zone) = system_zone(name, name) else { return UTC_ZONE }
+    h.zones.push(move zone)
+    h.zones.len() - 1
+}
+
+fn GoHeap.fixed_zone(mut h: GoHeap, name: str, offset: i64) -> u64 {
+    h.zones.push(GoZone { name: name.clone(), rules: .None, fixed: offset, kinds: [(name.clone(), offset)] })
+    h.zones.len() - 1
+}
+
+fn GoHeap.same_zone(h: GoHeap, a: u64, b: u64) -> bool {
+    a == b || (a > LOCAL_ZONE && b > LOCAL_ZONE && h.zones[a].name == h.zones[b].name && h.zones[a].fixed == h.zones[b].fixed && h.zones[a].rules.is_some() == h.zones[b].rules.is_some())
+}
+
+/// The abbreviation and offset of a zone at a time, and whether it is summer time.
+priv fn GoHeap.zone_at(h: GoHeap, zone: u64, secs: i64) -> (str, i64, bool) {
+    match h.zones[zone].rules {
+        .Some(rules) => {
+            let info = rules.offset_at(secs)
+            (info.abbrev.clone(), info.offset_secs.to_i64(), info.is_dst)
+        },
+        .None => (h.zones[zone].name.clone(), h.zones[zone].fixed, false),
+    }
+}
+
+/// A time taken apart in its own zone.
+struct Civil { year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64, nanos: i64, week_day: u64, year_day: i64, offset: i64, zone: str, summer: bool }
+
+@overflow(wrap)
+fn GoHeap.civil(h: GoHeap, t: GoTime) -> Civil {
+    let (zone, offset, summer) = h.zone_at(t.zone, t.secs)
+    let absolute = t.secs.to_u64() + offset.to_u64() + TO_ABSOLUTE
+    let days = absolute / 86_400
+    let rest = (absolute % 86_400).to_i64()
+    let (year, month, day) = civil_from_days(days)
+    let year_day = day
+    for m in 1..month { year_day += days_in_month(m, year) }
+    Civil { year, month, day, hour: rest / 3600, minute: rest / 60 % 60, second: rest % 60, nanos: t.nanos, week_day: (days + 3) % 7, year_day, offset, zone, summer }
+}
+
+priv fn civil_from_days(days: u64) -> (i64, i64, i64) {
+    let (era, d) = (days / 146_097, days % 146_097)
+    let y = (d - d / 1460 + d / 36_524 - d / 146_096) / 365
+    let left = d - (365 * y + y / 4 - y / 100)
+    let m = (5 * left + 2) / 153
+    let day = left - (153 * m + 2) / 5 + 1
+    let month = if m < 10 { m + 3 } else { m - 9 }
+    (FIRST_YEAR + (era * 400 + y).to_i64() + (if month <= 2 { 1 } else { 0 }), month.to_i64(), day.to_i64())
+}
+
+priv fn is_leap_year(year: i64) -> bool { year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) }
+
+fn days_in_month(month: i64, year: i64) -> i64 { if month == 2 { if is_leap_year(year) { 29 } else { 28 } } else { 30 + ((month + (month >> 3)) & 1) } }
+
+/// Go's `time.Date`: parts that are too big or too small move the others.
+@overflow(wrap)
+fn GoHeap.make_time(h: GoHeap, given_year: i64, given_month: i64, day: i64, hour: i64, minute: i64, second: i64, nanos: i64, zone: u64) -> GoTime {
+    let year = given_year + std.i64.div_floor(given_month - 1, 12)
+    let month = std.i64.rem_floor(given_month - 1, 12)
+    // Counted from March, so that the short month comes last.
+    let y = if month < 2 { year - 1 } else { year }
+    let m = if month < 2 { month + 10 } else { month - 2 }
+    let era = std.i64.div_floor(y, 400)
+    let part = y - era * 400
+    let days = era * 146_097 + part * 365 + part / 4 - part / 100 + (153 * m + 2) / 5 + day - 1 - 719_468
+    let secs = days * 86_400 + hour * 3600 + minute * 60 + second + std.i64.div_floor(nanos, SECOND)
+    let (_, first, _) = h.zone_at(zone, secs)
+    if first != 0 {
+        let (_, offset, _) = h.zone_at(zone, secs - first)
+        secs -= offset
+    }
+    GoTime { secs, nanos: std.i64.rem_floor(nanos, SECOND), zone, steady: .None }
+}
+
+@overflow(wrap)
+fn GoTime.add(t: GoTime, span: i64) -> GoTime {
+    let nanos = t.nanos + span % SECOND
+    let secs = t.secs + span / SECOND
+    if nanos >= SECOND {
+        secs += 1
+        nanos -= SECOND
+    } else if nanos < 0 {
+        secs -= 1
+        nanos += SECOND
+    }
+    let steady: Option<i64> = if t.steady is .Some(n) { .Some(n + span) } else { .None }
+    GoTime { secs, nanos, zone: t.zone, steady }
+}
+
+fn GoTime.is_before(t: GoTime, u: GoTime) -> bool {
+    if t.steady is .Some(a) { if u.steady is .Some(b) { return a < b } }
+    t.secs < u.secs || (t.secs == u.secs && t.nanos < u.nanos)
+}
+
+/// The nanoseconds from `u` to `t`, or the most that fit.
+@overflow(wrap)
+fn GoTime.since(t: GoTime, u: GoTime) -> i64 {
+    if t.steady is .Some(a) { if u.steady is .Some(b) { return a - b } }
+    let span = (t.secs - u.secs) * SECOND + (t.nanos - u.nanos)
+    let back = u.add(span)
+    if back.secs == t.secs && back.nanos == t.nanos { return span }
+    if t.secs < u.secs || (t.secs == u.secs && t.nanos < u.nanos) { std.i64.MIN } else { std.i64.MAX }
+}
+
+/// What is left of a time after whole steps of `step`, counted from the year 1.
+@overflow(wrap)
+fn GoTime.past(t: GoTime, step: i64) -> i64 {
+    let m = step.to_u64()
+    let secs = std.i64.rem_floor(t.secs + 62_135_596_800, step).to_u64()
+    // The seconds times 1,000,000,000, bit by bit, as the product doesn't fit.
+    let rest: u64 = 0
+    for i in 0..30i64 {
+        rest = (rest + rest) % m
+        if (SECOND >> (29 - i)) & 1 == 1 { rest = (rest + secs) % m }
+    }
+    ((rest + t.nanos.to_u64() % m) % m).to_i64()
+}
+
+@overflow(wrap)
+fn round_span(d: i64, step: i64) -> i64 {
+    if step <= 0 { return d }
+    let rest = d % step
+    if d < 0 {
+        rest = 0 - rest
+        if rest.to_u64() + rest.to_u64() < step.to_u64() { return d + rest }
+        let down = d - step + rest
+        return if down < d { down } else { std.i64.MIN }
+    }
+    if rest.to_u64() + rest.to_u64() < step.to_u64() { return d - rest }
+    let up = d + step - rest
+    if up > d { up } else { std.i64.MAX }
+}
+
+/// Go's `Duration.String`.
+fn shown_span(d: i64) -> str {
+    let n = d.unsigned_abs()
+    let sign = if d < 0 { "-" } else { "" }
+    if n == 0 { return "0s" }
+    if n < 1000 { return "$sign${n}ns" }
+    if n < 1_000_000 { return "$sign${with_fraction(n, 1000, 3)}µs" }
+    if n < 1_000_000_000 { return "$sign${with_fraction(n, 1_000_000, 6)}ms" }
+    let secs = n / 1_000_000_000
+    let last = with_fraction(n % 60_000_000_000, 1_000_000_000, 9)
+    if secs < 60 { "$sign${last}s" } else if secs < 3600 { "$sign${secs / 60}m${last}s" } else { "$sign${secs / 3600}h${secs / 60 % 60}m${last}s" }
+}
+
+priv fn with_fraction(n: u64, unit: u64, digits: u64) -> str {
+    let rest = n % unit
+    if rest == 0 { return "${n / unit}" }
+    let text = std.bytes.of_str("$rest")
+    let out: Vec<u8> = Vec.filled(digits - text.len(), '0')
+    out.push_bytes(text)
+    while out[out.len() - 1] == '0' { out.truncate(out.len() - 1) }
+    "${n / unit}.${std.text.from_utf8_lossy(out)}"
+}
+
+/// Go's `time.ParseDuration`.
+@overflow(wrap)
+fn parse_span(text: [u8]) -> i64 fails { BadTemplate } {
+    let bad = "time: invalid duration ${time_quote(text)}"
+    let at: u64 = 0
+    let negative = !text.is_empty() && text[0] == '-'
+    if !text.is_empty() && (text[0] == '-' || text[0] == '+') { at = 1 }
+    let n = text.len()
+    if n == at + 1 && text[at] == '0' { return 0 }
+    if n == at { fail BadTemplate { message: bad } }
+    let limit = 1u64 << 63
+    let total: u64 = 0
+    while at < n {
+        let start = at
+        let whole: u64 = 0
+        while at < n && text[at] >= '0' && text[at] <= '9' {
+            if whole > limit / 10 { fail BadTemplate { message: bad.clone() } }
+            whole = whole * 10 + (text[at] - '0').to_u64()
+            if whole > limit { fail BadTemplate { message: bad.clone() } }
+            at += 1
+        }
+        let digits = at - start
+        let part: u64 = 0
+        let scale: f64 = 1.0
+        if at < n && text[at] == '.' {
+            at += 1
+            let over = false
+            while at < n && text[at] >= '0' && text[at] <= '9' {
+                if !over {
+                    let more = part * 10 + (text[at] - '0').to_u64()
+                    if part > (limit - 1) / 10 || more > limit { over = true } else {
+                        part = more
+                        scale = scale * 10.0
+                    }
+                }
+                digits += 1
+                at += 1
+            }
+        }
+        if digits == 0 { fail BadTemplate { message: bad.clone() } }
+        let from = at
+        while at < n && text[at] != '.' && !(text[at] >= '0' && text[at] <= '9') { at += 1 }
+        if from == at { fail BadTemplate { message: "time: missing unit in duration ${time_quote(text)}" } }
+        let name = goregexp.lossy(text[from..at])
+        let unit: u64 = match name { "ns" => 1, "us" | "µs" | "μs" => 1000, "ms" => 1_000_000, "s" => 1_000_000_000, "m" => 60_000_000_000, "h" => 3_600_000_000_000, _ => 0 }
+        if unit == 0 { fail BadTemplate { message: "time: unknown unit ${time_quote(text[from..at])} in duration ${time_quote(text)}" } }
+        if whole > limit / unit { fail BadTemplate { message: bad.clone() } }
+        whole = whole * unit
+        if part > 0 {
+            whole += (part.to_f64() * (unit.to_f64() / scale)).to_u64()
+            if whole > limit { fail BadTemplate { message: bad.clone() } }
+        }
+        total += whole
+        if total > limit { fail BadTemplate { message: bad.clone() } }
+    }
+    if negative { return (0u64 - total).to_i64() }
+    if total == limit { fail BadTemplate { message: bad } }
+    total.to_i64()
+}
+
+/// Text between quotes, with every byte that isn't plain ASCII as `\xNN`.
+fn time_quote(text: [u8]) -> str {
+    let hex = std.bytes.of_str("0123456789abcdef")
+    let out = b"\"".to_vec()
+    for b in text {
+        if b >= 128 || b < 32 {
+            out.push_bytes(b"\\x")
+            out.push(hex[(b >> 4).to_u64()])
+            out.push(hex[(b & 15).to_u64()])
+        } else {
+            if b == '"' || b == '\\' { out.push('\\') }
+            out.push(b)
+        }
+    }
+    out.push('"')
+    std.text.from_utf8_lossy(out)
+}
+
+/// One thing that a layout asks for.
+@derive(Copy, Eq)
+priv enum TimePart {
+    End, LongMonth, Month, NumMonth, ZeroMonth, LongWeekDay, WeekDay, Day, UnderDay, ZeroDay, UnderYearDay, ZeroYearDay, Hour, Hour12, ZeroHour12, Minute, ZeroMinute,
+    Second, ZeroSecond, LongYear, Year, Pm, SmallPm, ZoneName,
+    Offset { zed: bool, colon: bool, seconds: bool, short: bool },
+    Fraction { nines: bool, digits: u64, mark: u8 },
+}
+
+priv fn has_at(text: [u8], at: u64, what: str) -> bool {
+    let w = std.bytes.of_str(what)
+    at + w.len() <= text.len() && text[at..at + w.len()] == w[0..w.len()]
+}
+
+priv fn digit_at(text: [u8], at: u64) -> bool { at < text.len() && text[at] >= '0' && text[at] <= '9' }
+
+/// The next part of a layout from `from`: where it starts, what it is and where it ends.
+priv fn next_part(layout: [u8], from: u64) -> (u64, TimePart, u64) {
+    for i in from..layout.len() {
+        let small_after = i + 3 < layout.len() && layout[i + 3] >= 'a' && layout[i + 3] <= 'z'
+        match layout[i] {
+            'J' => if has_at(layout, i, "January") { return (i, .LongMonth, i + 7) } else if has_at(layout, i, "Jan") && !small_after { return (i, .Month, i + 3) },
+            'M' => {
+                if has_at(layout, i, "Monday") { return (i, .LongWeekDay, i + 6) }
+                if has_at(layout, i, "Mon") && !small_after { return (i, .WeekDay, i + 3) }
+                if has_at(layout, i, "MST") { return (i, .ZoneName, i + 3) }
+            },
+            '0' => {
+                if i + 1 < layout.len() {
+                    let part: TimePart = match layout[i + 1] { '1' => .ZeroMonth, '2' => .ZeroDay, '3' => .ZeroHour12, '4' => .ZeroMinute, '5' => .ZeroSecond, '6' => .Year, _ => .End }
+                    if part != .End { return (i, part, i + 2) }
+                }
+                if has_at(layout, i, "002") { return (i, .ZeroYearDay, i + 3) }
+            },
+            '1' => { return if has_at(layout, i, "15") { (i, .Hour, i + 2) } else { (i, .NumMonth, i + 1) } },
+            '2' => { return if has_at(layout, i, "2006") { (i, .LongYear, i + 4) } else { (i, .Day, i + 1) } },
+            '_' => {
+                if has_at(layout, i, "_2006") { return (i + 1, .LongYear, i + 5) }
+                if has_at(layout, i, "_2") { return (i, .UnderDay, i + 2) }
+                if has_at(layout, i, "__2") { return (i, .UnderYearDay, i + 3) }
+            },
+            '3' => { return (i, .Hour12, i + 1) },
+            '4' => { return (i, .Minute, i + 1) },
+            '5' => { return (i, .Second, i + 1) },
+            'P' => if has_at(layout, i, "PM") { return (i, .Pm, i + 2) },
+            'p' => if has_at(layout, i, "pm") { return (i, .SmallPm, i + 2) },
+            '-' | 'Z' => {
+                let zed = layout[i] == 'Z'
+                if has_at(layout, i + 1, "070000") { return (i, .Offset { zed, colon: false, seconds: true, short: false }, i + 7) }
+                if has_at(layout, i + 1, "07:00:00") { return (i, .Offset { zed, colon: true, seconds: true, short: false }, i + 9) }
+                if has_at(layout, i + 1, "0700") { return (i, .Offset { zed, colon: false, seconds: false, short: false }, i + 5) }
+                if has_at(layout, i + 1, "07:00") { return (i, .Offset { zed, colon: true, seconds: false, short: false }, i + 6) }
+                if has_at(layout, i + 1, "07") { return (i, .Offset { zed, colon: false, seconds: false, short: true }, i + 3) }
+            },
+            '.' | ',' => if i + 1 < layout.len() && (layout[i + 1] == '0' || layout[i + 1] == '9') {
+                let to = i + 1
+                while to < layout.len() && layout[to] == layout[i + 1] { to += 1 }
+                if !digit_at(layout, to) { return (i, .Fraction { nines: layout[i + 1] == '9', digits: to - i - 1, mark: layout[i] }, to) }
+            },
+            _ => {},
+        }
+    }
+    (layout.len(), .End, layout.len())
+}
+
+priv fn push_number(mut out: Vec<u8>, n: i64, width: u64) {
+    if n < 0 { out.push('-') }
+    let digits = std.bytes.of_str("${n.unsigned_abs()}")
+    for _ in digits.len()..std.num.max(width, digits.len()) { out.push('0') }
+    out.push_bytes(digits)
+}
+
+/// Go's `Time.Format`.
+fn GoHeap.format_time(h: GoHeap, t: GoTime, layout: [u8]) -> Vec<u8> {
+    let c = h.civil(t)
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    let hour12 = if c.hour % 12 == 0 { 12 } else { c.hour % 12 }
+    while at < layout.len() {
+        let (from, part, to) = next_part(layout, at)
+        out.push_bytes(layout[at..from])
+        at = to
+        let month = std.bytes.of_str(MONTHS[(c.month - 1).to_u64()])
+        let day = std.bytes.of_str(DAYS[c.week_day])
+        match part {
+            .End => break,
+            .Year => push_number(mut out, c.year.abs() % 100, 2),
+            .LongYear => push_number(mut out, c.year, 4),
+            .Month => out.push_bytes(month[0..3]),
+            .LongMonth => out.push_bytes(month),
+            .NumMonth => push_number(mut out, c.month, 0),
+            .ZeroMonth => push_number(mut out, c.month, 2),
+            .WeekDay => out.push_bytes(day[0..3]),
+            .LongWeekDay => out.push_bytes(day),
+            .Day => push_number(mut out, c.day, 0),
+            .UnderDay => {
+                if c.day < 10 { out.push(' ') }
+                push_number(mut out, c.day, 0)
+            },
+            .ZeroDay => push_number(mut out, c.day, 2),
+            .UnderYearDay => {
+                if c.year_day < 100 { out.push(' ') }
+                if c.year_day < 10 { out.push(' ') }
+                push_number(mut out, c.year_day, 0)
+            },
+            .ZeroYearDay => push_number(mut out, c.year_day, 3),
+            .Hour => push_number(mut out, c.hour, 2),
+            .Hour12 => push_number(mut out, hour12, 0),
+            .ZeroHour12 => push_number(mut out, hour12, 2),
+            .Minute => push_number(mut out, c.minute, 0),
+            .ZeroMinute => push_number(mut out, c.minute, 2),
+            .Second => push_number(mut out, c.second, 0),
+            .ZeroSecond => push_number(mut out, c.second, 2),
+            .Pm => out.push_bytes(std.bytes.of_str(if c.hour >= 12 { "PM" } else { "AM" })),
+            .SmallPm => out.push_bytes(std.bytes.of_str(if c.hour >= 12 { "pm" } else { "am" })),
+            .Offset { zed, colon, seconds, short } => {
+                if zed && c.offset == 0 {
+                    out.push('Z')
+                    continue
+                }
+                // Go looks at the whole minutes for the sign, so less than a minute behind is a plus.
+                let minutes = c.offset / 60
+                out.push(if minutes < 0 { '-' } else { '+' })
+                push_number(mut out, minutes.abs() / 60, 2)
+                if colon { out.push(':') }
+                if !short { push_number(mut out, minutes.abs() % 60, 2) }
+                if seconds {
+                    if colon { out.push(':') }
+                    push_number(mut out, (if minutes < 0 { 0 - c.offset } else { c.offset }) % 60, 2)
+                }
+            },
+            .ZoneName => {
+                if !c.zone.is_empty() {
+                    out.push_bytes(std.bytes.of_str(c.zone))
+                } else {
+                    let minutes = c.offset / 60
+                    out.push(if minutes < 0 { '-' } else { '+' })
+                    push_number(mut out, minutes.abs() / 60, 2)
+                    push_number(mut out, minutes.abs() % 60, 2)
+                }
+            },
+            .Fraction { nines, digits, mark } => {
+                if nines && (digits == 0 || c.nanos == 0) { continue }
+                let start = out.len()
+                out.push(mark)
+                push_number(mut out, c.nanos, 9)
+                if digits < 9 { out.truncate(start + 1 + digits) }
+                if nines {
+                    while out.len() > start && out[out.len() - 1] == '0' { out.truncate(out.len() - 1) }
+                    if out[out.len() - 1] == mark { out.truncate(out.len() - 1) }
+                }
+            },
+        }
+    }
+    out
+}
+
+/// Go's `Time.String`.
+fn GoHeap.shown_time(h: GoHeap, t: GoTime) -> Vec<u8> {
+    let out = h.format_time(t, std.bytes.of_str(PLAIN_LAYOUT))
+    if t.steady is .Some(n) {
+        let whole = n.unsigned_abs()
+        out.push_bytes(std.bytes.of_str(if n < 0 { " m=-" } else { " m=+" }))
+        push_number(mut out, (whole / 1_000_000_000).to_i64(), 0)
+        out.push('.')
+        push_number(mut out, (whole % 1_000_000_000).to_i64(), 9)
+    }
+    out
+}
+
+/// Go's `Time.GoString`.
+fn GoHeap.go_time(h: GoHeap, t: GoTime) -> str {
+    let c = h.civil(t)
+    let zone = if t.zone == UTC_ZONE { "time.UTC" } else if t.zone == LOCAL_ZONE { "time.Local" } else { "time.Location(${time_quote(std.bytes.of_str(h.zones[t.zone].name))})" }
+    "time.Date(${c.year}, time.${MONTHS[(c.month - 1).to_u64()]}, ${c.day}, ${c.hour}, ${c.minute}, ${c.second}, ${c.nanos}, $zone)"
+}
+
+priv struct TimeReader { value: Vec<u8>, at: u64, range: str }
+
+priv fn TimeReader.left(r: TimeReader) -> u64 { r.value.len() - r.at }
+
+/// A number of one or two digits, or -1.
+priv fn TimeReader.two(mut r: TimeReader, fixed: bool) -> i64 {
+    if !digit_at(r.value, r.at) { return -1 }
+    let first = (r.value[r.at] - '0').to_i64()
+    if !digit_at(r.value, r.at + 1) {
+        if fixed { return -1 }
+        r.at += 1
+        return first
+    }
+    r.at += 2
+    first * 10 + (r.value[r.at - 1] - '0').to_i64()
+}
+
+/// The place in `names` of the name that comes next, or -1.
+priv fn TimeReader.name(mut r: TimeReader, names: [str], letters: u64) -> i64 {
+    for i in 0..names.len() {
+        let whole = std.bytes.of_str(names[i])
+        let name = whole[0..std.num.min(letters, whole.len())]
+        if r.left() < name.len() { continue }
+        let same = true
+        for k in 0..name.len() { if (r.value[r.at + k] | 0x20) != (name[k] | 0x20) { same = false } }
+        if same {
+            r.at += name.len()
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+/// The nanoseconds in the next `n` bytes, a mark with digits, or -1.
+priv fn TimeReader.fraction(mut r: TimeReader, n: u64) -> i64 {
+    let from = r.at
+    r.at += n
+    if r.value[from] != '.' && r.value[from] != ',' { return -1 }
+    let out: i64 = 0
+    for i in 1..10u64 {
+        out *= 10
+        if i < n {
+            if !digit_at(r.value, from + i) { return -1 }
+            out += (r.value[from + i] - '0').to_i64()
+        }
+    }
+    out
+}
+
+/// How long the abbreviation of a zone at `at` is, or 0.
+priv fn zone_name_len(value: [u8], at: u64) -> u64 {
+    let v = value[at..value.len()]
+    if v.len() < 3 { return 0 }
+    if has_at(v, 0, "ChST") || has_at(v, 0, "MeST") { return 4 }
+    if has_at(v, 0, "GMT") { return 3 + signed_offset_len(v, 3) }
+    if v[0] == '+' || v[0] == '-' { return signed_offset_len(v, 0) }
+    let n: u64 = 0
+    while n < 6 && n < v.len() && v[n] >= 'A' && v[n] <= 'Z' { n += 1 }
+    if n == 3 || (n == 5 && v[4] == 'T') || (n == 4 && (v[3] == 'T' || has_at(v, 0, "WITA"))) { n } else { 0 }
+}
+
+priv fn signed_offset_len(v: [u8], from: u64) -> u64 {
+    if from >= v.len() || (v[from] != '-' && v[from] != '+') { return 0 }
+    let to = from + 1
+    let n: u64 = 0
+    while digit_at(v, to) {
+        n = std.num.min(n * 10 + (v[to] - '0').to_u64(), 1000)
+        to += 1
+    }
+    if to == from + 1 || n > 23 { 0 } else { to - from }
+}
+
+/// Go's `time.ParseInLocation` with the zone of this machine.
+fn GoHeap.parse_time(mut h: GoHeap, layout: [u8], value: [u8]) -> GoTime fails { BadTemplate } {
+    let r = TimeReader { value: value.to_vec(), at: 0, range: "" }
+    let (year, month, day, year_day, hour, minute, second, nanos): (i64, i64, i64, i64, i64, i64, i64, i64) = (0, -1, -1, -1, 0, 0, 0, 0)
+    let (am, pm, utc) = (false, false, false)
+    let offset: Option<i64> = .None
+    let zone = ""
+    let at: u64 = 0
+    while true {
+        let (from, part, to) = next_part(layout, at)
+        // Text between the parts must be the same, though any number of spaces will do.
+        let k = at
+        while k < from {
+            if layout[k] == ' ' {
+                if r.left() > 0 && value[r.at] != ' ' { fail not_parsed(layout, value, layout[at..from], value[r.at..value.len()]) }
+                while k < from && layout[k] == ' ' { k += 1 }
+                while r.left() > 0 && value[r.at] == ' ' { r.at += 1 }
+                continue
+            }
+            if r.left() == 0 || value[r.at] != layout[k] { fail not_parsed(layout, value, layout[at..from], value[r.at..value.len()]) }
+            k += 1
+            r.at += 1
+        }
+        if part == .End {
+            if r.left() > 0 { fail bad_time(value, ": extra text: ${time_quote(value[r.at..value.len()])}") }
+            break
+        }
+        at = to
+        let hold = r.at
+        let good = true
+        match part {
+            .End => {},
+            .Year => {
+                if r.left() < 2 { good = false } else {
+                    r.at += 2
+                    // Go reads this with a sign, too.
+                    let .Some(n) = short_number(value[hold..hold + 2]) else { fail not_parsed(layout, value, layout[from..to], value[hold..value.len()]) }
+                    year = if n >= 69 { n + 1900 } else { n + 2000 }
+                }
+            },
+            .LongYear => {
+                if r.left() < 4 || !digit_at(value, r.at) { good = false } else {
+                    r.at += 4
+                    let .Some(n) = short_number(value[hold..hold + 4]) else { fail not_parsed(layout, value, layout[from..to], value[hold..value.len()]) }
+                    year = n
+                }
+            },
+            .Month => {
+                month = r.name(MONTHS, 3) + 1
+                good = month > 0
+            },
+            .LongMonth => {
+                month = r.name(MONTHS, 99) + 1
+                good = month > 0
+            },
+            .NumMonth | .ZeroMonth => {
+                month = r.two(part == .ZeroMonth)
+                good = month >= 0
+                if good && (month == 0 || month > 12) { r.range = "month" }
+            },
+            .WeekDay => good = r.name(DAYS, 3) >= 0,
+            .LongWeekDay => good = r.name(DAYS, 99) >= 0,
+            .Day | .UnderDay | .ZeroDay => {
+                if part == .UnderDay && r.left() > 0 && value[r.at] == ' ' { r.at += 1 }
+                day = r.two(part == .ZeroDay)
+                good = day >= 0
+            },
+            .UnderYearDay | .ZeroYearDay => {
+                for _ in 0..2u64 { if part == .UnderYearDay && r.left() > 0 && value[r.at] == ' ' { r.at += 1 } }
+                let (n, count): (i64, u64) = (0, 0)
+                while count < 3 && digit_at(value, r.at + count) {
+                    n = n * 10 + (value[r.at + count] - '0').to_i64()
+                    count += 1
+                }
+                good = count > 0 && (part == .UnderYearDay || count == 3)
+                if good { r.at += count }
+                year_day = n
+            },
+            .Hour => {
+                hour = r.two(false)
+                good = hour >= 0
+                if hour >= 24 { r.range = "hour" }
+            },
+            .Hour12 | .ZeroHour12 => {
+                hour = r.two(part == .ZeroHour12)
+                good = hour >= 0
+                if hour > 12 { r.range = "hour" }
+            },
+            .Minute | .ZeroMinute => {
+                minute = r.two(part == .ZeroMinute)
+                good = minute >= 0
+                if minute >= 60 { r.range = "minute" }
+            },
+            .Second | .ZeroSecond => {
+                second = r.two(part == .ZeroSecond)
+                good = second >= 0
+                if second >= 60 { r.range = "second" } else if good && r.left() >= 2 && (value[r.at] == '.' || value[r.at] == ',') && digit_at(value, r.at + 1) {
+                    // Fractions are read even when the layout doesn't mention them.
+                    let (_, following, _) = next_part(layout, at)
+                    if !(following is .Fraction { .. }) {
+                        let n: u64 = 2
+                        while digit_at(value, r.at + n) { n += 1 }
+                        nanos = r.fraction(n)
+                    }
+                }
+            },
+            .Pm | .SmallPm => {
+                if has_at(value, r.at, if part == .Pm { "PM" } else { "pm" }) { pm = true } else if has_at(value, r.at, if part == .Pm { "AM" } else { "am" }) { am = true } else { good = false }
+                r.at = std.num.min(r.at + 2, value.len())
+            },
+            .Offset { zed, colon, seconds, short } => {
+                if zed && r.left() > 0 && value[r.at] == 'Z' {
+                    r.at += 1
+                    utc = true
+                } else {
+                    let size: u64 = if short { 3 } else if colon { if seconds { 9 } else { 6 } } else if seconds { 7 } else { 5 }
+                    if r.left() < size || (colon && value[hold + 3] != ':') || (colon && seconds && value[hold + 6] != ':') { good = false } else {
+                        r.at += size
+                        let gap: u64 = if colon { 1 } else { 0 }
+                        let h1 = pair_at(value, hold + 1)
+                        let m1 = if short { 0 } else { pair_at(value, hold + 3 + gap) }
+                        let s1 = if seconds { pair_at(value, hold + 5 + 2 * gap) } else { 0 }
+                        good = h1 >= 0 && m1 >= 0 && s1 >= 0
+                        if h1 > 24 { r.range = "time zone offset hour" }
+                        if h1 >= 0 && m1 > 60 { r.range = "time zone offset minute" }
+                        if h1 >= 0 && m1 >= 0 && s1 > 60 { r.range = "time zone offset second" }
+                        let sum = (h1 * 60 + m1) * 60 + s1
+                        offset = .Some(if value[hold] == '-' { 0 - sum } else { sum })
+                        if value[hold] != '-' && value[hold] != '+' { good = false }
+                    }
+                }
+            },
+            .ZoneName => {
+                if has_at(value, r.at, "UTC") {
+                    utc = true
+                    r.at += 3
+                } else {
+                    let n = zone_name_len(value, r.at)
+                    good = n > 0
+                    zone = goregexp.lossy(value[r.at..r.at + n])
+                    r.at += n
+                }
+            },
+            .Fraction { nines, digits, .. } => {
+                if nines {
+                    if r.left() >= 2 && (value[r.at] == '.' || value[r.at] == ',') && digit_at(value, r.at + 1) {
+                        let n: u64 = 1
+                        while digit_at(value, r.at + n) { n += 1 }
+                        nanos = r.fraction(n)
+                    }
+                } else if r.left() < digits + 1 { good = false } else {
+                    nanos = r.fraction(digits + 1)
+                    good = nanos >= 0
+                }
+            },
+        }
+        if !r.range.is_empty() { fail bad_time(value, ": ${r.range} out of range") }
+        if !good { fail not_parsed(layout, value, layout[from..to], value[hold..value.len()]) }
+    }
+    if pm && hour < 12 { hour += 12 } else if am && hour == 12 { hour = 0 }
+    if year_day >= 0 {
+        let of_year = year_day
+        if of_year < 1 || of_year > (if is_leap_year(year) { 366 } else { 365 }) { fail bad_time(value, ": day-of-year out of range") }
+        let m: i64 = 1
+        while of_year > days_in_month(m, year) {
+            of_year -= days_in_month(m, year)
+            m += 1
+        }
+        if month >= 0 && month != m { fail bad_time(value, ": day-of-year does not match month") }
+        month = m
+        if day >= 0 && day != of_year { fail bad_time(value, ": day-of-year does not match day") }
+        day = of_year
+    } else {
+        if month < 0 { month = 1 }
+        if day < 0 { day = 1 }
+    }
+    if day < 1 || day > days_in_month(month, year) { fail bad_time(value, ": day out of range") }
+    if utc { return h.make_time(year, month, day, hour, minute, second, nanos, UTC_ZONE) }
+    // Go takes an offset of a second behind UTC for none.
+    if offset is .Some(east) && east != -1 {
+        let t = h.make_time(year, month, day, hour, minute, second, nanos, UTC_ZONE)
+        t.secs -= east
+        let (name, here, _) = h.zone_at(LOCAL_ZONE, t.secs)
+        t.zone = if here == east && (zone.is_empty() || name == zone) { LOCAL_ZONE } else { h.fixed_zone(zone, east) }
+        return t
+    }
+    if !zone.is_empty() {
+        let t = h.make_time(year, month, day, hour, minute, second, nanos, UTC_ZONE)
+        let known: Option<i64> = .None
+        for (name, east) in h.zones[LOCAL_ZONE].kinds {
+            if known.is_none() && name == zone {
+                let (there, exact, _) = h.zone_at(LOCAL_ZONE, t.secs - east)
+                if there == name { known = .Some(exact) }
+            }
+        }
+        for (name, east) in h.zones[LOCAL_ZONE].kinds { if known.is_none() && name == zone { known = .Some(east) } }
+        if known is .Some(east) {
+            t.secs -= east
+            t.zone = LOCAL_ZONE
+            return t
+        }
+        let east: i64 = if zone.len() > 3 && zone.starts_with("GMT") { (short_number(std.bytes.of_str(zone[3..])) ?? 0) * 3600 } else { 0 }
+        t.zone = h.fixed_zone(zone, east)
+        return t
+    }
+    h.make_time(year, month, day, hour, minute, second, nanos, LOCAL_ZONE)
+}
+
+priv fn pair_at(value: [u8], at: u64) -> i64 { if digit_at(value, at) && digit_at(value, at + 1) { (value[at] - '0').to_i64() * 10 + (value[at + 1] - '0').to_i64() } else { -1 } }
+
+/// A few digits, perhaps with a sign.
+priv fn short_number(text: [u8]) -> Option<i64> {
+    let signed = !text.is_empty() && (text[0] == '-' || text[0] == '+')
+    let from: u64 = if signed { 1 } else { 0 }
+    let n: i64 = 0
+    if from == text.len() { return .Some(0) }
+    for i in from..text.len() {
+        if !digit_at(text, i) { return .None }
+        n = n * 10 + (text[i] - '0').to_i64()
+    }
+    .Some(if signed && text[0] == '-' { 0 - n } else { n })
+}
+
+priv fn not_parsed(layout: [u8], value: [u8], part: [u8], rest: [u8]) -> BadTemplate {
+    BadTemplate { message: "parsing time ${time_quote(value)} as ${time_quote(layout)}: cannot parse ${time_quote(rest)} as ${time_quote(part)}" }
+}
+
+priv fn bad_time(value: [u8], what: str) -> BadTemplate { BadTemplate { message: "parsing time ${time_quote(value)}$what" } }

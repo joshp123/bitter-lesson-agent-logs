@@ -1,91 +1,135 @@
-# Bitter Lesson Agent Logs
+# Bitter Lesson Agent Logs (`blood-primitives`)
 
-Search everything your agents have ever done. Every session from Claude Code, Codex, pi, Claude Desktop and T3 Code, on every machine you use, is kept for good as plain text with the secrets masked, and your agents search it with `rg`. MIT, for macOS and Linux.
+Composable, lossless Unix primitives in [Blood](https://github.com/anomalyco/blood) `v0.0.25` for archiving, replicating, verifying, restoring, and secret-masked searching of AI coding agent logs across machines.
 
-Memory features, compaction summaries and wikis are a model's notes on what happened, and notes drop detail and go stale. The transcript is what happened. There is no model in this tool, only text and `rg`, so it gets better each time the models do: that is [the bitter lesson](http://www.incompleteideas.net/IncIdeas/BitterLesson.html). On the author's own logs, fresh agents with only `rg` were given 12 real questions about past work. They answered 11 from the original record either way: in 10 minutes in total on this text, against 31 on the apps' raw logs.
+[Design & Architecture](DESIGN.md) · [CLI & Primitive Reference](docs/blood-primitives.md) · [Wire Schema](proto/bitter_lesson_agent_logs/v1/archive.proto) · [Nix Module](nix/blood-module.nix)
 
-## What it does
+> [!WARNING]
+> **Active proof-of-concept branch (`blood-primitives`).**
+> Built on pre-alpha Blood `v0.0.25`. Live deletion of original harness logs and transparent cold chat resume remain **disabled** until the harness reclaim/hydrate gate is built and verified. The stable v0.1 Go shipper and projector remain on `main` (and continue to pass `scripts/check.sh` here).
 
-A shipper copies each app's session folder to a folder you choose, once a minute, and never deletes from it (T3 Code only if you turn it on, and less often). One program turns those raw logs into text, and a skill tells your agents how to search it. Three records an app wrote, one with a token in it:
+## Why this exists
 
-```json
-{"type":"user","timestamp":"2026-11-10T14:22:03Z","cwd":"/srv/billing","message":{"role":"user","content":"Deploy staging using token ghp_aB9xK2mQ7pL4vR8nW3zY6cF1hJ5dS0tU9eG2"}}
-{"type":"assistant","timestamp":"2026-11-10T14:22:08Z","message":{"role":"assistant","content":[{"type":"text","text":"Running the staging migration first."},{"type":"tool_use","name":"Bash","input":{"command":"./scripts/migrate.sh --env staging"}}]}}
-{"type":"user","timestamp":"2026-11-10T14:22:11Z","message":{"role":"user","content":[{"type":"tool_result","content":"Applied 20261110_add_invoice_idx.sql in 42ms"}]}}
+Memory features, compaction summaries, and wikis drop detail and go stale. The raw transcript is ground truth: keep the original bytes losslessly in write-once compressed packs, replicate them incrementally over SSH, and project a disposable, secret-masked plain-text view that coding agents search with `rg`.
+
+For the full engineering rationale — spinning-disk Btrfs physics, FastCDC + long-window Zstd packing, segmented SQLite snapshots, DDIA crash-safe fencing and ARIES commit points, config-as-code in Blood/Nix Protobuf, and why File Provider/FUSE/NFS symlinks and naive age eviction were rejected — read **[DESIGN.md](DESIGN.md)**.
+
+## Five orthogonal primitives
+
+`bitter-logs` compiles to one ~2.2 MB native executable with zero lock-in to Nix, Tailscale, Synology, or any specific agent harness:
+
+| Primitive | What it does |
+| --- | --- |
+| `bitter-logs capture` | Streams files and single-file roots in 4 MiB windows through FastCDC + BLAKE3 and snapshots live WAL SQLite databases via zero-disk `sqlite3_backup` into immutable `zstd` packfiles (`BLPACK01`) and hash-chained Protobuf delta manifests. |
+| `bitter-logs replicate` | Transfers only missing or damaged packs and commits manifests last over local directories or framed Protobuf on **SSH stdio** (`serve-stdio`), with monotonic epoch fencing, non-destructive repair, and optional `--prune-spool` (`--min-targets N`, default `1` for staging spools whose originals remain on disk; `2` when pruning without local originals). |
+| `bitter-logs read` | Lists streams/generations (`--list`) or restores verified original bytes (`--out DIR` / `--file RELPATH`) by streaming regular files and SQLite snapshots directly to private staged files (`pwrite` + `F_FULLFSYNC`/`fsync`, bounded 2-pack cache) with `PRAGMA integrity_check` on SQLite snapshots. |
+| `bitter-logs verify` | Full O(1)-RAM streaming cryptographic audit of `HEAD`, manifest chains, pack BLAKE3 envelopes, Zstd decompression, chunk digests, and reconstructed file/SQLite digests (verifying each pack once). |
+| `bitter-logs project` | Cursor-driven, O(1)-RAM streaming projector with generic `record_text` extraction (Claude Code, Codex `item_completed`, Antigravity `transcript_full.jsonl` + spilled steps/tasks, pi, Claude Desktop, T3 SQLite per-thread cursor), pure-Blood `gitleaks` masking (v8.30.1 rules), local timestamps (`--timezone`), optional Zstd cold compression for `tool-output-and-context/` (`--compress-tool-output`, searchable with `rg -z`), and truthful `status.txt`. |
+
+## Quickstart
+
+### Build with Nix (offline sandbox + full Blood test suite)
+
+```sh
+nix build .#bitter-logs
+./result/bin/bitter-logs --help
 ```
 
-become two files. What was said and done goes in `conversation/`:
+### Build locally with Blood `v0.0.25`
 
-```text
-2026-11-10 14:22:03+00:00 working-folder L1: /srv/billing
-2026-11-10 14:22:03+00:00 user L1: Deploy staging using token [secret]
-2026-11-10 14:22:08+00:00 assistant L2: Running the staging migration first.
-2026-11-10 14:22:08+00:00 tool-call L2: command: ./scripts/migrate.sh --env staging
-2026-11-10 14:22:08+00:00 tool-call L2: name: Bash
+Requires [Blood](https://github.com/anomalyco/blood) `v0.0.25`, `clang`, `libzstd`, and `libsqlite3`:
+
+```sh
+blood pkg fetch
+./scripts/build.sh
+./target/bitter-logs --help
 ```
 
-What the tools printed goes in `tool-output-and-context/`, so an ordinary search skips most of the bytes:
+`./scripts/build.sh` runs `blood check`, `blood lint` (`0 findings`), all 36 Blood tests (including `pkg/verify` exhaustive BFS, 7 mutation gates, 1,000-seed swarm DST, and on-disk conformance), and builds `target/bitter-logs`.
 
-```text
-2026-11-10 14:22:11+00:00 tool-output L3: Applied 20261110_add_invoice_idx.sql in 42ms
+### Run an isolated round-trip
+
+```sh
+# 1. Provision destination repositories once (so unmounted paths fail closed instead of auto-creating)
+bitter-logs init --repo /tmp/demo-hub
+bitter-logs init --repo /tmp/demo-nas
+
+# 2. Capture local harness directories into a private (0700/0600) local spool
+bitter-logs capture \
+  --stream workstation \
+  --repo /tmp/demo-spool \
+  --root claude=/path/to/claude-projects \
+  --root codex=/path/to/codex-sessions
+
+# 3. Replicate to an always-on hub (or >=2 targets with --min-targets 2) and prune local staging packs
+bitter-logs replicate \
+  --from /tmp/demo-spool \
+  --to /tmp/demo-hub \
+  --prune-spool
+
+# 4. Forward hub archive to NAS (write-once packs only)
+bitter-logs replicate \
+  --from /tmp/demo-hub \
+  --to /tmp/demo-nas
+
+# 5. Verify every manifest, pack, chunk, and SQLite snapshot cryptographically
+bitter-logs verify --repo /tmp/demo-nas
+
+# 6. Project masked plain text on the hub for rg (uncompressed conversation/, optional zstd tool outputs)
+bitter-logs project --repo /tmp/demo-hub --out /tmp/demo-history --compress-tool-output
+rg "flaky test" /tmp/demo-history/conversation
+rg -z "exit status" /tmp/demo-history/tool-output-and-context
+
+# 7. Restore an exact generation (refuses non-empty --out by default; pass --overwrite if intended)
+bitter-logs read --repo /tmp/demo-nas --stream workstation --out /tmp/restored
 ```
 
-`L3` is the line of the raw record, so an agent can read a whole record across both files, or go back to the original.
+## Config as code (zero TOML)
 
-## Install
-
-Paste this into Claude Code, Codex or pi:
-
-> Install Bitter Lesson Agent Logs using https://raw.githubusercontent.com/joshp123/bitter-lesson-agent-logs/main/website/llms.txt. Tell me what you plan to do and ask before changing anything.
-
-Your agent installs two programs in `~/.local/bin`, schedules them once a minute with launchd or systemd, and links the skill into the agents you use. To do it by hand, follow the same steps in [website/llms.txt](website/llms.txt).
-
-With Nix, add the flake to your inputs:
-
-```nix
-inputs.bitter-lesson-agent-logs.url = "github:joshp123/bitter-lesson-agent-logs";
-```
-
-Then add this module to a nix-darwin configuration that passes `inputs` to its modules:
+- **Compiled Blood:** construct a typed `bitter_logs.ArchiveConfig` ([lib/config.blood](lib/config.blood)).
+- **Typed Nix modules:** `darwinModules.bitter-logs` and `nixosModules.bitter-logs` ([nix/blood-module.nix](nix/blood-module.nix)) validate options via `lib.types` and compile directly to binary Protobuf (`--config-pb`) with `protoc --encode` at build time:
 
 ```nix
 { inputs, ... }:
 {
-  imports = [ inputs.bitter-lesson-agent-logs.darwinModules.default ];
+  imports = [ inputs.bitter-lesson-agent-logs.nixosModules.bitter-logs ];
 
-  services.bitter-lesson-agent-logs = {
-    shipper.enable = true;
-    projection.enable = true;
+  services.bitter-logs = {
+    enable = true;
+    user = "archive";
+    streamId = "hub";
+    repoDir = "/var/lib/bitter-logs/archive";
+    projection = {
+      enable = true;
+      outputDir = "/var/lib/agent-history";
+    };
   };
 }
 ```
 
-On NixOS, import `nixosModules.default` instead and set `shipper.user` and `projection.user` to your user name. `lib.mkSkill` renders the skill for your paths. With several machines, each one ships to a server of yours and your agents search that over ssh: see [docs/examples/multi-machine-nas.md](docs/examples/multi-machine-nas.md).
+## Repository layout
 
-## What it keeps
-
-| App | What it copies |
+| Path | Contents |
 | --- | --- |
-| Claude Code | `~/.claude/projects` |
-| Codex | `~/.codex/sessions` and `~/.codex/archived_sessions` |
-| [pi](https://github.com/badlogic/pi-mono) | `~/.pi/agent/sessions` |
-| Claude Desktop (macOS) | its agent-mode and Claude Code sessions under `~/Library/Application Support/Claude` |
-| [T3 Code](https://github.com/pingdotgg/t3code) | threads and messages from its database, only when you turn it on: hourly on a Mac, every five minutes on NixOS |
+| [DESIGN.md](DESIGN.md) | Full architecture, storage physics, durability protocol, rejected alternatives, and known limitations. |
+| [workspace.blood](workspace.blood), [blood-lint.json](blood-lint.json) | Blood `v0.0.25` workspace manifest and strict lint config (`lexicon: true`). |
+| [lib/](lib/) | Core Blood library (`capture`, `store`, `pack`, `cdc`, `replicate`, `read_verify`, `project`, `record_text`, `protocol_model`, `protocol_verify_tests`, `proto_codec`, `telemetry`, `config`, `archive_tests.blood`, and minimal C shim `native/sys.c`). |
+| [cli/](cli/) | Thin Unix CLI (`bitter-logs`) dispatching to `bitter_logs`. |
+| [proto/](proto/bitter_lesson_agent_logs/v1/archive.proto) | Canonical Protobuf 3 schemas (`ArchiveConfig`, `CommitBatch`, `SqlitePageSegment`, `PackFooter`, SSH RPC). |
+| [third_party/](third_party/) | Vendored MIT pure-Blood `gitleaks` + `goregexp` (v8.30.1 ruleset, upgraded to Blood `v0.0.25`). |
+| [nix/](nix/) | Offline Blood package derivation ([blood-package.nix](nix/blood-package.nix)), typed NixOS/nix-darwin modules ([blood-module.nix](nix/blood-module.nix)), and v0.1 Go modules. |
+| [scripts/](scripts/) | `build.sh` (Blood check/lint/test/release) and `check.sh` (Go/buf/shellcheck/gitleaks/privacy pre-commit gate). |
 
-Any other folder of JSONL logs can be added with `BITTER_LESSON_AGENT_LOGS_EXTRA_SOURCES`.
+## Verification
 
-## Your secrets
+Run both verification suites before pushing:
 
-The raw copy is exactly what the apps wrote, secrets included. Its folders are 0750 and its files 0640 at most, so you and your group can read it and nobody else. On a Mac that group is usually `staff`, which every account on the machine belongs to, so on a shared Mac run `chmod 700` on the folder. In the text your agents search, everything [gitleaks](https://github.com/gitleaks/gitleaks) recognises is replaced with `[secret]`. That is best effort and not a guarantee, so treat both folders as you treat the rest of your home directory.
+```sh
+./scripts/build.sh                 # Blood check, lint (0 findings), 36 native + pkg/verify tests, release binary
+nix build .#bitter-logs            # Offline Nix sandbox build + full checkPhase
+nix develop -c ./scripts/check.sh  # gofmt, buf lint/gen, go vet/test, shellcheck, gitleaks, privacy scan
+```
 
-## More
+## License
 
-[docs/how-it-works.md](docs/how-it-works.md) has the layout, every role label, the settings, and what the shipper does about permissions and deleted sessions.
-
-To work on it: `nix develop`, then `scripts/check.sh` runs every check. There is no CI; the pre-commit hook runs the same script. `scripts/release.sh v0.1.0` builds a release on your machine.
-
-[OpenTrawl](https://github.com/opentrawl/opentrawl) searches what you said to people. This searches what you and your agents said and did.
-
----
-
-[For AI agents](https://jjpcodes.com/agents/bitter-lesson-agent-logs/)
+MIT. See [LICENSE](LICENSE).

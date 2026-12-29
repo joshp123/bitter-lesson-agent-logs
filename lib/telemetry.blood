@@ -1,0 +1,110 @@
+namespace bitter_logs
+
+// Kernel resource and SSD-wear telemetry built into every primitive.
+
+pub struct TelemetryRun {
+    pub command: str
+    pub start_ns: u64
+    pub logical_bytes_read: u64 = 0
+    pub logical_bytes_written: u64 = 0
+    pub physical_pack_bytes_written: u64 = 0
+    pub wire_bytes_sent: u64 = 0
+    pub wire_bytes_received: u64 = 0
+    pub chunks_total: u64 = 0
+    pub chunks_deduped: u64 = 0
+    pub sqlite_pages_total: u64 = 0
+    pub sqlite_pages_skipped: u64 = 0
+    pub packs_sealed: u64 = 0
+    pub packs_pruned: u64 = 0
+    pub files_captured: u64 = 0
+    pub gaps_recorded: u64 = 0
+}
+
+pub struct TelemetryReport {
+    pub command: str
+    pub elapsed_ms: u64
+    pub peak_rss_bytes: u64
+    pub current_rss_bytes: u64
+    pub user_cpu_ms: u64
+    pub sys_cpu_ms: u64
+    pub logical_bytes_read: u64
+    pub logical_bytes_written: u64
+    pub physical_pack_bytes_written: u64
+    pub wire_bytes_sent: u64
+    pub wire_bytes_received: u64
+    pub chunks_total: u64
+    pub chunks_deduped: u64
+    pub sqlite_pages_total: u64
+    pub sqlite_pages_skipped: u64
+    pub packs_sealed: u64
+    pub packs_pruned: u64
+    pub files_captured: u64
+    pub gaps_recorded: u64
+}
+
+pub fn start_telemetry(command: str) -> TelemetryRun needs { std.sys.Clock } {
+    TelemetryRun {
+        command: command.clone(),
+        start_ns: std.sys.Clock.now(),
+    }
+}
+
+pub fn finish_telemetry(run: TelemetryRun) -> TelemetryReport needs { Native, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let elapsed_ns = if now >= run.start_ns { now - run.start_ns } else { 0u64 }
+    let proc_t = match sample_process_telemetry() {
+        .Some(p) => p
+        .None => ProcessTelemetry {
+            peak_rss_bytes: 0,
+            current_rss_bytes: 0,
+            user_cpu_us: 0,
+            sys_cpu_us: 0,
+        }
+    }
+    TelemetryReport {
+        command: run.command.clone(),
+        elapsed_ms: elapsed_ns / 1_000_000u64,
+        peak_rss_bytes: proc_t.peak_rss_bytes,
+        current_rss_bytes: proc_t.current_rss_bytes,
+        user_cpu_ms: proc_t.user_cpu_us / 1000u64,
+        sys_cpu_ms: proc_t.sys_cpu_us / 1000u64,
+        logical_bytes_read: run.logical_bytes_read,
+        logical_bytes_written: run.logical_bytes_written,
+        physical_pack_bytes_written: run.physical_pack_bytes_written,
+        wire_bytes_sent: run.wire_bytes_sent,
+        wire_bytes_received: run.wire_bytes_received,
+        chunks_total: run.chunks_total,
+        chunks_deduped: run.chunks_deduped,
+        sqlite_pages_total: run.sqlite_pages_total,
+        sqlite_pages_skipped: run.sqlite_pages_skipped,
+        packs_sealed: run.packs_sealed,
+        packs_pruned: run.packs_pruned,
+        files_captured: run.files_captured,
+        gaps_recorded: run.gaps_recorded,
+    }
+}
+
+pub fn format_telemetry_jsonl(r: TelemetryReport) -> str {
+    "{\"command\":\"${r.command}\",\"elapsed_ms\":${r.elapsed_ms},\"peak_rss_bytes\":${r.peak_rss_bytes},\"current_rss_bytes\":${r.current_rss_bytes},\"user_cpu_ms\":${r.user_cpu_ms},\"sys_cpu_ms\":${r.sys_cpu_ms},\"logical_bytes_read\":${r.logical_bytes_read},\"logical_bytes_written\":${r.logical_bytes_written},\"physical_pack_bytes_written\":${r.physical_pack_bytes_written},\"wire_bytes_sent\":${r.wire_bytes_sent},\"wire_bytes_received\":${r.wire_bytes_received},\"chunks_total\":${r.chunks_total},\"chunks_deduped\":${r.chunks_deduped},\"sqlite_pages_total\":${r.sqlite_pages_total},\"sqlite_pages_skipped\":${r.sqlite_pages_skipped},\"packs_sealed\":${r.packs_sealed},\"packs_pruned\":${r.packs_pruned},\"files_captured\":${r.files_captured},\"gaps_recorded\":${r.gaps_recorded}}\n"
+}
+
+pub fn format_telemetry_human(r: TelemetryReport) -> str {
+    let peak_mib = r.peak_rss_bytes / 1_048_576u64
+    let cur_mib = r.current_rss_bytes / 1_048_576u64
+    "telemetry[${r.command}]: elapsed=${r.elapsed_ms}ms peak_rss=${peak_mib}MiB (${r.peak_rss_bytes}B) cur_rss=${cur_mib}MiB cpu=${r.user_cpu_ms}ms+${r.sys_cpu_ms}ms read=${r.logical_bytes_read}B pack_written=${r.physical_pack_bytes_written}B wire_tx=${r.wire_bytes_sent}B wire_rx=${r.wire_bytes_received}B chunks=${r.chunks_total} deduped=${r.chunks_deduped} sql_pages=${r.sqlite_pages_total} sql_skipped=${r.sqlite_pages_skipped} packs=${r.packs_sealed} pruned=${r.packs_pruned} files=${r.files_captured} gaps=${r.gaps_recorded}\n"
+}
+
+pub fn emit_telemetry(
+    r: TelemetryReport,
+    jsonl_path: str,
+) needs { Native, std.sys.Stdio } fails { Error } {
+    std.sys.Stdio.write_err_bytes_no_sigpipe(
+        std.bytes.of_str(format_telemetry_human(r)).view_of(),
+    ) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "stderr telemetry write failed: ${path}")
+    }
+    if !jsonl_path.is_empty() {
+        let line = format_telemetry_jsonl(r)
+        append_file_private(jsonl_path, std.bytes.of_str(line).view_of())?
+    }
+}

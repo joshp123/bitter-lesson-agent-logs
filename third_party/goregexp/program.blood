@@ -1,0 +1,201 @@
+/// Turns a parsed pattern into instructions that read one byte at a time.
+///
+/// Text must have every byte that is not part of valid UTF-8 replaced with `0xff`, which `readable`
+/// does. Go reads such a byte as one U+FFFD, so a set that holds U+FFFD also takes `0xff`.
+namespace goregexp
+
+/// A set of bytes.
+@derive(Copy, Eq)
+struct ByteSet { bits: [u64; 4] }
+
+fn ByteSet.empty() -> ByteSet { ByteSet { bits: [0, 0, 0, 0] } }
+fn ByteSet.has(s: ByteSet, b: u8) -> bool { (s.bits[(b >> 6).to_u64()] >> (b & 63).to_u64()) & 1 == 1 }
+fn ByteSet.add(mut s: ByteSet, lo: u8, hi: u8) {
+    let from = (lo >> 6).to_u64()
+    let to = (hi >> 6).to_u64()
+    for i in from..to + 1 {
+        let bits = std.u64.MAX
+        if i == from { bits = bits << (lo & 63).to_u64() }
+        if i == to { bits = bits & (std.u64.MAX >> (63 - (hi & 63)).to_u64()) }
+        s.bits[i] = s.bits[i] | bits
+    }
+}
+
+@derive(Copy)
+struct Arm { set: ByteSet, next: u32 }
+
+/// `next` is the instruction that follows.
+@derive(Copy)
+enum Op {
+    Match,
+    /// Try `first`, then `second`.
+    Fork { first: u32, second: u32 },
+    Save { next: u32, slot: u32 },
+    Check { next: u32, look: Look },
+    /// Read a byte with any arm in `from..to` whose set holds it. No text fits two of them.
+    Read { from: u32, to: u32 },
+}
+
+struct Program {
+    ops: Vec<Op>
+    arms: Vec<Arm>
+    start: u32
+}
+
+/// Go refuses patterns that need more memory than this many instructions.
+priv const MAX_OPS: u64 = 3_355_443
+
+fn compile_program(root: Node, source: str) -> Program fails { BadPattern } {
+    let p = Program { ops: [.Match], arms: [], start: 0 }
+    p.start = p.emit(root, 0)
+    if p.ops.len() > MAX_OPS { fail BadPattern { code: "expression too large", part: source.clone() } }
+    p
+}
+
+priv fn Program.push(mut p: Program, op: Op) -> u32 {
+    p.ops.push(op)
+    (p.ops.len() - 1).to_u32()
+}
+
+/// Add the instructions for `node` in front of `next`, returning where they start.
+priv fn Program.emit(mut p: Program, node: Node, next: u32) -> u32 {
+    if p.ops.len() > MAX_OPS { return next }
+    match node {
+        .Empty => next,
+        .One { set } => p.emit_set(set, next),
+        .Assert { look } => p.push(.Check { next, look }),
+        .Group { index, body } => {
+            let end = p.push(.Save { next, slot: 2 * index + 1 })
+            let start = p.emit(body, end)
+            p.push(.Save { next: start, slot: 2 * index })
+        },
+        .Cat { parts } => {
+            let at = next
+            for i in 0..parts.len() { at = p.emit(parts[parts.len() - 1 - i], at) }
+            at
+        },
+        .Alt { arms } => {
+            let at = p.emit(arms[arms.len() - 1], next)
+            for i in 1..arms.len() {
+                let first = p.emit(arms[arms.len() - 1 - i], next)
+                at = p.push(.Fork { first, second: at })
+            }
+            at
+        },
+        .Repeat { body, min, max, lazy } => {
+            let at = next
+            if max == ENDLESS {
+                at = if min == 0 && !nullable(body) { p.emit_loop(body, next, lazy).0 } else { p.emit_loop(body, next, lazy).1 }
+                if min == 0 && nullable(body) { at = p.fork(at, next, lazy) }
+                for _ in 1..std.num.max(min, 1) { at = p.emit(body, at) }
+                return at
+            }
+            for _ in min..max {
+                let first = p.emit(body, at)
+                at = p.fork(first, next, lazy)
+            }
+            for _ in 0..min { at = p.emit(body, at) }
+            at
+        },
+    }
+}
+
+priv fn Program.fork(mut p: Program, body: u32, skip: u32, lazy: bool) -> u32 {
+    p.push(if lazy { .Fork { first: skip, second: body } } else { .Fork { first: body, second: skip } })
+}
+
+/// A loop over `body`. Returns the instruction that decides whether to go on, and the start of `body`.
+priv fn Program.emit_loop(mut p: Program, body: Node, next: u32, lazy: bool) -> (u32, u32) {
+    let decide = p.push(.Match)
+    let start = p.emit(body, decide)
+    p.ops[decide.to_u64()] = if lazy { .Fork { first: next, second: start } } else { .Fork { first: start, second: next } }
+    (decide, start)
+}
+
+/// Whether Go's compiler takes `node` for something that can match nothing.
+priv fn nullable(node: Node) -> bool {
+    match node {
+        .Empty | .Assert { .. } => true,
+        .One { .. } => false,
+        .Group { body, .. } => nullable(body),
+        .Cat { parts } => {
+            for part in parts { if !nullable(part) { return false } }
+            true
+        },
+        .Alt { arms } => {
+            for arm in arms { if nullable(arm) { return true } }
+            false
+        },
+        .Repeat { body, min, .. } => min == 0 || nullable(body),
+    }
+}
+
+/// A step of a multi-byte character: any byte in `lo..=hi`, then `next`.
+priv fn Program.emit_set(mut p: Program, ranges: Vec<Range>, next: u32) -> u32 {
+    let one = ByteSet.empty()
+    let wide: Vec<(ByteSet, u32)> = []
+    let tails: Vec<(ByteSet, u32, u32)> = []
+    for r in ranges {
+        if r.lo < 128 { one.add(r.lo.to_u8(), std.num.min(r.hi, 127).to_u8()) }
+        if r.lo <= 0xfffd && r.hi >= 0xfffd { one.add(255, 255) }
+        for (lo, hi) in [(0x80u32, 0x7ffu32), (0x800u32, 0xd7ffu32), (0xe000u32, 0xffffu32), (0x10000u32, 0x10ffffu32)] {
+            let from = std.num.max(r.lo, lo)
+            let to = std.num.min(r.hi, hi)
+            if from <= to { p.emit_wide(from, to, next, mut wide, mut tails) }
+        }
+    }
+    let at = p.arms.len().to_u32()
+    p.arms.push(Arm { set: one, next })
+    for (set, to) in wide { p.arms.push(Arm { set, next: to }) }
+    p.push(.Read { from: at, to: p.arms.len().to_u32() })
+}
+
+/// Add the UTF-8 forms of `lo..=hi`, which all have the same length, to `out`.
+priv fn Program.emit_wide(
+    mut p: Program, lo: u32, hi: u32, next: u32, mut out: Vec<(ByteSet, u32)>, mut tails: Vec<(ByteSet, u32, u32)>,
+) {
+    let len: u64 = if hi < 0x800 { 2 } else if hi < 0x10000 { 3 } else { 4 }
+    // Split until every byte position ranges freely, whatever the bytes before it.
+    for step in 1..len {
+        let mask = (1u32 << (6 * step).to_u32()) - 1
+        if (lo & ~mask) == (hi & ~mask) { continue }
+        if lo & mask != 0 {
+            p.emit_wide(lo, lo | mask, next, mut out, mut tails)
+            p.emit_wide((lo | mask) + 1, hi, next, mut out, mut tails)
+            return
+        }
+        if hi & mask != mask {
+            p.emit_wide(lo, (hi & ~mask) - 1, next, mut out, mut tails)
+            p.emit_wide(hi & ~mask, hi, next, mut out, mut tails)
+            return
+        }
+    }
+    let at = next
+    for step in 0..len - 1 {
+        let shift = (6 * step).to_u32()
+        let set = ByteSet.empty()
+        set.add((0x80 | ((lo >> shift) & 63)).to_u8(), (0x80 | ((hi >> shift) & 63)).to_u8())
+        at = p.tail(set, at, mut tails)
+    }
+    let lead: u32 = if len == 2 { 0xc0 } else if len == 3 { 0xe0 } else { 0xf0 }
+    let shift = (6 * (len - 1)).to_u32()
+    for i in 0..out.len() {
+        if out[i].1 == at {
+            out[i].0.add((lead | (lo >> shift)).to_u8(), (lead | (hi >> shift)).to_u8())
+            return
+        }
+    }
+    let set = ByteSet.empty()
+    set.add((lead | (lo >> shift)).to_u8(), (lead | (hi >> shift)).to_u8())
+    out.push((set, at))
+}
+
+/// The instruction that reads one byte of `set` and goes on to `next`, shared when there is one.
+priv fn Program.tail(mut p: Program, set: ByteSet, next: u32, mut tails: Vec<(ByteSet, u32, u32)>) -> u32 {
+    for (have, to, at) in tails { if have == set && to == next { return at } }
+    let from = p.arms.len().to_u32()
+    p.arms.push(Arm { set, next })
+    let at = p.push(.Read { from, to: from + 1 })
+    tails.push((set, next, at))
+    at
+}

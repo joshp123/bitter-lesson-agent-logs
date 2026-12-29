@@ -8,3 +8,11 @@ useDefault = true
 description = "Synthetic example GitHub token in the README and website"
 regexTarget = "match"
 regexes = ['''^ghp_aB9xK2mQ7pL4vR8nW3zY6cF1hJ5dS0tU9eG2$''']
+
+[[allowlists]]
+description = "Vendored gitleaks-blood PEM label parser, default rule regex definitions, and unit-test fixtures"
+paths = [
+  '''^third_party/gitleaks/key_reading\.blood$''',
+  '''^third_party/gitleaks/default_config\.blood$''',
+  '''^third_party/gitleaks/tests\.blood$''',
+]

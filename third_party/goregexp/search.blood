@@ -1,0 +1,567 @@
+/// Searches by building an automaton only for the text it sees.
+///
+/// A state is the list of instructions Go's matcher would be trying at that point, best first. Go
+/// prefers earlier alternatives over longer matches, so the order matters. When the pattern has a
+/// check such as `\b` or `$`, what follows an instruction depends on the next byte, so a state then
+/// holds where each way got to and a step follows them all at once. For the same reason a step
+/// reports the match that ended before the byte it read.
+namespace goregexp
+
+/// One compiled Go regular expression.
+pub struct Regexp {
+    pub source: str
+    /// How many capture groups it has.
+    pub groups: u32
+    /// The names of those groups, empty for the ones without.
+    pub names: Vec<str>
+    priv program: Program
+    priv root: Node
+    /// Bytes that no instruction tells apart share a column.
+    priv columns: Vec<u8>
+    priv has_checks: bool
+    /// How many columns there are, with one for the end of the text.
+    priv width: u32
+    /// The bytes a match must start with, and how many of them.
+    priv lead: ByteSet
+    priv lead_len: u64
+}
+
+/// What one thread has worked out about a `Regexp`. Use it with that one only.
+pub struct Cache {
+    /// `next[row + column]` is twice the row to go to, plus one when a match ended before this byte.
+    /// Row 0 stands for a step that was not worked out yet, and row `width` for a dead end.
+    priv next: Vec<u32>
+    priv states: Vec<State>
+    /// The instructions of all states, one after the other.
+    priv lists: Vec<u32>
+    /// Hash slots with a state number, or 0.
+    priv slots: Vec<u32>
+    /// The first row for every kind of byte before it, first for searches, then for one start.
+    priv starts: Vec<u32>
+    priv seen: Vec<u32>
+    priv round: u32
+    priv now: Vec<u32>
+    priv list: Vec<u32>
+    priv stack: Vec<u32>
+}
+
+/// What the byte before a position was, as far as `^` and `\b` care.
+@derive(Copy, Eq)
+priv enum Before { Nothing, Newline, Word, Other }
+
+@derive(Copy)
+priv struct State {
+    from: u32
+    to: u32
+    before: Before
+    /// Whether a match may still start at the next byte.
+    open: bool
+    /// Whether it only holds a match that starts right here.
+    fresh: bool
+    /// The row of this state with `open` off, or 0.
+    shut: u32
+}
+
+/// More steps than this are thrown away and worked out again.
+priv const MAX_STEPS: u64 = 4_000_000
+
+pub fn Regexp.compile(source: str) -> Regexp fails { BadPattern } { Regexp.compile_bytes(source)? }
+
+/// Compile a pattern that may not be UTF-8. That is always a mistake, but another one can come first.
+pub fn Regexp.compile_bytes(given: [u8]) -> Regexp fails { BadPattern } {
+    let source = lossy(given)
+    let broken: Vec<u64> = []
+    if readable(given) is .Some(marked) {
+        let at: u64 = 0
+        for b in marked {
+            if b == 0xff { broken.push(at) }
+            at += if b == 0xff { 3 } else { 1 }
+        }
+    }
+    let Parsed { root, groups, names } = parse(source, move broken)?
+    let r = Regexp.of(move root, source, groups)?
+    r.names = move names
+    r
+}
+
+fn Regexp.of(move root: Node, source: str, groups: u32) -> Regexp fails { BadPattern } {
+    let program = compile_program(root, source)?
+    let (columns, width) = split_bytes(program)
+    let has_checks = false
+    for op in program.ops { if op is .Check { .. } { has_checks = true } }
+    let lead = ByteSet.empty()
+    let lead_len: u64 = 0
+    leading_run(root, mut lead, mut lead_len)
+    Regexp { source: source.clone(), groups, names: [], program: move program, root: move root, columns, has_checks, width, lead, lead_len }
+}
+
+/// Give every byte a column so that bytes in one column are the same to every instruction.
+priv fn split_bytes(p: Program) -> (Vec<u8>, u32) {
+    // Where a set starts or stops, for all sets at once.
+    let edge = ByteSet.empty()
+    for arm in p.arms {
+        let carry = arm.set.bits[0] & 1
+        for i in 0u64..4u64 {
+            let bits = arm.set.bits[i]
+            edge.bits[i] = edge.bits[i] | (bits ^ (bits << 1 | carry))
+            carry = bits >> 63
+        }
+    }
+    let cut: Vec<bool> = [edge.has(b.to_u8()) for b in 0..256u64]
+    let edges = false
+    let lines = false
+    for op in p.ops {
+        if op is .Check { look, .. } {
+            if look == .WordEdge || look == .NotWordEdge { edges = true } else { lines = true }
+        }
+    }
+    if edges || lines {
+        cut[0x80] = true
+        cut[0xc0] = true
+    }
+    if edges { for b in 1..256u64 { if is_word(b.to_u8()) != is_word((b - 1).to_u8()) { cut[b] = true } } }
+    if lines {
+        cut[10] = true
+        cut[11] = true
+    }
+    let columns: Vec<u8> = []
+    let column: u32 = 0
+    for b in 0..256u64 {
+        if cut[b] { column += 1 }
+        columns.push(column.to_u8())
+    }
+    (columns, column + 2)
+}
+
+/// Find the set that the first bytes of every match are in. A set counts all its bytes, so a
+/// character of more bytes only makes the run longer. False when the match can go on after the run.
+priv fn leading_run(node: Node, mut set: ByteSet, mut len: u64) -> bool {
+    match node {
+        .Empty | .Assert { .. } => true,
+        .One { set: ranges } => {
+            let bytes = ByteSet.empty()
+            for r in ranges {
+                if r.lo < 128 { bytes.add(r.lo.to_u8(), std.num.min(r.hi, 127).to_u8()) }
+                if r.hi >= 128 { bytes.add(128, 255) }
+            }
+            if len > 0 && bytes != set { return false }
+            set = bytes
+            len += 1
+            true
+        },
+        .Group { body, .. } => leading_run(body, mut set, mut len),
+        .Cat { parts } => {
+            for part in parts { if !leading_run(part, mut set, mut len) { return false } }
+            true
+        },
+        .Alt { .. } => false,
+        .Repeat { body, min, max, .. } => {
+            if min == 0 || !(body is .One { .. }) { return false }
+            for _ in 0..min { if !leading_run(body, mut set, mut len) { return false } }
+            min == max
+        },
+    }
+}
+
+fn is_word(b: u8) -> bool { is_alnum(b) || b == '_' }
+
+pub fn Cache.new(r: Regexp) -> Cache {
+    let c = Cache {
+        next: [], states: [], lists: [], slots: [], starts: [], seen: Vec.filled(r.program.ops.len(), 0u32), round: 0,
+        now: [], list: [], stack: [],
+    }
+    c.reset(r)
+    c
+}
+
+priv fn Cache.reset(mut c: Cache, r: Regexp) {
+    let dead = State { from: 0, to: 0, before: .Other, open: false, fresh: false, shut: r.width }
+    c.next = Vec.filled(2 * r.width.to_u64(), 0u32)
+    c.states = [dead, dead]
+    c.lists = []
+    c.slots = Vec.filled(64, 0u32)
+    c.starts = Vec.filled(8, 0u32)
+}
+
+/// Add what `op` leads to without reading a byte to `c.list`. `b` is the next byte, for checks.
+/// False once a match is certain, as whatever comes later is worse.
+priv fn Cache.follow(mut c: Cache, p: Program, op: u32, before: Before, b: Option<u8>) -> bool {
+    c.stack.clear()
+    c.stack.push(op)
+    while !c.stack.is_empty() {
+        let at = c.stack[c.stack.len() - 1]
+        c.stack.truncate(c.stack.len() - 1)
+        if c.seen[at.to_u64()] == c.round { continue }
+        c.seen[at.to_u64()] = c.round
+        match p.ops[at.to_u64()] {
+            .Match => {
+                c.list.push(at)
+                return false
+            },
+            .Read { .. } => c.list.push(at),
+            .Save { next, .. } => c.stack.push(next),
+            .Fork { first, second } => {
+                c.stack.push(second)
+                c.stack.push(first)
+            },
+            .Check { next, look } => if passes(look, before, b) { c.stack.push(next) },
+        }
+    }
+    true
+}
+
+/// Add `op` to the state being made.
+priv fn Cache.arrive(mut c: Cache, r: Regexp, op: u32) -> bool {
+    if !r.has_checks { return c.follow(r.program, op, .Other, .None) }
+    if c.seen[op.to_u64()] != c.round {
+        c.seen[op.to_u64()] = c.round
+        c.list.push(op)
+    }
+    true
+}
+
+priv fn passes(look: Look, before: Before, b: Option<u8>) -> bool {
+    // Nothing starts or ends inside a character.
+    if b is .Some(x) && x >= 0x80 && x < 0xc0 { return false }
+    match look {
+        .TextStart => before == .Nothing,
+        .TextEnd => b.is_none(),
+        .LineStart => before == .Nothing || before == .Newline,
+        .LineEnd => b is .None || b is .Some('\n'),
+        .WordEdge => (before == .Word) != ends_word(b),
+        .NotWordEdge => (before == .Word) == ends_word(b),
+    }
+}
+
+priv fn ends_word(b: Option<u8>) -> bool { if b is .Some(x) { is_word(x) } else { false } }
+
+/// The row of the state made of `c.list`.
+priv fn Cache.intern(mut c: Cache, r: Regexp, before: Before, open: bool, fresh: bool) -> u32 {
+    if c.list.is_empty() && !open { return r.width }
+    let hash: u64 = if open { 77 } else { 33 }
+    if fresh { hash += 5 }
+    for op in c.list {
+        hash = (hash ^ op.to_u64()).wrapping_mul(0x9e3779b97f4a7c15)
+        hash = hash ^ (hash >> 29)
+    }
+    let kind: Before = if r.has_checks { before } else { .Other }
+    hash = hash ^ (match kind { .Nothing => 1u64, .Newline => 2, .Word => 3, .Other => 4 })
+    let mask = c.slots.len() - 1
+    let slot = hash & mask
+    while c.slots[slot] != 0 {
+        let s = c.states[c.slots[slot].to_u64()]
+        let same = s.before == kind && s.open == open && s.fresh == fresh && s.to - s.from == c.list.len().to_u32()
+        if same {
+            for i in 0..c.list.len() { if c.lists[s.from.to_u64() + i] != c.list[i] { same = false } }
+        }
+        if same { return c.slots[slot] * r.width }
+        slot = (slot + 1) & mask
+    }
+    if c.next.len() > MAX_STEPS {
+        c.reset(r)
+        return c.intern(r, before, open, fresh)
+    }
+    let number = c.states.len().to_u32()
+    let from = c.lists.len().to_u32()
+    for op in c.list { c.lists.push(op) }
+    c.states.push(State { from, to: c.lists.len().to_u32(), before: kind, open, fresh, shut: 0 })
+    for _ in 0..r.width { c.next.push(0) }
+    c.slots[slot] = number
+    if c.states.len() * 2 > c.slots.len() { c.grow(r) }
+    number * r.width
+}
+
+/// Make room for more states.
+priv fn Cache.grow(mut c: Cache, r: Regexp) {
+    let mask = c.slots.len() * 4 - 1
+    c.slots = Vec.filled(mask + 1, 0u32)
+    for number in 2..c.states.len() {
+        let s = c.states[number]
+        let hash: u64 = if s.open { 77 } else { 33 }
+        if s.fresh { hash += 5 }
+        for i in s.from..s.to {
+            hash = (hash ^ c.lists[i.to_u64()].to_u64()).wrapping_mul(0x9e3779b97f4a7c15)
+            hash = hash ^ (hash >> 29)
+        }
+        hash = hash ^ (match s.before { .Nothing => 1u64, .Newline => 2, .Word => 3, .Other => 4 })
+        let slot = hash & mask
+        while c.slots[slot] != 0 { slot = (slot + 1) & mask }
+        c.slots[slot] = number.to_u32()
+    }
+}
+
+priv fn Cache.new_round(mut c: Cache) {
+    c.round += 1
+    c.list.clear()
+}
+
+/// The row for a match that starts at `at`, or with `open` at any later byte too.
+priv fn Cache.start(mut c: Cache, r: Regexp, text: [u8], at: u64, open: bool) -> u32 {
+    let before: Before = if at == 0 { .Nothing } else { before_of(text[at - 1]) }
+    let slot = (match before { .Nothing => 0u64, .Newline => 1, .Word => 2, .Other => 3 }) + if open { 0u64 } else { 4 }
+    if c.starts[slot] != 0 { return c.starts[slot] }
+    c.new_round()
+    let more = c.arrive(r, r.program.start)
+    let row = c.intern(r, before, open && more, true)
+    c.starts[slot] = row
+    row
+}
+
+priv fn before_of(b: u8) -> Before { if b == '\n' { .Newline } else if is_word(b) { .Word } else { .Other } }
+
+/// Work out the step from `row` on `b`, or on the end of the text.
+@inline(never)
+priv fn Cache.step(mut c: Cache, r: Regexp, row: u32, b: Option<u8>) -> u32 {
+    let s = c.states[(row / r.width).to_u64()]
+    c.new_round()
+    for i in s.from..s.to {
+        let op = c.lists[i.to_u64()]
+        if !r.has_checks { c.list.push(op) } else if !c.follow(r.program, op, s.before, b) { break }
+    }
+    std.mem.swap(mut c.now, mut c.list)
+    c.new_round()
+    let matched = false
+    let more = true
+    for i in 0..c.now.len() {
+        match r.program.ops[c.now[i].to_u64()] {
+            .Match => {
+                matched = true
+                break
+            },
+            .Read { from, to } => {
+                let .Some(x) = b else { continue }
+                for a in from..to {
+                    let arm = r.program.arms[a.to_u64()]
+                    if arm.set.has(x) && !c.arrive(r, arm.next) { more = false }
+                }
+                if !more { break }
+            },
+            _ => {},
+        }
+    }
+    let to = r.width
+    if b is .Some(x) {
+        let open = s.open && !matched && more
+        let before = before_of(x)
+        let fresh = open && c.list.is_empty()
+        if open { open = c.arrive(r, r.program.start) }
+        let states = c.states.len()
+        to = c.intern(r, before, open, fresh)
+        if c.states.len() < states { return 2 * to + if matched { 1 } else { 0 } }
+    }
+    let out = 2 * to + if matched { 1 } else { 0 }
+    let column = if b is .Some(x) { r.columns[x.to_u64()].to_u32() } else { r.width - 1 }
+    c.next[(row + column).to_u64()] = out
+    out
+}
+
+/// The row of the same state once no further match may start.
+priv fn Cache.shut(mut c: Cache, r: Regexp, row: u32) -> u32 {
+    let number = (row / r.width).to_u64()
+    let s = c.states[number]
+    if !s.open { return row }
+    if s.shut != 0 { return s.shut }
+    c.new_round()
+    for i in s.from..s.to { c.list.push(c.lists[i.to_u64()]) }
+    let states = c.states.len()
+    let to = c.intern(r, s.before, false, s.fresh)
+    if c.states.len() >= states { c.states[number].shut = to }
+    to
+}
+
+/// Where the best match that starts in `from..=last` ends. With `any`, where some match ends.
+priv fn Regexp.end_of(r: Regexp, mut c: Cache, text: [u8], from: u64, last: u64, any: bool) -> Option<u64> {
+    let columns: [u8] = r.columns
+    let dead = 2 * r.width + 1
+    let end: Option<u64> = .None
+    let at = from
+    let row = c.start(r, text, at, last > from)
+    let open = last > from
+    while at < text.len() {
+        if open && at == last {
+            row = c.shut(r, row)
+            open = false
+        }
+        let stop = if open { std.num.min(last, text.len()) } else { text.len() }
+        let to: u32 = 0
+        while at < stop {
+            to = c.next[row.to_u64() + columns[text[at].to_u64()].to_u64()]
+            if to <= dead || to & 1 == 1 { break }
+            row = to >> 1
+            at += 1
+        }
+        if at == stop { continue }
+        if to < 2 { to = c.step(r, row, .Some(text[at])) }
+        if to & 1 == 1 {
+            end = .Some(at)
+            if any { return end }
+        }
+        row = to >> 1
+        if row == r.width { return end }
+        at += 1
+    }
+    let to = c.next[(row + r.width - 1).to_u64()]
+    if to < 2 { to = c.step(r, row, .None) }
+    if to & 1 == 1 { .Some(at) } else { end }
+}
+
+/// The last position at which nothing but a match that starts there was possible.
+priv fn Regexp.last_fresh(r: Regexp, mut c: Cache, text: [u8], from: u64, end: u64) -> u64 {
+    let fresh = from
+    let row = c.start(r, text, from, true)
+    for at in from..end {
+        let to = c.next[row.to_u64() + r.columns[text[at].to_u64()].to_u64()]
+        if to < 2 { to = c.step(r, row, .Some(text[at])) }
+        row = to >> 1
+        let s = c.states[(row / r.width).to_u64()]
+        if !s.open { break }
+        if s.fresh { fresh = at + 1 }
+    }
+    fresh
+}
+
+/// Skip the positions from `at` where a match can't start, as not enough bytes there fit.
+priv fn Regexp.skip(r: Regexp, text: [u8], from: u64) -> u64 {
+    let at = from
+    let n = r.lead_len
+    while at + n <= text.len() {
+        let back = at + n
+        while back > at && r.lead.has(text[back - 1]) { back -= 1 }
+        if back == at { return at }
+        at = back
+    }
+    text.len()
+}
+
+/// Whether the pattern matches anywhere in `text`, which must be `readable`.
+pub fn Regexp.is_match(r: Regexp, mut c: Cache, text: [u8]) -> bool {
+    r.end_of(mut c, text, 0, text.len(), true).is_some()
+}
+
+/// The first match that starts in `from..=last`, as start and end. `text` must be `readable`.
+pub fn Regexp.find_in(r: Regexp, mut c: Cache, text: [u8], from: u64, last: u64) -> Option<(u64, u64)> {
+    let .Some(end) = r.end_of(mut c, text, from, last, false) else { return .None }
+    let at = if last > from { r.last_fresh(mut c, text, from, end) } else { from }
+    while at <= std.num.min(end, last) {
+        if r.end_of(mut c, text, at, at, false) is .Some(e) { return .Some((at, e)) }
+        at += 1
+    }
+    .None
+}
+
+/// Whether a match starts at `at`.
+pub fn Regexp.matches_at(r: Regexp, mut c: Cache, text: [u8], at: u64) -> bool {
+    r.end_of(mut c, text, at, at, true).is_some()
+}
+
+/// The first match at or after `from`.
+pub fn Regexp.find_from(r: Regexp, mut c: Cache, text: [u8], from: u64) -> Option<(u64, u64)> {
+    if r.lead_len < 4 { return r.find_in(mut c, text, from, text.len()) }
+    let at = from
+    while true {
+        at = r.skip(text, at)
+        if at + r.lead_len > text.len() { return .None }
+        // Try every start up to the end of this run.
+        let last = at + r.lead_len
+        while last < text.len() && r.lead.has(text[last]) { last += 1 }
+        if r.find_in(mut c, text, at, last - r.lead_len) is .Some(found) { return .Some(found) }
+        at = last - r.lead_len + 1
+    }
+    .None
+}
+
+/// Every match in `text`, like Go's `FindAllStringIndex`.
+pub fn Regexp.find_all(r: Regexp, mut c: Cache, text: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at <= text.len() {
+        let .Some(found) = r.find_from(mut c, text, at) else { break }
+        at = push_match(mut out, text, at, found)
+    }
+    out
+}
+
+/// Add a match the way Go does, and return where to look for the next one.
+pub fn push_match(mut out: Vec<(u64, u64)>, text: [u8], at: u64, found: (u64, u64)) -> u64 {
+    let (start, end) = found
+    let touches = !out.is_empty() && out[out.len() - 1].1 == start && end == start
+    if !touches { out.push(found) }
+    if end > at { return end }
+    // After an empty match Go goes on one character further.
+    let next = at + 1
+    while next < text.len() && text[next] >= 0x80 && text[next] < 0xc0 { next += 1 }
+    next
+}
+
+/// The text with `U+FFFD` for every byte that isn't part of valid UTF-8, as Go shows it.
+pub fn lossy(text: [u8]) -> str {
+    let .Some(marked) = readable(text) else { return std.text.from_utf8_lossy(text) }
+    let out: Vec<u8> = []
+    for b in marked { if b == 0xff { out.push_bytes([0xef, 0xbf, 0xbd]) } else { out.push(b) } }
+    std.text.from_utf8_lossy(out)
+}
+
+/// `text` with every byte that isn't part of valid UTF-8 replaced by `0xff`, or nothing when there
+/// is no such byte.
+pub fn readable(text: [u8]) -> Option<Vec<u8>> {
+    if (try std.bytes.validate_utf8(text)).is_ok() { return .None }
+    let out = text.to_vec()
+    let at: u64 = 0
+    while at < text.len() {
+        if at >= 3 && at + 67 <= text.len() {
+            let v = std.simd.u8x64.load(text, at)
+            std.simd.u8x64.store(std.simd.u8x64.select(valid_lanes(text, at), v, std.simd.u8x64.splat(0xff)), mut out, at)
+            at += 64
+            continue
+        }
+        // A byte is fine when one of the last characters that start up to here reaches it.
+        let fine = false
+        for back in 0..std.num.min(at, 3) + 1 { if valid_len(text, at - back) > back { fine = true } }
+        if !fine { out[at] = 0xff }
+        at += 1
+    }
+    .Some(out)
+}
+
+/// Which of the 64 bytes from `at` are part of valid UTF-8. There have to be 3 more on both sides.
+priv fn valid_lanes(text: [u8], at: u64) -> simd<bool, 64> {
+    let v = std.simd.u8x64.load(text, at)
+    if (v >= 0x80).bitmask() == 0 { return v < 0x80 }
+    let p1 = std.simd.u8x64.load(text, at - 1)
+    let p2 = std.simd.u8x64.load(text, at - 2)
+    let p3 = std.simd.u8x64.load(text, at - 3)
+    let n1 = std.simd.u8x64.load(text, at + 1)
+    let n2 = std.simd.u8x64.load(text, at + 2)
+    let n3 = std.simd.u8x64.load(text, at + 3)
+    (v < 0x80) | pair(v, n1) | pair(p1, v) | triple(v, n1, n2) | triple(p1, v, n1) | triple(p2, p1, v)
+        | four(v, n1, n2, n3) | four(p1, v, n1, n2) | four(p2, p1, v, n1) | four(p3, p2, p1, v)
+}
+
+@inline(always)
+priv fn inner(v: simd<u8, 64>) -> simd<bool, 64> { std.simd.u8x64.in_range(v, 0x80, 0xbf) }
+
+@inline(always)
+priv fn pair(a: simd<u8, 64>, b: simd<u8, 64>) -> simd<bool, 64> { std.simd.u8x64.in_range(a, 0xc2, 0xdf) & inner(b) }
+
+@inline(always)
+priv fn triple(a: simd<u8, 64>, b: simd<u8, 64>, c: simd<u8, 64>) -> simd<bool, 64> {
+    std.simd.u8x64.in_range(a, 0xe0, 0xef) & inner(b) & inner(c) & !(((a == 0xe0) & (b < 0xa0)) | ((a == 0xed) & (b > 0x9f)))
+}
+
+@inline(always)
+priv fn four(a: simd<u8, 64>, b: simd<u8, 64>, c: simd<u8, 64>, d: simd<u8, 64>) -> simd<bool, 64> {
+    std.simd.u8x64.in_range(a, 0xf0, 0xf4) & inner(b) & inner(c) & inner(d) & !(((a == 0xf0) & (b < 0x90)) | ((a == 0xf4) & (b > 0x8f)))
+}
+
+/// The length of the valid character at `at`, or 0.
+pub fn valid_len(text: [u8], at: u64) -> u64 {
+    let b = text[at]
+    if b < 0x80 { return 1 }
+    let len: u64 = if b >= 0xc2 && b <= 0xdf { 2 } else if b >= 0xe0 && b <= 0xef { 3 } else if b >= 0xf0 && b <= 0xf4 { 4 } else { 0 }
+    if len == 0 || at + len > text.len() { return 0 }
+    let low: u8 = if b == 0xe0 { 0xa0 } else if b == 0xf0 { 0x90 } else { 0x80 }
+    let high: u8 = if b == 0xed { 0x9f } else if b == 0xf4 { 0x8f } else { 0xbf }
+    if text[at + 1] < low || text[at + 1] > high { return 0 }
+    for i in 2..len { if text[at + i] < 0x80 || text[at + i] > 0xbf { return 0 } }
+    len
+}

@@ -1,0 +1,766 @@
+/// Finds what is wrong with a TOML file, in the words of Go's `go-toml`, which gitleaks reads its
+/// config with.
+namespace gitleaks
+
+priv struct BadToml { message: str }
+
+@derive(Copy, Eq)
+priv enum Token {
+    Integer,
+    Float,
+    Date,
+    Time,
+    DateTime,
+    ZonedDateTime,
+    /// The start of an inline table.
+    Open,
+    /// The end of one.
+    Close,
+    /// A key in an inline table.
+    Key,
+}
+
+/// A part of an expression that is looked at once the whole expression was read.
+priv struct Part {
+    token: Token
+    from: u64
+    to: u64
+    keys: Vec<Vec<u8>>
+}
+
+@derive(Copy, Eq)
+priv enum Seen { Value, Table, ArrayTable }
+
+priv struct Entry {
+    /// The first child and the next sibling, or 0.
+    child: u64
+    next: u64
+    name: Vec<u8>
+    kind: Seen
+    explicit: bool
+    by_key: bool
+}
+
+/// Which keys were there before.
+priv struct Keys {
+    entries: Vec<Entry>
+    current: u64
+}
+
+priv struct TomlReader {
+    at: u64
+    parts: Vec<Part>
+}
+
+/// Why `text` isn't TOML, or an empty string.
+fn toml_problem(text: [u8]) -> str {
+    let r = TomlReader { at: 0, parts: [] }
+    let keys = Keys.new()
+    let first = true
+    try {
+        while r.at < text.len() {
+            if !first { r.line_break(text)? }
+            if r.at >= text.len() { break }
+            first = false
+            r.expression(text, mut keys)?
+        }
+        ""
+    } catch { BadToml { message } => message }
+}
+
+priv fn bad_toml(message: str) -> BadToml { BadToml { message: message.clone() } }
+
+/// A byte the way Go's `%#U` writes it.
+priv fn code_of(b: u8) -> str {
+    let c = b.to_u32()
+    let out = std.bytes.Bytes.new()
+    push_hex(mut out, c, 4)
+    let hex = std.text.upper(std.text.from_utf8_lossy(out.view_of()))
+    if c < 32 || (c >= 127 && c < 161) || c == 173 { "U+$hex" } else { "U+$hex '${latin(b)}'" }
+}
+
+priv fn latin(b: u8) -> str { if b < 128 { std.text.from_utf8_lossy([b]) } else { std.text.from_utf8_lossy([0xc0 | (b >> 6), 0x80 | (b & 63)]) } }
+
+priv fn TomlReader.line_break(mut r: TomlReader, text: [u8]) fails { BadToml } {
+    let b = text[r.at]
+    if b == '\n' {
+        r.at += 1
+        return
+    }
+    if b != '\r' { fail bad_toml("expected newline but got ${code_of(b)}") }
+    if r.at + 1 == text.len() { fail bad_toml("windows new line expected") }
+    if text[r.at + 1] != '\n' { fail bad_toml("windows new line should be \\r\\n") }
+    r.at += 2
+}
+
+priv fn TomlReader.spaces(mut r: TomlReader, text: [u8]) { while r.at < text.len() && (text[r.at] == ' ' || text[r.at] == '\t') { r.at += 1 } }
+
+priv fn TomlReader.comment(mut r: TomlReader, text: [u8]) fails { BadToml } {
+    r.at += 1
+    while r.at < text.len() && text[r.at] != '\n' {
+        if text[r.at] == '\r' {
+            if r.at + 1 < text.len() && text[r.at + 1] == '\n' {
+                r.at += 1
+                return
+            }
+            fail bad_toml("invalid character in comment")
+        }
+        let size = toml_char(text, r.at)
+        if size == 0 { fail bad_toml("invalid character in comment") }
+        r.at += size
+    }
+}
+
+/// How long the character at `at` is. 0 when TOML doesn't allow it.
+priv fn toml_char(text: [u8], at: u64) -> u64 {
+    let b = text[at]
+    if (b < 32 && b != '\t' && b != '\n' && b != '\r') || b == 127 { return 0 }
+    goregexp.valid_len(text, at)
+}
+
+priv fn TomlReader.expect(mut r: TomlReader, text: [u8], b: u8) fails { BadToml } {
+    if r.at >= text.len() { fail bad_toml("expected character ${latin(b)} but the document ended here") }
+    if text[r.at] != b { fail bad_toml("expected character ${latin(b)}") }
+    r.at += 1
+}
+
+priv fn TomlReader.expression(mut r: TomlReader, text: [u8], mut keys: Keys) fails { BadToml } {
+    r.spaces(text)
+    if r.at == text.len() { return }
+    let b = text[r.at]
+    if b == '\n' || b == '\r' { return }
+    if b != '#' {
+        r.parts.clear()
+        let kind = Seen.Value
+        let names: Vec<Vec<u8>> = []
+        if b == '[' {
+            kind = .Table
+            r.at += 1
+            if r.at < text.len() && text[r.at] == '[' {
+                kind = .ArrayTable
+                r.at += 1
+            }
+            r.spaces(text)
+            names = r.key(text)?
+            r.expect(text, ']')?
+            if kind == .ArrayTable { r.expect(text, ']')? }
+        } else { names = r.pair(text)? }
+        r.spaces(text)
+        if r.at < text.len() && text[r.at] == '#' { r.comment(text)? }
+        match kind {
+            .Value => keys.pair(names)?,
+            .Table => keys.table(names)?,
+            .ArrayTable => keys.array_table(names)?,
+        }
+        r.check_parts(text)?
+        return
+    }
+    r.comment(text)?
+}
+
+/// The names of a key and its value.
+priv fn TomlReader.pair(mut r: TomlReader, text: [u8]) -> Vec<Vec<u8>> fails { BadToml } {
+    let names = r.key(text)?
+    if r.at == text.len() { fail bad_toml("expected = after a key, but the document ends there") }
+    r.expect(text, '=')?
+    r.spaces(text)
+    r.value(text)?
+    names
+}
+
+/// The parts of a key, and the space after it.
+priv fn TomlReader.key(mut r: TomlReader, text: [u8]) -> Vec<Vec<u8>> fails { BadToml } {
+    let names: Vec<Vec<u8>> = []
+    while true {
+        if r.at == text.len() { fail bad_toml("expected key but found none") }
+        let b = text[r.at]
+        if b == '\'' { names.push(r.literal(text)?) } else if b == '"' { names.push(r.basic(text)?) } else if bare(b) {
+            let from = r.at
+            while r.at < text.len() && bare(text[r.at]) { r.at += 1 }
+            names.push(text[from..r.at].to_vec())
+        } else { fail bad_toml("invalid character at start of key: ${latin(b)}") }
+        r.spaces(text)
+        if r.at == text.len() || text[r.at] != '.' { break }
+        r.at += 1
+        r.spaces(text)
+    }
+    names
+}
+
+priv fn bare(b: u8) -> bool { is_word(b) || b == '-' || b == '_' }
+
+priv fn TomlReader.value(mut r: TomlReader, text: [u8]) fails { BadToml } {
+    if r.at == text.len() { fail bad_toml("expected value, not eof") }
+    let left: [u8] = text[r.at..text.len()]
+    match left[0] {
+        '"' => if starts(left, "\"\"\"") { r.long_basic(text)? } else { let _ = r.basic(text)? },
+        '\'' => if starts(left, "'''") { r.long_literal(text)? } else { let _ = r.literal(text)? },
+        't' => {
+            if !starts(left, "true") { fail bad_toml("expected 'true'") }
+            r.at += 4
+        },
+        'f' => {
+            if !starts(left, "false") { fail bad_toml("expected 'false'") }
+            r.at += 5
+        },
+        '[' => r.array(text)?,
+        '{' => r.inline_table(text)?,
+        'i' => {
+            if !starts(left, "inf") { fail bad_toml("expected 'inf'") }
+            r.at += 3
+        },
+        'n' => {
+            if !starts(left, "nan") { fail bad_toml("expected 'nan'") }
+            r.at += 3
+        },
+        _ => {
+            let digits: u64 = 0
+            while digits < left.len() && digits < 5 && is_digit(left[digits]) { digits += 1 }
+            let is_time = left.len() >= 3 && digits < left.len() && ((digits == 2 && left[2] == ':') || (digits == 4 && left[4] == '-'))
+            if is_time { r.date(text) } else { r.number(text)? }
+        },
+    }
+}
+
+priv fn TomlReader.array(mut r: TomlReader, text: [u8]) fails { BadToml } {
+    r.at += 1
+    let first = true
+    while r.at < text.len() {
+        r.gap(text)?
+        if r.at == text.len() { fail bad_toml("array is incomplete") }
+        if text[r.at] == ']' { break }
+        if text[r.at] == ',' {
+            if first { fail bad_toml("array cannot start with comma") }
+            r.at += 1
+            r.gap(text)?
+        } else if !first { fail bad_toml("array elements must be separated by commas") }
+        if r.at < text.len() && text[r.at] == ']' { break }
+        r.value(text)?
+        r.gap(text)?
+        first = false
+    }
+    r.expect(text, ']')?
+}
+
+/// Spaces, comments and line breaks.
+priv fn TomlReader.gap(mut r: TomlReader, text: [u8]) fails { BadToml } {
+    while r.at < text.len() {
+        r.spaces(text)
+        if r.at < text.len() && text[r.at] == '#' { r.comment(text)? }
+        if r.at == text.len() || (text[r.at] != '\n' && text[r.at] != '\r') { return }
+        r.line_break(text)?
+    }
+}
+
+priv fn TomlReader.inline_table(mut r: TomlReader, text: [u8]) fails { BadToml } {
+    r.at += 1
+    r.add(.Open, 0, 0)
+    let first = true
+    while r.at < text.len() {
+        r.spaces(text)
+        if r.at == text.len() { fail bad_toml("inline table is incomplete") }
+        if text[r.at] == '}' { break }
+        if !first {
+            r.expect(text, ',')?
+            r.spaces(text)
+        }
+        first = false
+        // The key comes before what is in its value.
+        let place = r.parts.len()
+        r.add(.Key, 0, 0)
+        r.parts[place].keys = r.pair(text)?
+    }
+    r.expect(text, '}')?
+    r.add(.Close, 0, 0)
+}
+
+priv fn TomlReader.add(mut r: TomlReader, token: Token, from: u64, to: u64) { r.parts.push(Part { token, from, to, keys: [] }) }
+
+priv fn TomlReader.date(mut r: TomlReader, text: [u8]) {
+    let from = r.at
+    let has_date = false
+    let has_time = false
+    let has_zone = false
+    let spaced = false
+    while r.at < text.len() {
+        let b = text[r.at]
+        if b == '-' {
+            has_date = true
+            if r.at - from >= 8 { has_zone = true }
+        } else if b == 'T' || b == 't' || b == ':' || b == '.' { has_time = true } else if b == '+' || b == 'Z' || b == 'z' { has_zone = true } else if b == ' ' {
+            if spaced || r.at + 1 >= text.len() || !is_digit(text[r.at + 1]) { break }
+            r.at += 2
+            if r.at >= text.len() { r.at -= 1 }
+            spaced = true
+            has_time = true
+        } else if !is_digit(b) { break }
+        r.at += 1
+    }
+    r.add(if !has_time { .Date } else if !has_date { .Time } else if has_zone { .ZonedDateTime } else { .DateTime }, from, r.at)
+}
+
+priv fn TomlReader.number(mut r: TomlReader, text: [u8]) fails { BadToml } {
+    let from = r.at
+    let left: [u8] = text[from..text.len()]
+    if left.len() > 2 && left[0] == '0' && left[1] != '.' && left[1] != 'e' && left[1] != 'E' {
+        r.at += 1
+        let base: u8 = match left[1] {
+            'x' => 16,
+            'o' => 8,
+            'b' => 2,
+            _ => 0,
+        }
+        if base != 0 {
+            r.at += 1
+            while r.at < text.len() && (text[r.at] == '_' || digit_of(text[r.at]) < base) { r.at += 1 }
+        }
+        r.add(.Integer, from, r.at)
+        return
+    }
+    let token = Token.Integer
+    while r.at < text.len() {
+        let b = text[r.at]
+        if b == '.' || b == 'e' || b == 'E' { token = .Float } else if b == 'i' || b == 'n' {
+            if !starts(text[r.at..text.len()], if b == 'i' { "inf" } else { "nan" }) {
+                fail bad_toml("unexpected character '${latin(b)}' while scanning for a number")
+            }
+            token = .Float
+            r.at += 3
+            break
+        } else if !is_digit(b) && b != '+' && b != '-' && b != '_' { break }
+        r.at += 1
+    }
+    if r.at == from { fail bad_toml("incomplete number") }
+    r.add(token, from, r.at)
+}
+
+/// The value of a hexadecimal digit, or 255.
+fn digit_of(b: u8) -> u8 {
+    if is_digit(b) { b - '0' } else if (b | 0x20) >= 'a' && (b | 0x20) <= 'f' { (b | 0x20) - 'a' + 10 } else { 255 }
+}
+
+priv fn TomlReader.literal(mut r: TomlReader, text: [u8]) -> Vec<u8> fails { BadToml } {
+    let from = r.at + 1
+    r.at = from
+    while r.at < text.len() {
+        let b = text[r.at]
+        if b == '\'' {
+            r.at += 1
+            return text[from..r.at - 1].to_vec()
+        }
+        if b == '\n' || b == '\r' { fail bad_toml("literal strings cannot have new lines") }
+        let size = toml_char(text, r.at)
+        if size == 0 { fail bad_toml("invalid character") }
+        r.at += size
+    }
+    fail bad_toml("unterminated literal string")
+}
+
+/// After three quotes, up to two more belong to the text. A third is an error.
+priv fn TomlReader.long_end(mut r: TomlReader, text: [u8], quote: u8) -> bool {
+    r.at += 3
+    for _ in 0..2 {
+        if r.at >= text.len() || text[r.at] != quote { return true }
+        r.at += 1
+    }
+    r.at >= text.len() || text[r.at] != quote
+}
+
+priv fn TomlReader.long_literal(mut r: TomlReader, text: [u8]) fails { BadToml } {
+    r.at += 3
+    while r.at < text.len() {
+        let b = text[r.at]
+        if b == '\'' && starts(text[r.at..text.len()], "'''") {
+            if !r.long_end(text, '\'') { fail bad_toml("''' not allowed in multiline literal string") }
+            return
+        }
+        if b == '\r' {
+            if r.at + 1 >= text.len() || text[r.at + 1] != '\n' { fail bad_toml("need a \\n after \\r") }
+            r.at += 2
+            continue
+        }
+        let size = toml_char(text, r.at)
+        if size == 0 { fail bad_toml("invalid character") }
+        r.at += size
+    }
+    fail bad_toml("multiline literal string not terminated by '''")
+}
+
+priv fn TomlReader.basic(mut r: TomlReader, text: [u8]) -> Vec<u8> fails { BadToml } {
+    let from = r.at + 1
+    r.at = from
+    let escaped = false
+    while true {
+        if r.at >= text.len() { fail bad_toml("basic string not terminated by \"") }
+        let b = text[r.at]
+        r.at += 1
+        if b == '"' { break }
+        if b == '\n' || b == '\r' { fail bad_toml("basic strings cannot have new lines") }
+        if b == '\\' {
+            if r.at == text.len() { fail bad_toml("need a character after \\") }
+            escaped = true
+            r.at += 1
+        }
+    }
+    unescape(text[from..r.at - 1], escaped, 0, false)?
+}
+
+priv fn TomlReader.long_basic(mut r: TomlReader, text: [u8]) fails { BadToml } {
+    r.at += 3
+    let from = r.at
+    let escaped = false
+    while r.at < text.len() {
+        let b = text[r.at]
+        if b == '"' && starts(text[r.at..text.len()], "\"\"\"") {
+            if !r.long_end(text, '"') { fail bad_toml("\"\"\" not allowed in multiline basic string") }
+            let body: [u8] = text[from..r.at - 3]
+            let skip: u64 = if starts(body, "\n") { 1 } else if starts(body, "\r\n") { 2 } else { 0 }
+            // An escape may look at the closing quotes too.
+            let _ = unescape(text[from + skip..r.at], escaped, 3, true)?
+            return
+        }
+        if b == '\\' {
+            if r.at + 1 >= text.len() { fail bad_toml("need a character after \\") }
+            escaped = true
+            r.at += 1
+        } else if b == '\r' {
+            if r.at + 1 >= text.len() || text[r.at + 1] != '\n' { fail bad_toml("need a \\n after \\r") }
+            r.at += 1
+        }
+        r.at += 1
+    }
+    fail bad_toml("multiline basic string not terminated by \"\"\"")
+}
+
+/// The text of a string, whose last `tail` bytes aren't part of it.
+priv fn unescape(all: [u8], escaped: bool, tail: u64, long: bool) -> Vec<u8> fails { BadToml } {
+    let end = all.len() - tail
+    let out: Vec<u8> = Vec.with_capacity(end)
+    let i: u64 = 0
+    while i < end {
+        let b = all[i]
+        if b != '\\' || !escaped {
+            let size = toml_char(all[0..end], i)
+            if size == 0 { fail bad_toml(if escaped { "invalid character ${code_of(b)}" } else { "invalid UTF-8" }) }
+            out.push_bytes(all[i..i + size])
+            i += size
+            continue
+        }
+        if long {
+            let j = i + 1
+            while j < end && (all[j] == ' ' || all[j] == '\t' || (all[j] == '\r' && all[j + 1] == '\n')) { j += 1 }
+            if j < end && all[j] == '\n' {
+                while j < end && (all[j] == ' ' || all[j] == '\t' || all[j] == '\r' || all[j] == '\n') { j += 1 }
+                i = j
+                continue
+            }
+        }
+        let c = all[i + 1]
+        i += 2
+        match c {
+            '"' | '\\' => out.push(c),
+            'b' => out.push(8),
+            'f' => out.push(12),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'e' => out.push(27),
+            'u' | 'U' => {
+                let size: u64 = if c == 'u' { 4 } else { 8 }
+                let left = all.len() - i
+                if left < size { fail bad_toml("unicode point needs $size character, not $left") }
+                let v: u32 = 0
+                for d in all[i..i + size] {
+                    if digit_of(d) > 15 { fail bad_toml("non-hex character") }
+                    v = (v << 4) | digit_of(d).to_u32()
+                }
+                if v > 0x10ffff || (v >= 0xd800 && v < 0xe000) { fail bad_toml("escape sequence is invalid Unicode code point") }
+                push_rune(mut out, v)
+                i += size
+            },
+            _ => fail bad_toml("invalid escaped character ${code_of(c)}"),
+        }
+    }
+    out
+}
+
+/// Look at the keys of inline tables, and then at numbers and dates.
+priv fn TomlReader.check_parts(r: TomlReader, text: [u8]) fails { BadToml } {
+    let open: Vec<Keys> = []
+    for p in r.parts {
+        match p.token {
+            .Open => open.push(Keys.new()),
+            .Close => open.truncate(open.len() - 1),
+            .Key => {
+                let last = open.len() - 1
+                open[last].pair(p.keys)?
+            },
+            _ => {},
+        }
+    }
+    for p in r.parts {
+        let part: [u8] = text[p.from..p.to]
+        match p.token {
+            .Integer => check_integer(part)?,
+            .Float => check_float(part)?,
+            .Date => check_date(part)?,
+            .Time => if check_time(part)? < part.len() { fail bad_toml("extra characters at the end of a local time") },
+            .DateTime => if check_date_time(part)? < part.len() { fail bad_toml("extra characters at the end of a local date time") },
+            .ZonedDateTime => check_zone(part[check_date_time(part)?..part.len()])?,
+            _ => {},
+        }
+    }
+}
+
+/// Digits without the underscores between them.
+priv fn plain_digits(b: [u8]) -> Vec<u8> fails { BadToml } {
+    let start: u64 = if !b.is_empty() && (b[0] == '+' || b[0] == '-') { 1 } else { 0 }
+    if start >= b.len() { return b.to_vec() }
+    if b[start] == '_' { fail bad_toml("number cannot start with underscore") }
+    if b[b.len() - 1] == '_' { fail bad_toml("number cannot end with underscore") }
+    let i = std.bytes.find_byte(b, 0, b.len(), '_')
+    let out = b[0..i].to_vec()
+    let before = false
+    i += 1
+    while i < b.len() {
+        if b[i] == '_' {
+            if !before { fail bad_toml("number must have at least one digit between underscores") }
+            before = false
+        } else {
+            before = true
+            out.push(b[i])
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn check_integer(b: [u8]) fails { BadToml } {
+    let base: u64 = if b.len() > 2 && b[0] == '0' { if b[1] == 'x' { 16 } else if b[1] == 'o' { 8 } else { 2 } } else { 10 }
+    let name = match base {
+        16 => "hexadecimal",
+        8 => "octal",
+        2 => "binary",
+        _ => "decimal",
+    }
+    let digits = plain_digits(b[if base == 10 { 0u64 } else { 2u64 }..b.len()])?
+    let at: u64 = if !digits.is_empty() && (digits[0] == '+' || digits[0] == '-') { 1 } else { 0 }
+    if base == 10 && digits.len() > at + 1 && digits[at] == '0' { fail bad_toml("leading zero not allowed on decimal number") }
+    let v: u64 = 0
+    let most: u64 = if at == 1 && digits[0] == '-' { 1u64 << 63 } else { (1u64 << 63) - 1 }
+    let flaw = if at == digits.len() { "invalid syntax" } else { "" }
+    for d in digits[at..digits.len()] {
+        let digit = digit_of(d).to_u64()
+        if digit >= base {
+            flaw = "invalid syntax"
+            break
+        }
+        if flaw.is_empty() { if v > (most - digit) / base { flaw = "value out of range" } else { v = v * base + digit } }
+    }
+    if !flaw.is_empty() { fail bad_toml("couldn't parse $name number: strconv.ParseInt: parsing ${quoted(digits)}: $flaw") }
+}
+
+priv fn check_float(b: [u8]) fails { BadToml } {
+    if b.len() == 4 && (b[0] == '+' || b[0] == '-') && b[1..4] == b"nan" { return }
+    if b[0] == '_' { fail bad_toml("number cannot start with underscore") }
+    if b[b.len() - 1] == '_' { fail bad_toml("number cannot end with underscore") }
+    let c: Vec<u8> = []
+    if std.bytes.find_byte(b, 0, b.len(), '_') < b.len() {
+        let before = false
+        for i in 0..b.len() {
+            let next = if i + 1 < b.len() { b[i + 1] } else { 0u8 }
+            match b[i] {
+                '_' => {
+                    if !before { fail bad_toml("number must have at least one digit between underscores") }
+                    if next == 'e' || next == 'E' { fail bad_toml("cannot have underscore before exponent") }
+                    before = false
+                    continue
+                },
+                '+' | '-' => before = false,
+                'e' | 'E' => if next == '_' { fail bad_toml("cannot have underscore after exponent") },
+                '.' => {
+                    if next == '_' { fail bad_toml("cannot have underscore after decimal point") }
+                    if i > 0 && b[i - 1] == '_' { fail bad_toml("cannot have underscore before decimal point") }
+                },
+                _ => before = true,
+            }
+            c.push(b[i])
+        }
+    } else { c = b.to_vec() }
+    let n = c.len()
+    if c[0] == '.' { fail bad_toml("float cannot start with a dot") }
+    if c[n - 1] == '.' { fail bad_toml("float cannot end with a dot") }
+    let dot = false
+    for i in 0..n {
+        if c[i] != '.' { continue }
+        if dot { fail bad_toml("float can have at most one decimal point") }
+        if !is_digit(c[i - 1]) { fail bad_toml("float decimal point must be preceded by a digit") }
+        if !is_digit(c[i + 1]) { fail bad_toml("float decimal point must be followed by a digit") }
+        dot = true
+    }
+    let start: u64 = if c[0] == '+' || c[0] == '-' { 1 } else { 0 }
+    if start + 1 < n && c[start] == '0' && is_digit(c[start + 1]) { fail bad_toml("float integer part cannot have leading zeroes") }
+    let left: [u8] = c[start..n]
+    if left == b"inf" { return }
+    // Digits, a fraction and an exponent, in this order.
+    let i: u64 = 0
+    while i < left.len() && (is_digit(left[i]) || left[i] == '.') { i += 1 }
+    let ok = i > 0
+    if i < left.len() {
+        ok = ok && (left[i] | 0x20) == 'e'
+        i += 1
+        if i < left.len() && (left[i] == '+' || left[i] == '-') { i += 1 }
+        ok = ok && i < left.len()
+        while i < left.len() && is_digit(left[i]) { i += 1 }
+        ok = ok && i == left.len()
+    }
+    if !ok { fail bad_toml("unable to parse float: strconv.ParseFloat: parsing ${quoted(c)}: invalid syntax") }
+    if (std.num.parse_f64(std.text.from_utf8_lossy(left)) ?? 0.0) > 1.7976931348623157e308 {
+        fail bad_toml("unable to parse float: strconv.ParseFloat: parsing ${quoted(c)}: value out of range")
+    }
+}
+
+priv fn toml_digits(b: [u8]) -> i64 fails { BadToml } {
+    let v: i64 = 0
+    for d in b {
+        if !is_digit(d) { fail bad_toml("expected digit (0-9)") }
+        v = v * 10 + (d - '0').to_i64()
+    }
+    v
+}
+
+priv fn check_date(b: [u8]) fails { BadToml } {
+    if b.len() != 10 || b[4] != '-' || b[7] != '-' { fail bad_toml("dates are expected to have the format YYYY-MM-DD") }
+    let year = toml_digits(b[0..4])?
+    let month = toml_digits(b[5..7])?
+    let day = toml_digits(b[8..10])?
+    if month < 1 || month > 12 || day < 1 || day > month_length(year, month) { fail bad_toml("impossible date") }
+}
+
+/// Check a time, and return where it ends.
+priv fn check_time(b: [u8]) -> u64 fails { BadToml } {
+    if b.len() < 8 { fail bad_toml("times are expected to have the format HH:MM:SS[.NNNNNN]") }
+    if toml_digits(b[0..2])? > 23 { fail bad_toml("hour cannot be greater 23") }
+    if b[2] != ':' { fail bad_toml("expecting colon between hours and minutes") }
+    if toml_digits(b[3..5])? > 59 { fail bad_toml("minutes cannot be greater 59") }
+    if b[5] != ':' { fail bad_toml("expecting colon between minutes and seconds") }
+    if toml_digits(b[6..8])? > 60 { fail bad_toml("seconds cannot be greater 60") }
+    if b.len() == 8 || b[8] != '.' { return 8 }
+    let end: u64 = 9
+    while end < b.len() && is_digit(b[end]) { end += 1 }
+    if end == 9 { fail bad_toml(if b.len() > 9 { "need at least one digit after fraction point" } else { "nanoseconds need at least one digit" }) }
+    end
+}
+
+priv fn check_date_time(b: [u8]) -> u64 fails { BadToml } {
+    if b.len() < 11 { fail bad_toml("local datetimes are expected to have the format YYYY-MM-DDTHH:MM:SS[.NNNNNNNNN]") }
+    check_date(b[0..10])?
+    if b[10] != 'T' && b[10] != 't' && b[10] != ' ' { fail bad_toml("datetime separator is expected to be T or a space") }
+    check_time(b[11..b.len()])? + 11
+}
+
+priv fn check_zone(b: [u8]) fails { BadToml } {
+    if b.is_empty() { return }
+    if b[0] == 'Z' || b[0] == 'z' {
+        if b.len() > 1 { fail bad_toml("extra bytes at the end of the timezone") }
+        return
+    }
+    if b.len() != 6 { fail bad_toml("invalid date-time timezone") }
+    if b[0] != '+' && b[0] != '-' { fail bad_toml("invalid timezone offset character") }
+    if b[3] != ':' { fail bad_toml("expected a : separator") }
+    if toml_digits(b[1..3])? > 23 { fail bad_toml("invalid timezone offset hours") }
+    if toml_digits(b[4..6])? > 59 { fail bad_toml("invalid timezone offset minutes") }
+}
+
+priv fn Keys.new() -> Keys { Keys { entries: [Entry { child: 0, next: 0, name: [], kind: .Table, explicit: false, by_key: false }], current: 0 } }
+
+/// The child with this name, or 0.
+priv fn Keys.find(k: Keys, parent: u64, name: [u8]) -> u64 {
+    let i = k.entries[parent].child
+    while i != 0 && k.entries[i].name != name { i = k.entries[i].next }
+    i
+}
+
+priv fn Keys.create(mut k: Keys, parent: u64, name: [u8], kind: Seen, explicit: bool, by_key: bool) -> u64 {
+    let at = k.entries.len()
+    k.entries.push(Entry { child: 0, next: k.entries[parent].child, name: name.to_vec(), kind, explicit, by_key })
+    k.entries[parent].child = at
+    at
+}
+
+/// Nothing may be added to the tables that keys made in the table that ends.
+priv fn Keys.settle(mut k: Keys, parent: u64) {
+    let i = k.entries[parent].child
+    while i != 0 {
+        if k.entries[i].by_key {
+            k.entries[i].explicit = true
+            k.entries[i].by_key = false
+        }
+        k.settle(i)
+        i = k.entries[i].next
+    }
+}
+
+priv fn Seen.name(kind: Seen) -> str {
+    match kind {
+        .Value => "value",
+        .Table => "table",
+        .ArrayTable => "array table",
+    }
+}
+
+/// Find the table that the last of `names` is in.
+priv fn Keys.walk(mut k: Keys, names: Vec<Vec<u8>>) -> u64 fails { BadToml } {
+    k.settle(k.current)
+    let parent: u64 = 0
+    for n in 0..names.len() - 1 {
+        let i = k.find(parent, names[n])
+        if i == 0 { i = k.create(parent, names[n], .Table, false, false) } else if k.entries[i].kind == .Value {
+            fail bad_toml("expected ${goregexp.lossy(names[n])} to be a table, not a value")
+        }
+        parent = i
+    }
+    parent
+}
+
+priv fn Keys.table(mut k: Keys, names: Vec<Vec<u8>>) fails { BadToml } {
+    let parent = k.walk(names)?
+    let name: [u8] = names[names.len() - 1]
+    let i = k.find(parent, name)
+    if i == 0 { i = k.create(parent, name, .Table, true, false) } else {
+        let kind = k.entries[i].kind
+        if kind != .Table { fail bad_toml("key ${goregexp.lossy(name)} should be a table, not a ${kind.name()}") }
+        if k.entries[i].explicit { fail bad_toml("table ${goregexp.lossy(name)} already exists") }
+        k.entries[i].explicit = true
+    }
+    k.current = i
+}
+
+priv fn Keys.array_table(mut k: Keys, names: Vec<Vec<u8>>) fails { BadToml } {
+    let parent = k.walk(names)?
+    let name: [u8] = names[names.len() - 1]
+    let i = k.find(parent, name)
+    if i == 0 { i = k.create(parent, name, .ArrayTable, true, false) } else {
+        let kind = k.entries[i].kind
+        // The original mixes up the name and the kind.
+        if kind != .ArrayTable { fail bad_toml("key ${kind.name()} already exists as a ${goregexp.lossy(name)},  but should be an array table") }
+        k.entries[i].child = 0
+    }
+    k.current = i
+}
+
+priv fn Keys.pair(mut k: Keys, names: Vec<Vec<u8>>) fails { BadToml } {
+    let parent = k.current
+    for n in 0..names.len() {
+        let i = k.find(parent, names[n])
+        if i == 0 { i = k.create(parent, names[n], .Table, false, true) } else {
+            let name = goregexp.lossy(names[n])
+            let kind = k.entries[i].kind
+            if n + 1 == names.len() { fail bad_toml("key $name is already defined") }
+            if kind != .Table { fail bad_toml("expected $name to be a table, not a ${kind.name()}") }
+            if k.entries[i].explicit { fail bad_toml("cannot redefine table $name that has already been explicitly defined") }
+        }
+        parent = i
+    }
+    k.entries[parent].kind = .Value
+}

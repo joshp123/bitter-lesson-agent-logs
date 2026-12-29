@@ -1,0 +1,3635 @@
+namespace bitter_logs
+
+// End-to-end Blood tests for every archive primitive.
+// Follows Anomaly convention: *_tests.blood, zero pub items, sentence titles.
+
+test "config-as-code validates and round-trips through protobuf preserving unknown fields" {
+    let cfg = example_workstation_config()
+    validate_config(cfg)?
+
+    let encoded = encode_archive_config(cfg)
+    let ext_w = proto.Writer.new()
+    ext_w.raw(encoded.view_of())
+    ext_w.uint64(99u32, 42u64)
+    let with_unknown = ext_w.finish()
+
+    let decoded = decode_archive_config(with_unknown.view_of())?
+    assert(decoded.stream_id == "workstation")
+    assert(decoded.roots.len() == 2)
+    assert(decoded.sqlite_page_deltas)
+    assert(decoded.prune_spool_after_replicate)
+    let reencoded = encode_archive_config(decoded)
+    assert(reencoded.len() == with_unknown.len())
+}
+
+test "required_features hard-blocks unknown mandatory bits" {
+    let blocked = match try validate_required_features(1u64 << 60u64) {
+        .Err(Error { kind: .UnsupportedRequiredFeatures, .. }) => true
+        _ => false
+    }
+    assert(blocked)
+}
+
+test "packfile seal verifies cleanly and detects single-byte payload corruption" {
+    provide { Native } {
+        let pb = pack_builder_new(0u64)
+        let a = std.bytes.of_str("{\"role\":\"user\",\"text\":\"repeated repeated repeated payload A\"}\n")
+        let b = std.bytes.of_str("{\"role\":\"assistant\",\"text\":\"repeated repeated repeated payload B\"}\n")
+        let _ = pack_builder_add_chunk(mut pb, blake3_hex(a.view_of()), a.view_of())
+        let _ = pack_builder_add_chunk(mut pb, blake3_hex(b.view_of()), b.view_of())
+
+        let policy = PackPolicy { zstd_level: 3u32, zstd_window_log: 27u32 }
+        let (pack_id, pack_bytes, _footer) = seal_pack_bytes(pb, policy, 1_700_000_000_000_000_000i64)?
+        let verified = verify_pack_full(pack_bytes.view_of(), pack_id)?
+        assert(verified.chunks.len() == 2)
+
+        let corrupted = pack_bytes.clone()
+        corrupted[20] = corrupted[20] ^ 0xffu8
+        let detected = match try verify_pack_full(corrupted.view_of(), pack_id) {
+            .Err(Error { kind: .BadChecksum, .. }) => true
+            _ => false
+        }
+        assert(detected)
+    }
+}
+
+test "live WAL SQLite captures incremental page deltas and restores integrity-checked generations" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-sqlite-")?
+        defer tmp.close_quiet()
+
+        let base = tmp.path()
+        let src_dir = "${base}/src"
+        let spool = "${base}/spool"
+        let archive = "${base}/archive"
+        let out1 = "${base}/restore-1"
+        let out2 = "${base}/restore-2"
+        std.sys.Fs.make_dir_all(src_dir)?
+
+        let db_path = "${src_dir}/state.sqlite"
+        sqlite_exec_sql(
+            db_path,
+            "PRAGMA journal_mode=WAL; CREATE TABLE messages(id INTEGER PRIMARY KEY, body TEXT); WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x<200) INSERT INTO messages(body) SELECT printf('row-%04d-padding-payload-to-span-multiple-pages-%040d', x, x) FROM cnt;",
+        )?
+
+        let cfg = ArchiveConfig {
+            stream_id: "mac-wal",
+            repo_dir: spool.clone(),
+            roots: [RootSpec { name: "t3", path: src_dir.clone() }],
+            sqlite_page_deltas: true,
+        }
+
+        // Gen 1: full consistent snapshot of live WAL DB.
+        let (c1, t1) = run_capture(cfg)?
+        assert(c1.sequence == 1u64)
+        assert(t1.sqlite_pages_total >= 4u64)
+        assert(t1.sqlite_pages_skipped == 0u64)
+
+        // Mutate only 2 rows in WAL mode -> Gen 2 must skip unchanged pages!
+        sqlite_exec_sql(
+            db_path,
+            "INSERT INTO messages(body) VALUES ('late-row-201'), ('late-row-202');",
+        )?
+        let (c2, t2) = run_capture(cfg)?
+        assert(c2.sequence == 2u64)
+        assert(t2.sqlite_pages_total >= 4u64)
+        assert(t2.sqlite_pages_skipped > 0u64)
+        assert(t2.sqlite_pages_skipped < t2.sqlite_pages_total)
+
+        // Replicate to archive and verify all packs + chains.
+        init_repo(archive)?
+        let targets: Vec<ReplicationTarget> = [.LocalDir { path: archive.clone() }]
+        let (rep, _rt) = replicate_to_targets(spool, targets.view_of(), "", false)?
+        assert(rep.manifests_committed == 2u64)
+        let (ver, _vt) = verify_repository(archive, "")?
+        assert(ver.sqlite_dbs_verified == 2u64)
+
+        // Restore Gen 1 and Gen 2 -> both must pass PRAGMA integrity_check with exact row counts!
+        let (_r1, _e1) = read_extract_generation(archive, "mac-wal", .Some(1u64), out1)?
+        let (_r2, _e2) = read_extract_generation(archive, "mac-wal", .Some(2u64), out2)?
+        let rows_gen1 = sqlite_query_int("${out1}/t3/state.sqlite", "SELECT count(*) FROM messages;")?
+        let rows_gen2 = sqlite_query_int("${out2}/t3/state.sqlite", "SELECT count(*) FROM messages;")?
+        assert(rows_gen1 == 200i64)
+        assert(rows_gen2 == 202i64)
+    }
+}
+
+test "dual-target replication prunes local spool packs while preserving future deduplication" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-spool-")?
+        defer tmp.close_quiet()
+
+        let base = tmp.path()
+        let src_dir = "${base}/src"
+        let spool = "${base}/spool"
+        let hub = "${base}/hub-copy"
+        let nas = "${base}/nas-copy"
+        let restored = "${base}/restored"
+        std.sys.Fs.make_dir_all("${src_dir}/empty-folder")?
+
+        let raw_jsonl = "{\"timestamp\":\"2026-12-01T10:00:00Z\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hello world\"}}\n"
+        std.sys.Fs.write_durable("${src_dir}/session.jsonl", std.bytes.of_str(raw_jsonl).view_of(), .Stable)?
+        let zst_raw = zstd_compress_bytes(std.bytes.of_str("{\"codex\":1}\n").view_of(), 3u32, 20u32)?
+        std.sys.Fs.write_durable("${src_dir}/rollout.jsonl.zst", zst_raw.view_of(), .Stable)?
+        restore_symlink("session.jsonl", "${src_dir}/latest.link")?
+
+        let cfg = ArchiveConfig {
+            stream_id: "laptop",
+            repo_dir: spool.clone(),
+            roots: [RootSpec { name: "logs", path: src_dir.clone() }],
+        }
+        let (_c1, _t1) = run_capture(cfg)?
+        let before_packs = store_list_pack_ids(spool)?
+        assert(before_packs.len() == 1u64)
+
+        // Replicate to BOTH independent copies with --prune-spool enabled.
+        init_repo(hub)?
+        init_repo(nas)?
+        let targets: Vec<ReplicationTarget> = [
+            .LocalDir { path: hub.clone() },
+            .LocalDir { path: nas.clone() },
+        ]
+        let (rep, _rt) = replicate_to_targets(spool, targets.view_of(), "", true)?
+        assert(rep.spool_packs_pruned == 1u64)
+
+        // Local spool now holds ZERO pack files!
+        let after_packs = store_list_pack_ids(spool)?
+        assert(after_packs.is_empty())
+
+        // Both hub and nas verify cleanly and restore untouched .zst + symlink + empty dir.
+        let (vh, _) = verify_repository(hub, "")?
+        let (vn, _) = verify_repository(nas, "")?
+        assert(vh.packs_verified == 1u64)
+        assert(vn.packs_verified == 1u64)
+        let (_, _) = read_extract_generation(nas, "laptop", .Some(1u64), restored)?
+        let got_zst = std.sys.Fs.read("${restored}/logs/rollout.jsonl.zst")?
+        assert(blake3_hex(got_zst.view_of()) == blake3_hex(zst_raw.view_of()))
+        assert(std.sys.Fs.read_link("${restored}/logs/latest.link")? == "session.jsonl")
+        assert(std.sys.Fs.lstat("${restored}/logs/empty-folder")?.kind is .Dir)
+
+        // Second capture with zero changes is a zero-manifest no-op returning seq 1!
+        let (c2, t2) = run_capture(cfg)?
+        assert(c2.sequence == 1u64)
+        assert(c2.already_committed)
+        assert(t2.packs_sealed == 0u64)
+        assert(t2.chunks_deduped == t2.chunks_total)
+
+        // Appending a new file with existing content deduplicates 100% from index/chunks.sqlite!
+        std.sys.Fs.write_durable("${src_dir}/session-copy.jsonl", std.bytes.of_str(raw_jsonl).view_of(), .Stable)?
+        let (c3, t3) = run_capture(cfg)?
+        assert(c3.sequence == 2u64)
+        assert(!c3.already_committed)
+        assert(t3.packs_sealed == 0u64)
+        assert(t3.chunks_deduped == t3.chunks_total)
+    }
+}
+
+test "incremental Blood projector masks gitleaks secrets, splits conversation from tool output, and uses durable cursor" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-project-")?
+        defer tmp.close_quiet()
+
+        let base = tmp.path()
+        let src_dir = "${base}/src"
+        let repo = "${base}/repo"
+        let proj = "${base}/proj"
+        std.sys.Fs.make_dir_all(src_dir)?
+
+        // Synthetic secret matching gitleaks github-pat rule (constructed dynamically so git hooks don't trip).
+        let tok_prefix = "ghp_"
+        let fake_pat = "${tok_prefix}1234567890abcdef1234567890abcdef1234"
+        let session_jsonl = "{\"timestamp\":\"2026-12-01T10:00:00Z\",\"type\":\"user\",\"cwd\":\"/work/demo\",\"message\":{\"role\":\"user\",\"content\":\"Use token ${fake_pat} please\"}}\n{\"timestamp\":\"2026-12-01T10:00:05Z\",\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Running check.\"},{\"type\":\"tool_result\",\"content\":\"output with ${fake_pat}\"}]}}\n"
+        std.sys.Fs.write_durable("${src_dir}/s1.jsonl", std.bytes.of_str(session_jsonl).view_of(), .Stable)?
+        // Non-JSONL binary blob must be withheld (fail-closed on privacy).
+        std.sys.Fs.write_durable("${src_dir}/blob.bin", [0u8, 1u8, 2u8, 255u8], .Stable)?
+
+        let cfg = ArchiveConfig {
+            stream_id: "host-a",
+            repo_dir: repo.clone(),
+            roots: [RootSpec { name: "claude", path: src_dir.clone() }],
+        }
+        let (_c, _t) = run_capture(cfg)?
+
+        let (p1, _pt1) = run_project(repo, proj, "")?
+        assert(p1.batches_processed == 1u64)
+        assert(p1.files_projected == 1u64)
+        assert(p1.files_withheld_unknown == 1u64)
+        assert(p1.secrets_masked >= 2u64)
+
+        let conv = std.sys.Fs.read_text("${proj}/conversation/host-a/claude/s1.txt")?
+        let ctx = std.sys.Fs.read_text("${proj}/tool-output-and-context/host-a/claude/s1.txt")?
+        assert(conv.contains("[secret]"))
+        assert(!conv.contains(fake_pat))
+        assert(conv.contains("Running check."))
+        assert(ctx.contains("[secret]"))
+        assert(!ctx.contains(fake_pat))
+
+        // Second run must advance zero batches because durable cursor is already at HEAD!
+        let (p2, _pt2) = run_project(repo, proj, "")?
+        assert(p2.batches_processed == 0u64)
+    }
+}
+
+test "fencing rejects stale epoch and durable retry succeeds beyond HEAD" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-fence-")?
+        defer tmp.close_quiet()
+
+        let repo = "${tmp.path()}/repo"
+        init_repo(repo)?
+
+        let h1 = issue_writer_epoch(repo, "s1")?
+        assert(h1.writer_epoch == 1u64)
+        let batch_a = blake3_hex(std.bytes.of_str("batch-a").view_of())
+        let m1 = encode_commit_batch(CommitBatch {
+            stream_id: "s1",
+            writer_epoch: 1u64,
+            sequence: 1u64,
+            prev_batch_digest: "",
+            expected_parent_digest: "",
+            batch_id: batch_a.clone(),
+            committed_at_unix_ns: 100i64,
+        })
+        let r1 = store_commit_manifest(repo, m1.view_of(), true)?
+        assert(!r1.already_committed)
+
+        let h2 = issue_writer_epoch(repo, "s1")?
+        assert(h2.writer_epoch == 2u64)
+        let batch_b = blake3_hex(std.bytes.of_str("batch-b").view_of())
+        let m2 = encode_commit_batch(CommitBatch {
+            stream_id: "s1",
+            writer_epoch: 2u64,
+            sequence: 2u64,
+            prev_batch_digest: r1.committed_digest.clone(),
+            expected_parent_digest: r1.committed_digest.clone(),
+            batch_id: batch_b,
+            committed_at_unix_ns: 200i64,
+        })
+        let r2 = store_commit_manifest(repo, m2.view_of(), true)?
+        assert(!r2.already_committed)
+
+        // Retry of batch_a AFTER HEAD advanced to seq 2 succeeds idempotently!
+        let retry_a = store_commit_manifest(repo, m1.view_of(), true)?
+        assert(retry_a.already_committed)
+        assert(retry_a.committed_digest == r1.committed_digest)
+
+        // Stale epoch 1 trying to commit batch_c is FENCED!
+        let batch_c = blake3_hex(std.bytes.of_str("batch-c").view_of())
+        let m3 = encode_commit_batch(CommitBatch {
+            stream_id: "s1",
+            writer_epoch: 1u64,
+            sequence: 3u64,
+            prev_batch_digest: r2.committed_digest.clone(),
+            expected_parent_digest: r2.committed_digest.clone(),
+            batch_id: batch_c,
+            committed_at_unix_ns: 300i64,
+        })
+        let fenced = match try store_commit_manifest(repo, m3.view_of(), true) {
+            .Err(Error { kind: .FencedEpoch, .. }) => true
+            _ => false
+        }
+        assert(fenced)
+    }
+}
+
+test "multi-segment SQLite stays small in manifest and skips unchanged DB with zero page reads" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-seg-sqlite-")?
+        defer tmp.close_quiet()
+
+        let base = tmp.path()
+        let src_dir = "${base}/src"
+        let spool = "${base}/spool"
+        let archive = "${base}/archive"
+        let out1 = "${base}/out1"
+        let out3 = "${base}/out3"
+        std.sys.Fs.make_dir_all(src_dir)?
+
+        // Create a WAL SQLite DB exceeding 1,024 pages (~5 MiB) so multiple SqlitePageSegments are produced.
+        let db_path = "${src_dir}/big.sqlite"
+        sqlite_exec_sql(
+            db_path,
+            "PRAGMA page_size=4096; PRAGMA journal_mode=WAL; CREATE TABLE items(id INTEGER PRIMARY KEY, payload TEXT); WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x<1300) INSERT INTO items(payload) SELECT printf('row-%05d-', x) || hex(zeroblob(1800)) FROM cnt;",
+        )?
+
+        let cfg = ArchiveConfig {
+            stream_id: "seg-host",
+            repo_dir: spool.clone(),
+            roots: [RootSpec { name: "db", path: src_dir.clone() }],
+            sqlite_page_deltas: true,
+        }
+
+        // Gen 1: multi-segment snapshot; manifest must stay tiny (< 8 KiB) with 0 inline pages.
+        let (c1, t1) = run_capture(cfg)?
+        assert(c1.sequence == 1u64)
+        assert(t1.sqlite_pages_total > 1024u64)
+        let manifests = list_stream_manifests(spool, "seg-host")?
+        assert(manifests.len() == 1u64)
+        let m1_bytes = std.sys.Fs.read(manifests[0].path)?
+        assert(m1_bytes.len() < 8192u64)
+        assert(manifests[0].batch.entries[1].sqlite_pages.is_empty())
+        assert(manifests[0].batch.entries[1].sqlite_segments.len() >= 2u64)
+
+        // Gen 2: unchanged DB must read 0 pages, seal 0 packs, and emit 0 manifests!
+        let (c2, t2) = run_capture(cfg)?
+        assert(c2.sequence == 1u64)
+        assert(c2.already_committed)
+        assert(t2.sqlite_pages_total == 0u64)
+        assert(t2.packs_sealed == 0u64)
+
+        // Mutate 1 row -> delta capture becomes seq 2 and skips >1000 unchanged pages!
+        sqlite_exec_sql(db_path, "INSERT INTO items(payload) VALUES ('one-new-row');")?
+        let (c3, t3) = run_capture(cfg)?
+        assert(c3.sequence == 2u64)
+        assert(t3.sqlite_pages_skipped > 1000u64)
+
+        let archive2 = "${base}/archive2"
+        init_repo(archive)?
+        init_repo(archive2)?
+        let targets: Vec<ReplicationTarget> = [
+            .LocalDir { path: archive.clone() },
+            .LocalDir { path: archive2.clone() },
+        ]
+        let (_rep, _) = replicate_to_targets(spool, targets.view_of(), "", true)?
+        let (ver, _) = verify_repository(archive, "")?
+        assert(ver.sqlite_dbs_verified == 2u64)
+
+        let (_, _) = read_extract_generation(archive, "seg-host", .Some(1u64), out1)?
+        let (_, _) = read_extract_generation(archive, "seg-host", .Some(2u64), out3)?
+        assert(sqlite_query_int("${out1}/db/big.sqlite", "SELECT count(*) FROM items;")? == 1300i64)
+        assert(sqlite_query_int("${out3}/db/big.sqlite", "SELECT count(*) FROM items;")? == 1301i64)
+    }
+}
+
+test "truncated destination pack is detected and repaired before pruning spool" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-trunc-pack-")?
+        defer tmp.close_quiet()
+
+        let base = tmp.path()
+        let src_dir = "${base}/src"
+        let spool = "${base}/spool"
+        let dst = "${base}/dst"
+        let restored = "${base}/restored"
+        std.sys.Fs.make_dir_all(src_dir)?
+        std.sys.Fs.write_durable("${src_dir}/chat.jsonl", std.bytes.of_str("{\"role\":\"user\",\"content\":\"precious\"}\n").view_of(), .Stable)?
+
+        let cfg = ArchiveConfig {
+            stream_id: "repair-host",
+            repo_dir: spool.clone(),
+            roots: [RootSpec { name: "logs", path: src_dir.clone() }],
+        }
+        let (_, _) = run_capture(cfg)?
+        let dst2 = "${base}/dst2"
+        init_repo(dst)?
+        init_repo(dst2)?
+        let targets: Vec<ReplicationTarget> = [
+            .LocalDir { path: dst.clone() },
+            .LocalDir { path: dst2.clone() },
+        ]
+        let (r1, _) = replicate_to_targets(spool, targets.view_of(), "", false)?
+        assert(r1.packs_transferred == 2u64)
+
+        // Corrupt/truncate the destination pack to 16 bytes!
+        let dst_packs = store_list_pack_ids(dst)?
+        assert(dst_packs.len() == 1u64)
+        let corrupt_path = pack_file_path(dst, dst_packs[0])
+        std.sys.Fs.write_durable(corrupt_path, [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8], .Stable)?
+
+        // Replicate WITH --prune-spool (2 independent targets) MUST detect the corruption, re-transfer the intact pack, and pass verify!
+        let (r2, _) = replicate_to_targets(spool, targets.view_of(), "", true)?
+        assert(r2.packs_transferred == 1u64)
+        assert(r2.spool_packs_pruned == 1u64)
+
+        let (ver, _) = verify_repository(dst, "")?
+        assert(ver.packs_verified == 1u64)
+        let (_, _) = read_extract_generation(dst, "repair-host", .Some(1u64), restored)?
+        assert(std.sys.Fs.read_text("${restored}/logs/chat.jsonl")?.contains("precious"))
+    }
+}
+
+test "crash between seen marker and HEAD self-heals on retry and deleting latest manifest fails verify" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-crash-heal-")?
+        defer tmp.close_quiet()
+
+        let repo = "${tmp.path()}/repo"
+        init_repo(repo)?
+        let _ = issue_writer_epoch(repo, "s1")?
+
+        let batch_1 = blake3_hex(std.bytes.of_str("b1").view_of())
+        let m1 = encode_commit_batch(CommitBatch {
+            stream_id: "s1",
+            writer_epoch: 1u64,
+            sequence: 1u64,
+            prev_batch_digest: "",
+            expected_parent_digest: "",
+            batch_id: batch_1,
+            committed_at_unix_ns: 100i64,
+        })
+        let r1 = store_commit_manifest(repo, m1.view_of(), true)?
+
+        // Simulate crash between writing seen/<batch_id> and updating HEAD by removing HEAD.
+        std.sys.Fs.remove("${stream_dir(repo, "s1")}/HEAD")?
+        assert(read_stream_head(repo, "s1")?.sequence == 0u64)
+
+        // Retrying m1 must self-heal HEAD back to seq 1 so seq 2 succeeds cleanly!
+        let r1_retry = store_commit_manifest(repo, m1.view_of(), true)?
+        assert(r1_retry.already_committed)
+        assert(read_stream_head(repo, "s1")?.sequence == 1u64)
+
+        let batch_2 = blake3_hex(std.bytes.of_str("b2").view_of())
+        let m2 = encode_commit_batch(CommitBatch {
+            stream_id: "s1",
+            writer_epoch: 1u64,
+            sequence: 2u64,
+            prev_batch_digest: r1.committed_digest.clone(),
+            expected_parent_digest: r1.committed_digest.clone(),
+            batch_id: batch_2,
+            committed_at_unix_ns: 200i64,
+        })
+        let _r2 = store_commit_manifest(repo, m2.view_of(), true)?
+        let (v_ok, _) = verify_repository(repo, "s1")?
+        assert(v_ok.manifests_verified == 2u64)
+
+        // Deleting latest manifest while HEAD points to seq 2 MUST fail verify!
+        std.sys.Fs.remove(manifest_file_path(repo, "s1", 1u64, 2u64))?
+        let failed = match try verify_repository(repo, "s1") {
+            .Err(Error { kind: .BrokenManifestChain, .. }) => true
+            _ => false
+        }
+        assert(failed)
+    }
+}
+
+test "restore into directory containing earlier symlink never writes outside output directory" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-symlink-safe-")?
+        defer tmp.close_quiet()
+
+        let base = tmp.path()
+        let src = "${base}/src"
+        let outside = "${base}/outside"
+        let repo = "${base}/repo"
+        let out = "${base}/out"
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.Fs.make_dir_all(outside)?
+
+        // Gen 1: symlink pointing outside.
+        restore_symlink(outside, "${src}/escape")?
+        let cfg = ArchiveConfig {
+            stream_id: "sym-host",
+            repo_dir: repo.clone(),
+            roots: [RootSpec { name: "logs", path: src.clone() }],
+        }
+        let (_, _) = run_capture(cfg)?
+
+        // Gen 2: replace symlink with real directory and file.
+        std.sys.Fs.remove("${src}/escape")?
+        std.sys.Fs.make_dir_all("${src}/escape")?
+        std.sys.Fs.write_durable("${src}/escape/file.txt", std.bytes.of_str("inside-only").view_of(), .Stable)?
+        let (_, _) = run_capture(cfg)?
+
+        // Restore Gen 1 into `out`, then attempt Gen 2 into the SAME `out` with overwrite=true:
+        // MUST STILL fail closed (.UnsafeRelativePath) instead of traversing the symlink!
+        let (_, _) = read_extract_generation(repo, "sym-host", .Some(1u64), out)?
+        let blocked = match try read_extract_generation_with_policy(
+            repo,
+            "sym-host",
+            .Some(2u64),
+            out,
+            ExtractPolicy { allow_gaps: false, overwrite: true },
+        ) {
+            .Err(Error { kind: .UnsafeRelativePath, .. }) => true
+            _ => false
+        }
+        assert(blocked)
+        assert(!std.sys.Fs.exists("${outside}/file.txt")?)
+
+        // Restoring Gen 2 into a fresh directory succeeds cleanly.
+        let fresh_out = "${base}/out-fresh"
+        let (_, _) = read_extract_generation(repo, "sym-host", .Some(2u64), fresh_out)?
+        assert(std.sys.Fs.read_text("${fresh_out}/logs/escape/file.txt")? == "inside-only")
+    }
+}
+
+test "missing root records explicit UnresolvedGap and ordinary -journal file is captured byte-exact" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-gap-journal-")?
+        defer tmp.close_quiet()
+
+        let base = tmp.path()
+        let src = "${base}/src"
+        let repo = "${base}/repo"
+        let out = "${base}/out"
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.Fs.write_durable("${src}/notes-journal", std.bytes.of_str("ordinary diary entry\n").view_of(), .Stable)?
+
+        let cfg = ArchiveConfig {
+            stream_id: "gap-host",
+            repo_dir: repo.clone(),
+            roots: [
+                RootSpec { name: "real", path: src.clone() },
+                RootSpec { name: "absent", path: "${base}/does-not-exist" },
+            ],
+            sqlite_page_deltas: true,
+        }
+        let (_c, t) = run_capture(cfg)?
+        assert(t.gaps_recorded == 1u64)
+
+        let manifests = list_stream_manifests(repo, "gap-host")?
+        assert(manifests[0].batch.gaps.len() == 1u64)
+        assert(manifests[0].batch.gaps[0].reason == "configured_root_missing")
+
+        // Default restore MUST fail closed when a generation has unresolved gaps!
+        let gap_blocked = match try read_extract_generation(repo, "gap-host", .Some(1u64), out) {
+            .Err(Error { kind: .BrokenManifestChain, .. }) => true
+            _ => false
+        }
+        assert(gap_blocked)
+
+        // Explicit --allow-gaps restores available entries and reports gaps in telemetry!
+        let (_, rt) = read_extract_generation_options(repo, "gap-host", .Some(1u64), out, true)?
+        assert(rt.gaps_recorded == 1u64)
+        assert(std.sys.Fs.read_text("${out}/real/notes-journal")? == "ordinary diary entry\n")
+    }
+}
+
+test "projector covers Codex tool outputs, tool-results json, and T3 SQLite while withholding unknown SQLite" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-full-proj-")?
+        defer tmp.close_quiet()
+
+        let base = tmp.path()
+        let src = "${base}/src"
+        let repo = "${base}/repo"
+        let proj = "${base}/proj"
+        std.sys.Fs.make_dir_all("${src}/claude/s1/tool-results")?
+        std.sys.Fs.make_dir_all("${src}/codex")?
+
+        let tok_prefix = "ghp_"
+        let fake_pat = "${tok_prefix}abcdef1234567890abcdef1234567890abcd"
+
+        let codex_jsonl = "{\"timestamp\":\"2026-12-01T11:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"cwd\":\"/work/shop\"}}\n{\"timestamp\":\"2026-12-01T11:00:03Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"shell\",\"arguments\":\"go test\"}}\n{\"timestamp\":\"2026-12-01T11:00:09Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"output\":\"BenchmarkCheckout 120 ms/op token=${fake_pat}\"}}\n{\"timestamp\":\"2026-12-01T11:05:00Z\",\"type\":\"compacted\",\"payload\":{\"message\":\"Summary: cached per region.\"}}\n"
+        std.sys.Fs.write_durable("${src}/codex/rollout-a.jsonl", std.bytes.of_str(codex_jsonl).view_of(), .Stable)?
+        std.sys.Fs.write_durable("${src}/claude/s1/tool-results/toolu_02.json", std.bytes.of_str("{\"query\":\"go test flaky\",\"secret\":\"${fake_pat}\"}").view_of(), .Stable)?
+
+        // Synthetic T3 SQLite database + an unknown non-T3 SQLite database.
+        sqlite_exec_sql(
+            "${src}/t3.sqlite",
+            "CREATE TABLE projection_projects(project_id TEXT PRIMARY KEY, title TEXT NOT NULL, workspace_root TEXT NOT NULL); INSERT INTO projection_projects VALUES ('p1','Shop','/work/shop'); CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL); INSERT INTO orchestration_v2_projection_threads VALUES ('thread-1','{\"projectId\":\"p1\",\"title\":\"Release notes\",\"branch\":\"main\",\"createdAt\":\"2026-12-01T09:00:00Z\",\"lineage\":{\"parentThreadId\":\"thread-root\",\"relationshipToParent\":\"subagent\"}}'); CREATE TABLE orchestration_v2_projection_messages(message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, role TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL); INSERT INTO orchestration_v2_projection_messages VALUES ('m1','thread-1','user','{\"text\":\"Ship release notes using ${fake_pat}\"}','2026-12-01T09:00:01Z');",
+        )?
+        sqlite_exec_sql(
+            "${src}/private-other.sqlite",
+            "CREATE TABLE secret_notes(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO secret_notes VALUES (1, 'private');",
+        )?
+
+        let cfg = ArchiveConfig {
+            stream_id: "proj-host",
+            repo_dir: repo.clone(),
+            roots: [RootSpec { name: "raw", path: src.clone() }],
+            sqlite_page_deltas: true,
+        }
+        let (_, _) = run_capture(cfg)?
+
+        let (ps, _) = run_project(repo, proj, "")?
+        assert(ps.files_projected >= 3u64)
+        assert(ps.files_withheld_unknown >= 1u64)
+        assert(ps.secrets_masked >= 3u64)
+
+        let codex_ctx = std.sys.Fs.read_text("${proj}/tool-output-and-context/proj-host/raw/codex/rollout-a.txt")?
+        assert(codex_ctx.contains("BenchmarkCheckout 120 ms/op"))
+        assert(codex_ctx.contains("[secret]"))
+        assert(!codex_ctx.contains(fake_pat))
+
+        let codex_conv = std.sys.Fs.read_text("${proj}/conversation/proj-host/raw/codex/rollout-a.txt")?
+        assert(codex_conv.contains("/work/shop"))
+        assert(codex_conv.contains("Summary: cached per region."))
+
+        let tool_json = std.sys.Fs.read_text("${proj}/tool-output-and-context/proj-host/raw/claude/s1/tool-results/toolu_02.json")?
+        assert(tool_json.contains("go test flaky"))
+        assert(tool_json.contains("[secret]"))
+        assert(!tool_json.contains(fake_pat))
+
+        let t3_thread = std.sys.Fs.read_text("${proj}/conversation/proj-host/t3/shop/thread-1.txt")?
+        assert(t3_thread.contains("Release notes"))
+        assert(t3_thread.contains("parent-thread-id R0: thread-root"))
+        assert(t3_thread.contains("relationship-to-parent R0: subagent"))
+        assert(t3_thread.contains("Ship release notes using [secret]"))
+        assert(!t3_thread.contains(fake_pat))
+    }
+}
+
+test "unsafe prune is blocked when destination manifest is missing or target is a symlink alias" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-safe-prune-")?
+        defer tmp.close_quiet()
+
+        let base = tmp.path()
+        let src = "${base}/src"
+        let spool = "${base}/spool"
+        let dst = "${base}/dst"
+        let alias = "${base}/spool-alias"
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.Fs.write_durable("${src}/a.jsonl", std.bytes.of_str("{\"a\":1}\n").view_of(), .Stable)?
+
+        let cfg = ArchiveConfig {
+            stream_id: "p1",
+            repo_dir: spool.clone(),
+            roots: [RootSpec { name: "r", path: src.clone() }],
+        }
+        let (_, _) = run_capture(cfg)?
+
+        // 1. Symlink alias of source repo MUST be rejected and NEVER prune packs!
+        restore_symlink(spool, alias)?
+        let dst_extra = "${base}/dst-extra"
+        init_repo(dst)?
+        init_repo(dst_extra)?
+        let alias_targets: Vec<ReplicationTarget> = [
+            .LocalDir { path: alias.clone() },
+            .LocalDir { path: dst_extra.clone() },
+        ]
+        let alias_rejected = match try replicate_to_targets(spool, alias_targets.view_of(), "", true) {
+            .Err(Error { kind: .InvalidConfig, .. }) => true
+            _ => false
+        }
+        assert(alias_rejected)
+        assert(store_list_pack_ids(spool)?.len() == 1u64)
+
+        // 2. Replicate to real dsts, then delete dst's manifest while keeping seen marker:
+        // replicate --prune-spool MUST fail closed and leave spool pack intact!
+        let real_targets: Vec<ReplicationTarget> = [
+            .LocalDir { path: dst.clone() },
+            .LocalDir { path: dst_extra.clone() },
+        ]
+        let (_, _) = replicate_to_targets(spool, real_targets.view_of(), "", false)?
+        std.sys.Fs.remove(manifest_file_path(dst, "p1", 1u64, 1u64))?
+        let prune_blocked = match try replicate_to_targets(spool, real_targets.view_of(), "", true) {
+            .Err(Error { kind: .BrokenManifestChain, .. }) => true
+            _ => false
+        }
+        assert(prune_blocked)
+        assert(store_list_pack_ids(spool)?.len() == 1u64)
+    }
+}
+
+test "interrupted capture before HEAD update reconciles cleanly and advances to seq 3" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-reconcile-")?
+        defer tmp.close_quiet()
+
+        let base = tmp.path()
+        let src = "${base}/src"
+        let repo = "${base}/repo"
+        let out = "${base}/out"
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.Fs.write_durable("${src}/x.txt", std.bytes.of_str("v1").view_of(), .Stable)?
+
+        let cfg = ArchiveConfig {
+            stream_id: "nc",
+            repo_dir: repo.clone(),
+            roots: [RootSpec { name: "r", path: src.clone() }],
+        }
+        let (c1, _) = run_capture(cfg)?
+        let head1 = std.sys.Fs.read_text("${stream_dir(repo, "nc")}/HEAD")?
+
+        std.sys.Fs.write_durable("${src}/x.txt", std.bytes.of_str("v2-original").view_of(), .Stable)?
+        let (c2, _) = run_capture(cfg)?
+        assert(c2.sequence == 2u64)
+
+        // Simulate crash right before HEAD update (valid seq 2 manifest + seen marker intact).
+        write_private_durable("${stream_dir(repo, "nc")}/HEAD", std.bytes.of_str(head1).view_of())?
+        std.sys.Fs.write_durable("${src}/x.txt", std.bytes.of_str("v3-after-crash").view_of(), .Stable)?
+        let (c3, _) = run_capture(cfg)?
+        assert(c3.sequence == 3u64)
+        assert(c1.sequence == 1u64)
+
+        let (v, _) = verify_repository(repo, "nc")?
+        assert(v.manifests_verified == 3u64)
+        let (_, _) = read_extract_generation(repo, "nc", .None, out)?
+        assert(std.sys.Fs.read_text("${out}/r/x.txt")? == "v3-after-crash")
+    }
+}
+
+test "deleting earlier manifest or sharing packs dir blocks pruning and duplicate root names fail config" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-chain-indep-")?
+        defer tmp.close_quiet()
+
+        let base = tmp.path()
+        let src = "${base}/src"
+        let spool = "${base}/spool"
+        let dst = "${base}/dst"
+        let shared = "${base}/shared-packs-repo"
+        std.sys.Fs.make_dir_all(src)?
+
+        // 1. Duplicate root names must be rejected by validate_config!
+        let dup_bad = match try validate_config(ArchiveConfig {
+            stream_id: "d",
+            repo_dir: spool.clone(),
+            roots: [
+                RootSpec { name: "same", path: src.clone() },
+                RootSpec { name: "same", path: src.clone() },
+            ],
+        }) {
+            .Err(Error { kind: .InvalidConfig, .. }) => true
+            _ => false
+        }
+        assert(dup_bad)
+
+        // 2. Capture 2 generations, replicate to dst, then delete dst's seq 1 manifest:
+        // replicate --prune-spool MUST fail closed and keep spool packs intact!
+        std.sys.Fs.write_durable("${src}/f1.txt", std.bytes.of_str("one").view_of(), .Stable)?
+        let cfg = ArchiveConfig {
+            stream_id: "ch",
+            repo_dir: spool.clone(),
+            roots: [RootSpec { name: "r", path: src.clone() }],
+        }
+        let (_, _) = run_capture(cfg)?
+        std.sys.Fs.write_durable("${src}/f2.txt", std.bytes.of_str("two").view_of(), .Stable)?
+        let (_, _) = run_capture(cfg)?
+
+        let dst_b = "${base}/dst-b"
+        init_repo(dst)?
+        init_repo(dst_b)?
+        let targets: Vec<ReplicationTarget> = [
+            .LocalDir { path: dst.clone() },
+            .LocalDir { path: dst_b.clone() },
+        ]
+        let (_, _) = replicate_to_targets(spool, targets.view_of(), "", false)?
+        std.sys.Fs.remove(manifest_file_path(dst, "ch", 1u64, 1u64))?
+        let broken = match try replicate_to_targets(spool, targets.view_of(), "", true) {
+            .Err(Error { kind: .BrokenManifestChain, .. }) => true
+            _ => false
+        }
+        assert(broken)
+        assert(store_list_pack_ids(spool)?.len() == 2u64)
+
+        // And read on dst with missing seq 1 manifest MUST fail closed!
+        let read_broken = match try read_extract_generation(dst, "ch", .None, "${base}/out-broken") {
+            .Err(Error { kind: .BrokenManifestChain, .. }) => true
+            _ => false
+        }
+        assert(read_broken)
+
+        // 3. Distinct repo whose packs/ is a symlink to spool/packs MUST be rejected before pruning!
+        init_repo(shared)?
+        std.sys.Fs.remove_tree("${shared}/packs")?
+        restore_symlink("${spool}/packs", "${shared}/packs")?
+        let shared_targets: Vec<ReplicationTarget> = [
+            .LocalDir { path: shared.clone() },
+            .LocalDir { path: dst_b.clone() },
+        ]
+        let shared_blocked = match try replicate_to_targets(spool, shared_targets.view_of(), "", true) {
+            .Err(Error { kind: .InvalidConfig, .. }) => true
+            _ => false
+        }
+        assert(shared_blocked)
+        assert(store_list_pack_ids(spool)?.len() == 2u64)
+    }
+}
+
+test "streaming zstd frame without declared content size decompresses cleanly" {
+    provide { Native } {
+        // Minimal valid Zstd frame with Single_Segment_Flag=0 and FCS_Field_Size=0 (unknown content size)
+        // encoding raw 5-byte block "hello":
+        // Magic: 28 B5 2F FD | FHD: 00 (unknown FCS) | Window: 00 | BlockHdr: 29 00 00 (last=1, raw=0, size=5 -> (5<<3)|1 = 41 = 0x29) | "hello"
+        let stream_zst: Vec<u8> = [
+            0x28u8, 0xb5u8, 0x2fu8, 0xfdu8,
+            0x00u8, 0x00u8,
+            0x29u8, 0x00u8, 0x00u8,
+            0x68u8, 0x65u8, 0x6cu8, 0x6cu8, 0x6fu8,
+        ]
+        let decoded = zstd_decompress_bytes(stream_zst.view_of(), 27u32, 1024u64)?
+        assert(std.text.from_utf8(decoded)? == "hello")
+    }
+}
+
+test "two destinations sharing packs dir, cross-stream isolation, mandatory feature bits, and projection symlink guard" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-r3-")?
+        defer tmp.close_quiet()
+
+        let base = tmp.path()
+        let src_a = "${base}/src-a"
+        let src_b = "${base}/src-b"
+        let spool = "${base}/spool"
+        let dst1 = "${base}/dst1"
+        let dst2 = "${base}/dst2"
+        let proj = "${base}/proj"
+        let outside = "${base}/outside"
+        std.sys.Fs.make_dir_all("${src_a}/privdir")?
+        restore_mode("${src_a}/privdir", 0o700u32)?
+        std.sys.Fs.make_dir_all(src_b)?
+        std.sys.Fs.make_dir_all(outside)?
+
+        // 1. Cross-stream isolation: two streams share identical file plus private files.
+        let shared = "{\"timestamp\":\"2026-12-01T10:00:00Z\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"shared-content\"}}\n"
+        std.sys.Fs.write_durable("${src_a}/privdir/shared.jsonl", std.bytes.of_str(shared).view_of(), .Stable)?
+        std.sys.Fs.write_durable("${src_a}/privdir/only-a.jsonl", std.bytes.of_str("{\"a\":\"secret-a\"}\n").view_of(), .Stable)?
+        std.sys.Fs.write_durable("${src_b}/shared.jsonl", std.bytes.of_str(shared).view_of(), .Stable)?
+        std.sys.Fs.write_durable("${src_b}/only-b.jsonl", std.bytes.of_str("{\"b\":\"secret-b\"}\n").view_of(), .Stable)?
+
+        let cfg_a = ArchiveConfig {
+            stream_id: "stream-a",
+            repo_dir: spool.clone(),
+            roots: [RootSpec { name: "r", path: src_a.clone() }],
+        }
+        let cfg_b = ArchiveConfig {
+            stream_id: "stream-b",
+            repo_dir: spool.clone(),
+            roots: [RootSpec { name: "r", path: src_b.clone() }],
+        }
+        let (_, _) = run_capture(cfg_a)?
+        let (_, _) = run_capture(cfg_b)?
+
+        // Replicating ONLY stream-a with --prune-spool (2 targets) MUST NOT leak stream-b or prune stream-b's packs!
+        let dst1b = "${base}/dst1b"
+        init_repo(dst1)?
+        init_repo(dst1b)?
+        let d1_targets: Vec<ReplicationTarget> = [
+            .LocalDir { path: dst1.clone() },
+            .LocalDir { path: dst1b.clone() },
+        ]
+        let (_, _) = replicate_to_targets(spool, d1_targets.view_of(), "stream-a", true)?
+        let d1_packs = store_list_pack_ids(dst1)?
+        for pid in d1_packs {
+            let pbytes = std.sys.Fs.read(pack_file_path(dst1, pid))?
+            let parsed = parse_and_verify_pack_envelope(pbytes.view_of())?
+            let raw = decompress_pack_payload(pbytes.view_of(), parsed)?
+            let as_txt = std.text.from_utf8(raw)?
+            assert(!as_txt.contains("secret-b"))
+        }
+        // Stream-b still replicates cleanly from spool!
+        let (_, _) = replicate_to_targets(spool, d1_targets.view_of(), "stream-b", false)?
+        let (v1, _) = verify_repository(dst1, "")?
+        assert(v1.streams_verified == 2u64)
+
+        // 2. Two distinct repos sharing one packs/ dir MUST be rejected as false redundancy!
+        init_repo(dst2)?
+        std.sys.Fs.remove_tree("${dst2}/packs")?
+        restore_symlink("${dst1}/packs", "${dst2}/packs")?
+        let false_red: Vec<ReplicationTarget> = [
+            .LocalDir { path: dst1.clone() },
+            .LocalDir { path: dst2.clone() },
+        ]
+        let rejected = match try replicate_to_targets(spool, false_red.view_of(), "stream-b", true) {
+            .Err(Error { kind: .InvalidConfig, .. }) => true
+            _ => false
+        }
+        assert(rejected)
+
+        // 3. Delta manifest sets FEATURE_DELTA_MANIFESTS mandatory bit!
+        std.sys.Fs.write_durable("${src_b}/only-b.jsonl", std.bytes.of_str("{\"b\":\"updated-b\"}\n").view_of(), .Stable)?
+        let (_, _) = run_capture(cfg_b)?
+        let b_manifests = list_stream_manifests(spool, "stream-b")?
+        assert((b_manifests[1].batch.required_features & FEATURE_DELTA_MANIFESTS) != 0u64)
+
+        // 4. Projection MUST refuse to follow a symlink inside output_dir!
+        std.sys.Fs.make_dir_all("${proj}/conversation")?
+        restore_symlink(outside, "${proj}/conversation/stream-a")?
+        let sym_proj_blocked = match try run_project(dst1, proj, "stream-a") {
+            .Err(Error { kind: .UnsafeRelativePath, .. }) => true
+            _ => false
+        }
+        assert(sym_proj_blocked)
+
+        // 5. Restored private directory preserves 0700 mode!
+        let rest = "${base}/rest-a"
+        let (_, _) = read_extract_generation(dst1, "stream-a", .None, rest)?
+        let st = std.sys.Fs.lstat("${rest}/r/privdir")?
+        assert((st.mode.to_u32() & 0o777u32) == 0o700u32)
+
+        // 6. Deleted historical pack on destination fails incremental replication & blocks pruning!
+        let dst3 = "${base}/dst3"
+        let dst3b = "${base}/dst3b"
+        init_repo(dst3)?
+        init_repo(dst3b)?
+        let d3_t: Vec<ReplicationTarget> = [
+            .LocalDir { path: dst3.clone() },
+            .LocalDir { path: dst3b.clone() },
+        ]
+        let (_, _) = replicate_to_targets(spool, d3_t.view_of(), "stream-b", true)?
+        let d3_packs = store_list_pack_ids(dst3)?
+        std.sys.Fs.remove(pack_file_path(dst3, d3_packs[0]))?
+        std.sys.Fs.write_durable("${src_b}/only-b.jsonl", std.bytes.of_str("{\"b\":\"updated-b-3\"}\n").view_of(), .Stable)?
+        let (_, _) = run_capture(cfg_b)?
+        let inc_blocked = match try replicate_to_targets(spool, d3_t.view_of(), "stream-b", true) {
+            .Err(Error { kind: .MissingReferencedPack, .. }) => true
+            _ => false
+        }
+        assert(inc_blocked)
+    }
+}
+
+test "tampered source manifest, pre-seen interrupted manifest, case collisions, hardlinked packs, and sqlite chmod" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-r4-")?
+        defer tmp.close_quiet()
+
+        let base = tmp.path()
+        let src = "${base}/src"
+        let spool = "${base}/spool"
+        let dst_a = "${base}/dst-a"
+        let dst_b = "${base}/dst-b"
+        std.sys.Fs.make_dir_all(src)?
+
+        // 1. Uppercase stream_id and case-colliding root names must be rejected!
+        let upper_bad = match try validate_config(ArchiveConfig {
+            stream_id: "Work",
+            repo_dir: spool.clone(),
+            roots: [RootSpec { name: "r", path: src.clone() }],
+        }) {
+            .Err(Error { kind: .InvalidConfig, .. }) => true
+            _ => false
+        }
+        assert(upper_bad)
+        let case_roots_bad = match try validate_config(ArchiveConfig {
+            stream_id: "work",
+            repo_dir: spool.clone(),
+            roots: [
+                RootSpec { name: "Logs", path: src.clone() },
+                RootSpec { name: "logs", path: src.clone() },
+            ],
+        }) {
+            .Err(Error { kind: .InvalidConfig, .. }) => true
+            _ => false
+        }
+        assert(case_roots_bad)
+
+        // 2. Capture SQLite DB at 0644, then chmod to 0600 -> must capture and restore 0600!
+        sqlite_exec_sql("${src}/app.sqlite", "CREATE TABLE t(x INTEGER); INSERT INTO t VALUES (1);")?
+        restore_mode("${src}/app.sqlite", 0o644u32)?
+        let cfg = ArchiveConfig {
+            stream_id: "work",
+            repo_dir: spool.clone(),
+            roots: [RootSpec { name: "db", path: src.clone() }],
+            sqlite_page_deltas: true,
+        }
+        let (c1, _) = run_capture(cfg)?
+        assert(c1.sequence == 1u64)
+
+        restore_mode("${src}/app.sqlite", 0o600u32)?
+        let (c2, _) = run_capture(cfg)?
+        assert(c2.sequence == 2u64)
+        let out_m = "${base}/out-mode"
+        let (_, _) = read_extract_generation(spool, "work", .Some(2u64), out_m)?
+        let m_st = std.sys.Fs.lstat("${out_m}/db/app.sqlite")?
+        assert((m_st.mode.to_u32() & 0o777u32) == 0o600u32)
+
+        // 3. Simulate crash between manifest publication and seen marker:
+        // remove seen marker + roll HEAD back to seq 1 -> next capture MUST roll back orphan seq 2 and succeed!
+        let ms_before = list_stream_manifests(spool, "work")?
+        let m2_batch_id = ms_before[1].batch.batch_id.clone()
+        std.sys.Fs.remove("${stream_dir(spool, "work")}/seen/${m2_batch_id}")?
+        write_private_durable(
+            "${stream_dir(spool, "work")}/HEAD",
+            std.bytes.of_str("1:1:${c1.committed_digest}\n").view_of(),
+        )?
+        // Replication MUST refuse the uncommitted seq 2 manifest!
+        let dst_a2 = "${base}/dst-a2"
+        init_repo(dst_a)?
+        init_repo(dst_b)?
+        init_repo(dst_a2)?
+        let uncom_blocked = match try replicate_to_targets(
+            spool,
+            [.LocalDir { path: dst_a.clone() }, .LocalDir { path: dst_a2.clone() }],
+            "work",
+            true,
+        ) {
+            .Err(Error { kind: .BrokenManifestChain, .. }) => true
+            _ => false
+        }
+        assert(uncom_blocked)
+        // Capture MUST cleanly roll back orphan seq 2 and commit fresh seq 2!
+        let (c2_recovered, _) = run_capture(cfg)?
+        assert(c2_recovered.sequence == 2u64)
+
+        // 4. Tampered source manifest MUST fail replication before touching destination or pruning!
+        let m1_path = manifest_file_path(spool, "work", 1u64, 1u64)
+        let orig_m1 = std.sys.Fs.read(m1_path)?
+        let tampered = orig_m1.clone()
+        tampered[tampered.len() - 1u64] = tampered[tampered.len() - 1u64] ^ 0x01u8
+        write_private_durable(m1_path, tampered.view_of())?
+        let tamper_blocked = match try replicate_to_targets(
+            spool,
+            [.LocalDir { path: dst_b.clone() }, .LocalDir { path: dst_a2.clone() }],
+            "work",
+            true,
+        ) {
+            .Err(Error { kind: .BrokenManifestChain, .. }) => true
+            _ => false
+        }
+        assert(tamper_blocked)
+    }
+}
+
+test "missing stream metadata never deletes manifests, forged seen receipt blocks prune, and small file rewrite is captured" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-r5-")?
+        defer tmp.close_quiet()
+
+        let base = tmp.path()
+        let src = "${base}/src"
+        let spool = "${base}/spool"
+        let dst = "${base}/dst"
+        let out = "${base}/out"
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.Fs.write_durable("${src}/tiny.txt", std.bytes.of_str("aaaa").view_of(), .Stable)?
+
+        let cfg = ArchiveConfig {
+            stream_id: "r5",
+            repo_dir: spool.clone(),
+            roots: [RootSpec { name: "r", path: src.clone() }],
+        }
+        let (c1, _) = run_capture(cfg)?
+        assert(c1.sequence == 1u64)
+        init_repo(dst)?
+        let (_, _) = replicate_to_targets(spool, [.LocalDir { path: dst.clone() }], "r5", false)?
+
+        // 1. In-place 4-byte rewrite (same length) MUST be detected and captured as seq 2!
+        std.sys.Fs.write_durable("${src}/tiny.txt", std.bytes.of_str("bbbb").view_of(), .Stable)?
+        let (c2, _) = run_capture(cfg)?
+        assert(c2.sequence == 2u64)
+
+        // 2. Forged destination seen receipt (gen 1 receipt copied under gen 2's batch_id):
+        // replicate --prune-spool MUST fail closed and NEVER prune!
+        let ms = list_stream_manifests(spool, "r5")?
+        let b1 = ms[0].batch.batch_id.clone()
+        let b2 = ms[1].batch.batch_id.clone()
+        let dst2 = "${base}/dst2"
+        init_repo(dst2)?
+        let seen1 = std.sys.Fs.read_text("${stream_dir(dst, "r5")}/seen/${b1}")?
+        write_private_durable("${stream_dir(dst, "r5")}/seen/${b2}", std.bytes.of_str(seen1).view_of())?
+        let forged_blocked = match try replicate_to_targets(
+            spool,
+            [.LocalDir { path: dst.clone() }, .LocalDir { path: dst2.clone() }],
+            "r5",
+            true,
+        ) {
+            .Err(Error { kind: .BrokenManifestChain, .. }) => true
+            _ => false
+        }
+        assert(forged_blocked)
+        assert(store_list_pack_ids(spool)?.len() == 2u64)
+
+        // Remove forged receipt -> normal replication succeeds and restores "bbbb"!
+        std.sys.Fs.remove("${stream_dir(dst, "r5")}/seen/${b2}")?
+        let (_, _) = replicate_to_targets(
+            spool,
+            [.LocalDir { path: dst.clone() }, .LocalDir { path: dst2.clone() }],
+            "r5",
+            true,
+        )?
+        let (_, _) = read_extract_generation(dst, "r5", .None, out)?
+        assert(std.sys.Fs.read_text("${out}/r/tiny.txt")? == "bbbb")
+
+        // 3. Removing streams/r5 metadata while manifests remain:
+        // verify MUST fail (not report 0 streams!) AND capture MUST fail without deleting manifests!
+        std.sys.Fs.remove_tree(stream_dir(dst, "r5"))?
+        let verify_failed = match try verify_repository(dst, "") {
+            .Err(Error { kind: .BrokenManifestChain, .. }) => true
+            _ => false
+        }
+        assert(verify_failed)
+        let cap_failed = match try run_capture(ArchiveConfig {
+            stream_id: "r5",
+            repo_dir: dst.clone(),
+            roots: [RootSpec { name: "r", path: src.clone() }],
+        }) {
+            .Err(Error { kind: .BrokenManifestChain, .. }) => true
+            _ => false
+        }
+        assert(cap_failed)
+        // Both committed manifests MUST still exist untouched!
+        assert(list_stream_manifests(dst, "r5")?.len() == 2u64)
+    }
+}
+
+test "restored WAL SQLite recaptures cleanly, dir named -shm is kept, and first-replication epoch crash heals" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-r6-")?
+        defer tmp.close_quiet()
+
+        let base = tmp.path()
+        let src = "${base}/src"
+        let repo1 = "${base}/repo1"
+        let restored = "${base}/restored"
+        let repo2 = "${base}/repo2"
+        let restored2 = "${base}/restored2"
+        let dst = "${base}/dst"
+        std.sys.Fs.make_dir_all("${src}/chat.db-shm")?
+
+        // 1. WAL-mode DB (`wal.db`) + separate DB (`chat.db`) beside a DIRECTORY named `chat.db-shm`!
+        sqlite_exec_sql(
+            "${src}/wal.db",
+            "PRAGMA journal_mode=WAL; CREATE TABLE m(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO m(body) VALUES ('hello-wal');",
+        )?
+        sqlite_exec_sql(
+            "${src}/chat.db",
+            "CREATE TABLE c(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO c(body) VALUES ('hello-chat');",
+        )?
+        std.sys.Fs.write_durable(
+            "${src}/chat.db-shm/trace.jsonl",
+            std.bytes.of_str("{\"keep\":true}\n").view_of(),
+            .Stable,
+        )?
+
+        let cfg1 = ArchiveConfig {
+            stream_id: "r6",
+            repo_dir: repo1.clone(),
+            roots: [RootSpec { name: "data", path: src.clone() }],
+            sqlite_page_deltas: true,
+        }
+        let (_, t1) = run_capture(cfg1)?
+        assert(t1.gaps_recorded == 0u64)
+        let (_, _) = read_extract_generation(repo1, "r6", .None, restored)?
+        assert(std.sys.Fs.read_text("${restored}/data/chat.db-shm/trace.jsonl")?.contains("keep"))
+        assert(!std.sys.Fs.exists("${restored}/data/wal.db-wal")?)
+
+        // 2. Re-capture the restored directory (WAL DB with NO -wal/-shm sidecars!) -> 0 gaps!
+        let cfg2 = ArchiveConfig {
+            stream_id: "r6-re",
+            repo_dir: repo2.clone(),
+            roots: [RootSpec { name: "data", path: "${restored}/data" }],
+            sqlite_page_deltas: true,
+        }
+        let (_, t2) = run_capture(cfg2)?
+        assert(t2.gaps_recorded == 0u64)
+        let (_, _) = read_extract_generation(repo2, "r6-re", .None, restored2)?
+        assert(sqlite_query_int("${restored2}/data/wal.db", "SELECT count(*) FROM m;")? == 1i64)
+        assert(std.sys.Fs.read_text("${restored2}/data/chat.db-shm/trace.jsonl")?.contains("keep"))
+
+        // 3. Simulate interrupted FIRST replication (manifest + seen written, epoch + HEAD absent):
+        // retry MUST heal epoch + HEAD and succeed!
+        init_repo(dst)?
+        let (_, _) = replicate_to_targets(repo1, [.LocalDir { path: dst.clone() }], "r6", false)?
+        std.sys.Fs.remove("${stream_dir(dst, "r6")}/epoch")?
+        std.sys.Fs.remove("${stream_dir(dst, "r6")}/HEAD")?
+        let (_, _) = replicate_to_targets(repo1, [.LocalDir { path: dst.clone() }], "r6", false)?
+        let (v, _) = verify_repository(dst, "r6")?
+        assert(v.manifests_verified == 1u64)
+    }
+}
+
+test "corrupt destination pack check is non-destructive and restore staging preserves pre-existing files on error" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-staging-")?
+        defer tmp.close_quiet()
+
+        let base = tmp.path()
+        let src = "${base}/src"
+        let spool = "${base}/spool"
+        let dst = "${base}/dst"
+        let out = "${base}/out"
+        std.sys.Fs.make_dir_all(src)?
+        sqlite_exec_sql(
+            "${src}/app.sqlite",
+            "PRAGMA journal_mode=WAL; CREATE TABLE t(v TEXT); INSERT INTO t VALUES ('gen1');",
+        )?
+
+        let cfg = ArchiveConfig {
+            stream_id: "st",
+            repo_dir: spool.clone(),
+            roots: [RootSpec { name: "db", path: src.clone() }],
+            sqlite_page_deltas: true,
+        }
+        let (_, _) = run_capture(cfg)?
+        let dst2 = "${base}/dst2"
+        init_repo(dst)?
+        init_repo(dst2)?
+        let targets: Vec<ReplicationTarget> = [
+            .LocalDir { path: dst.clone() },
+            .LocalDir { path: dst2.clone() },
+        ]
+        let (_, _) = replicate_to_targets(spool, targets.view_of(), "", true)?
+
+        // 1. Corrupt destination pack by 1 byte after spool was pruned:
+        // store_has_verified_pack MUST return false WITHOUT deleting the damaged file!
+        let pids = store_list_pack_ids(dst)?
+        let p0 = pack_file_path(dst, pids[0])
+        let orig = std.sys.Fs.read(p0)?
+        let trunc = orig.slice(0, orig.len() - 1u64)
+        write_private_durable(p0, trunc.view_of())?
+        assert(!store_has_verified_pack(dst, pids[0])?)
+        assert(std.sys.Fs.exists(p0)?)
+
+        // 2. Failed restore (even with overwrite=true) due to corrupt pack MUST NOT delete a pre-existing file at destination!
+        std.sys.Fs.make_dir_all("${out}/db")?
+        std.sys.Fs.write_durable("${out}/db/app.sqlite", std.bytes.of_str("existing-precious").view_of(), .Stable)?
+        let failed = match try read_extract_generation_with_policy(
+            dst,
+            "st",
+            .Some(1u64),
+            out,
+            ExtractPolicy { allow_gaps: false, overwrite: true },
+        ) {
+            .Err(_) => true
+            .Ok(_) => false
+        }
+        assert(failed)
+        assert(std.sys.Fs.read_text("${out}/db/app.sqlite")? == "existing-precious")
+
+        // 3. Nonexistent repository MUST fail verify!
+        let missing_v = match try verify_repository("${base}/no-such-repo", "") {
+            .Err(Error { kind: .NotFound, .. }) => true
+            _ => false
+        }
+        assert(missing_v)
+    }
+}
+
+test "false config booleans survive protobuf round-trip and delta manifests stay minimal" {
+    provide { std.sys.Host, Native } {
+        let cfg = ArchiveConfig {
+            stream_id: "bools",
+            repo_dir: "/tmp/example",
+            roots: [RootSpec { name: "a", path: "/tmp/a" }],
+            sqlite_page_deltas: false,
+            telemetry: TelemetryPolicy { enabled: false, jsonl_path: "" },
+        }
+        let enc = encode_archive_config(cfg)
+        let dec = decode_archive_config(enc.view_of())?
+        assert(!dec.sqlite_page_deltas)
+        assert(!dec.telemetry.enabled)
+
+        // Verify delta manifest contains only the 1 modified file out of 10, yet restores all 10!
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-delta-")?
+        defer tmp.close_quiet()
+        let base = tmp.path()
+        let src = "${base}/src"
+        let repo = "${base}/repo"
+        let out = "${base}/out"
+        std.sys.Fs.make_dir_all(src)?
+        for i in 0u64..10u64 {
+            std.sys.Fs.write_durable("${src}/f-${i}.txt", std.bytes.of_str("content-${i}").view_of(), .Stable)?
+        }
+        let dcfg = ArchiveConfig {
+            stream_id: "delta",
+            repo_dir: repo.clone(),
+            roots: [RootSpec { name: "r", path: src.clone() }],
+        }
+        let (c1, _) = run_capture(dcfg)?
+        assert(c1.sequence == 1u64)
+
+        // Modify only f-5.txt -> seq 2 manifest is a delta with exactly 1 entry!
+        std.sys.Fs.write_durable("${src}/f-5.txt", std.bytes.of_str("updated-5").view_of(), .Stable)?
+        let (c2, _) = run_capture(dcfg)?
+        assert(c2.sequence == 2u64)
+        let ms = list_stream_manifests(repo, "delta")?
+        assert(ms.len() == 2u64)
+        assert(ms[1].batch.is_delta)
+        assert(ms[1].batch.entries.len() == 1u64)
+
+        // Restoring seq 2 restores ALL 10 files plus the root directory (11 entries)!
+        let (n, _) = read_extract_generation(repo, "delta", .Some(2u64), out)?
+        assert(n == 11u64)
+        assert(std.sys.Fs.read_text("${out}/r/f-0.txt")? == "content-0")
+        assert(std.sys.Fs.read_text("${out}/r/f-5.txt")? == "updated-5")
+    }
+}
+
+test "hot rollback journal fails closed, cross-stream orphan cleanup preserves packs, timestamp secrets mask, and ordinary replicate repairs corrupt history" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-r7-")?
+        defer tmp.close_quiet()
+
+        let base = tmp.path()
+
+        // 1. Hot rollback journal MUST NOT fall back to ?immutable=1 and archive uncommitted rows.
+        let jsrc = "${base}/jsrc"
+        let jrepo = "${base}/jrepo"
+        std.sys.Fs.make_dir_all(jsrc)?
+        let jdb = "${jsrc}/rollback.db"
+        sqlite_exec_sql(
+            jdb,
+            "PRAGMA journal_mode=DELETE; CREATE TABLE rows(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO rows VALUES (1, 'committed');",
+        )?
+        // Create a non-empty rollback journal header (SQLite hot journal magic) beside the DB.
+        let hot_jrn: Vec<u8> = [
+            0xd9u8, 0xd5u8, 0x05u8, 0xf9u8, 0x20u8, 0xa1u8, 0x63u8, 0xd7u8,
+            0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8,
+            0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x00u8, 0x00u8, 0x02u8, 0x00u8,
+            0x00u8, 0x00u8, 0x10u8, 0x00u8,
+        ]
+        for _pad in 0u64..4068u64 {
+            hot_jrn.push(0u8)
+        }
+        std.sys.Fs.write_durable("${jdb}-journal", hot_jrn.view_of(), .Stable)?
+        let jcfg = ArchiveConfig {
+            stream_id: "hotj",
+            repo_dir: jrepo.clone(),
+            roots: [RootSpec { name: "db", path: jsrc.clone() }],
+            sqlite_page_deltas: true,
+        }
+        let (_, jt) = run_capture(jcfg)?
+        assert(jt.gaps_recorded == 1u64)
+
+        // 2. Two streams with identical content: removing stream A's rebuildable index + extra file
+        // and recapturing MUST NOT delete the shared pack referenced by stream B.
+        let sa = "${base}/sa"
+        let sb = "${base}/sb"
+        let shared_repo = "${base}/shared-repo"
+        let dst_a = "${base}/dst-a"
+        std.sys.Fs.make_dir_all(sa)?
+        std.sys.Fs.make_dir_all(sb)?
+        std.sys.Fs.write_durable("${sa}/same.txt", std.bytes.of_str("shared-payload-bytes").view_of(), .Stable)?
+        std.sys.Fs.write_durable("${sa}/extra.txt", std.bytes.of_str("extra-file").view_of(), .Stable)?
+        std.sys.Fs.write_durable("${sb}/same.txt", std.bytes.of_str("shared-payload-bytes").view_of(), .Stable)?
+
+        let cfg_a = ArchiveConfig {
+            stream_id: "stream-a",
+            repo_dir: shared_repo.clone(),
+            roots: [RootSpec { name: "r", path: sa.clone() }],
+        }
+        let cfg_b = ArchiveConfig {
+            stream_id: "stream-b",
+            repo_dir: shared_repo.clone(),
+            roots: [RootSpec { name: "r", path: sb.clone() }],
+        }
+        let (_, _) = run_capture(cfg_a)?
+        let (_, _) = run_capture(cfg_b)?
+        let dst_a2 = "${base}/dst-a2"
+        init_repo(dst_a)?
+        init_repo(dst_a2)?
+        let (_, _) = replicate_to_targets(
+            shared_repo,
+            [.LocalDir { path: dst_a.clone() }, .LocalDir { path: dst_a2.clone() }],
+            "stream-a",
+            true,
+        )?
+        // Remove stream-a's rebuildable index and extra file, then recapture stream-a.
+        let _ = (try std.sys.Fs.remove("${stream_dir(shared_repo, "stream-a")}/chunks.sqlite")).is_ok()
+        std.sys.Fs.remove("${sa}/extra.txt")?
+        let (_, _) = run_capture(cfg_a)?
+        // Untouched stream-b MUST still pass full cryptographic verification!
+        let (vb, _) = verify_repository(shared_repo, "stream-b")?
+        assert(vb.files_verified == 2u64)
+
+        // 3. Synthetic secret inside JSONL `timestamp` field MUST be masked in projected output.
+        let tsrc = "${base}/tsrc"
+        let trepo = "${base}/trepo"
+        let tproj = "${base}/tproj"
+        std.sys.Fs.make_dir_all(tsrc)?
+        let tok_pfx = "ghp_"
+        let tok_body = "1234567890abcdefghijklmnopABCDEFGHIJ"
+        let synth_tok = "${tok_pfx}${tok_body}"
+        let jline = "{\"timestamp\":\"2026-12-28T00:00:00Z ${synth_tok}\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi ${synth_tok}\"}}\n"
+        std.sys.Fs.write_durable("${tsrc}/chat.jsonl", std.bytes.of_str(jline).view_of(), .Stable)?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "maskts",
+            repo_dir: trepo.clone(),
+            roots: [RootSpec { name: "c", path: tsrc.clone() }],
+        })?
+        let (ps, _) = run_project(trepo, tproj, "maskts")?
+        assert(ps.secrets_masked >= 2u64)
+        let projected = std.sys.Fs.read_text("${tproj}/conversation/maskts/c/chat.txt")?
+        assert(!projected.contains(synth_tok))
+        assert(projected.contains("[secret]"))
+
+        // 4. Incremental replication is O(delta) without rereading unrelated historical packs,
+        // while explicit `--repair` detects and repairs corrupted historical packs cleanly.
+        let rsrc = "${base}/rsrc"
+        let rrepo = "${base}/rrepo"
+        let rdst = "${base}/rdst"
+        let rdst2 = "${base}/rdst2"
+        std.sys.Fs.make_dir_all(rsrc)?
+        std.sys.Fs.write_durable("${rsrc}/a.txt", std.bytes.of_str("first-gen").view_of(), .Stable)?
+        let rcfg = ArchiveConfig {
+            stream_id: "rep",
+            repo_dir: rrepo.clone(),
+            roots: [RootSpec { name: "r", path: rsrc.clone() }],
+        }
+        let (_, _) = run_capture(rcfg)?
+        init_repo(rdst)?
+        init_repo(rdst2)?
+        let (_, _) = replicate_to_targets(rrepo, [.LocalDir { path: rdst.clone() }], "rep", false)?
+        let rpids = store_list_pack_ids(rdst)?
+        let rp0 = pack_file_path(rdst, rpids[0])
+        let rbytes = std.sys.Fs.read(rp0)?
+        write_private_durable(rp0, rbytes.slice(0, rbytes.len() - 1u64).view_of())?
+        assert(!store_has_verified_pack(rdst, rpids[0])?)
+
+        // Explicit repair_all=true detects and atomically repairs the damaged historical pack!
+        let (rs2, rt2) = replicate_to_targets_with_mode(
+            rrepo,
+            [.LocalDir { path: rdst.clone() }],
+            "rep",
+            ReplicateMode { prune_spool: false, repair_all: true },
+        )?
+        assert(rs2.packs_transferred == 1u64)
+        assert(rt2.logical_bytes_read > 0u64)
+        assert(store_has_verified_pack(rdst, rpids[0])?)
+
+        // 5. Explicit min_targets=2 blocks single-target prune; default min_targets=1 allows
+        // workstation staging spool prune once one independent target confirms (while originals stay on disk)!
+        let two_target_blocked = match try replicate_to_targets_with_mode(
+            rrepo,
+            [.LocalDir { path: rdst.clone() }],
+            "rep",
+            ReplicateMode { prune_spool: true, repair_all: false, min_targets: 2u64 },
+        ) {
+            .Err(Error { kind: .InvalidConfig, .. }) => true
+            _ => false
+        }
+        assert(two_target_blocked)
+        assert(store_list_pack_ids(rrepo)?.len() == 1u64)
+
+        // With 2 independent targets, pruning succeeds, and a subsequent IDLE prune run reads 0 bytes and checks 0 packs!
+        let (rp_ok, _) = replicate_to_targets(
+            rrepo,
+            [.LocalDir { path: rdst.clone() }, .LocalDir { path: rdst2.clone() }],
+            "rep",
+            true,
+        )?
+        assert(rp_ok.spool_packs_pruned == 1u64)
+        let (idle_sum, idle_tel) = replicate_to_targets(
+            rrepo,
+            [.LocalDir { path: rdst.clone() }, .LocalDir { path: rdst2.clone() }],
+            "rep",
+            true,
+        )?
+        assert(idle_sum.packs_checked == 0u64)
+        assert(idle_tel.logical_bytes_read == 0u64)
+
+        // 6. Restore MUST refuse an occupied destination directory by default, and succeed with overwrite=true!
+        let occ = "${base}/occupied"
+        std.sys.Fs.make_dir_all("${occ}/r")?
+        std.sys.Fs.write_durable("${occ}/r/a.txt", std.bytes.of_str("newer-local-data").view_of(), .Stable)?
+        let occ_blocked = match try read_extract_generation(rdst, "rep", .Some(1u64), occ) {
+            .Err(Error { kind: .InvalidConfig, .. }) => true
+            _ => false
+        }
+        assert(occ_blocked)
+        assert(std.sys.Fs.read_text("${occ}/r/a.txt")? == "newer-local-data")
+        let (_, _) = read_extract_generation_with_policy(
+            rdst,
+            "rep",
+            .Some(1u64),
+            occ,
+            ExtractPolicy { allow_gaps: false, overwrite: true },
+        )?
+        assert(std.sys.Fs.read_text("${occ}/r/a.txt")? == "first-gen")
+
+        // 7. Nonexistent stream filter MUST fail verify, replicate, and project!
+        let bad_v = match try verify_repository(rdst, "no-such-stream") {
+            .Err(Error { kind: .NotFound, .. }) => true
+            _ => false
+        }
+        assert(bad_v)
+        let bad_r = match try replicate_to_targets(rdst, [.LocalDir { path: rdst2.clone() }], "no-such-stream", false) {
+            .Err(Error { kind: .NotFound, .. }) => true
+            _ => false
+        }
+        assert(bad_r)
+
+        // 8. Two streams containing identical data replicated to 2 targets with --prune-spool
+        // MUST NOT trigger false hardlink rejection against themselves!
+        let dup_src1 = "${base}/dup1"
+        let dup_src2 = "${base}/dup2"
+        let dup_spool = "${base}/dup-spool"
+        let dup_t1 = "${base}/dup-t1"
+        let dup_t2 = "${base}/dup-t2"
+        std.sys.Fs.make_dir_all(dup_src1)?
+        std.sys.Fs.make_dir_all(dup_src2)?
+        std.sys.Fs.write_durable("${dup_src1}/same.txt", std.bytes.of_str("identical-across-streams").view_of(), .Stable)?
+        std.sys.Fs.write_durable("${dup_src2}/same.txt", std.bytes.of_str("identical-across-streams").view_of(), .Stable)?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "ds1",
+            repo_dir: dup_spool.clone(),
+            roots: [RootSpec { name: "r", path: dup_src1.clone() }],
+        })?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "ds2",
+            repo_dir: dup_spool.clone(),
+            roots: [RootSpec { name: "r", path: dup_src2.clone() }],
+        })?
+        init_repo(dup_t1)?
+        init_repo(dup_t2)?
+        let (dup_rep, _) = replicate_to_targets(
+            dup_spool,
+            [.LocalDir { path: dup_t1.clone() }, .LocalDir { path: dup_t2.clone() }],
+            "",
+            true,
+        )?
+        assert(dup_rep.spool_packs_pruned == 1u64)
+        let (dv1, _) = verify_repository(dup_t1, "")?
+        assert(dv1.streams_verified == 2u64)
+
+        // 9. Deleting an INDIRECT historical SQLite page pack (referenced inside sqlite_segments)
+        // on one receiver MUST fail the next incremental replication & block spool pruning,
+        // even when the new commit only adds an unrelated JSONL file!
+        let isrc = "${base}/isrc"
+        let ispool = "${base}/ispool"
+        let idst1 = "${base}/idst1"
+        let idst2 = "${base}/idst2"
+        std.sys.Fs.make_dir_all(isrc)?
+        let idb = "${isrc}/seg.sqlite"
+        sqlite_exec_sql(
+            idb,
+            "PRAGMA journal_mode=WAL; PRAGMA page_size=4096; CREATE TABLE items(id INTEGER PRIMARY KEY, p TEXT);",
+        )?
+        let bulk = std.bytes.Bytes.new()
+        bulk.push_str("BEGIN;")
+        for ri in 0u64..1500u64 {
+            bulk.push_str("INSERT INTO items(p) VALUES ('row-${ri}-0123456789abcdef0123456789abcdef0123456789abcdef');")
+        }
+        bulk.push_str("COMMIT;")
+        sqlite_exec_sql(idb, bulk.to_str()?)?
+
+        let icfg = ArchiveConfig {
+            stream_id: "indir",
+            repo_dir: ispool.clone(),
+            roots: [RootSpec { name: "r", path: isrc.clone() }],
+            pack_policy: PackPolicy { target_pack_bytes: 262_144u64 },
+            sqlite_page_deltas: true,
+        }
+        let (_, _) = run_capture(icfg)?
+        init_repo(idst1)?
+        init_repo(idst2)?
+        let itargets: Vec<ReplicationTarget> = [
+            .LocalDir { path: idst1.clone() },
+            .LocalDir { path: idst2.clone() },
+        ]
+        let (_, _) = replicate_to_targets(ispool, itargets.view_of(), "indir", true)?
+        // Find an indirect SQLite page pack (not listed directly in CommitBatch.sqlite_segments).
+        let ims = list_stream_manifests(idst1, "indir")?
+        let direct_set: Set<str> = Set.new()
+        for dp in store_collect_direct_manifest_pack_ids(ims.view_of()) {
+            let _ = direct_set.insert(dp.clone())
+        }
+        let all_idst1_packs = store_list_pack_ids(idst1)?
+        let indirect_pack = ""
+        for p in all_idst1_packs {
+            if !direct_set.contains(p) {
+                indirect_pack = p.clone()
+                break
+            }
+        }
+        if indirect_pack.is_empty() {
+            indirect_pack = all_idst1_packs[0].clone()
+        }
+        // Delete that historical indirect SQLite page pack from idst1!
+        std.sys.Fs.remove(pack_file_path(idst1, indirect_pack))?
+        // Capture an UNRELATED JSONL file and attempt replicate --prune-spool: MUST FAIL!
+        std.sys.Fs.write_durable("${isrc}/unrelated.jsonl", std.bytes.of_str("{\"x\":1}\n").view_of(), .Stable)?
+        let (_, _) = run_capture(icfg)?
+        let indir_blocked = match try replicate_to_targets(ispool, itargets.view_of(), "indir", true) {
+            .Err(Error { kind: .MissingReferencedPack, .. }) => true
+            _ => false
+        }
+        assert(indir_blocked)
+        assert(!store_list_pack_ids(ispool)?.is_empty())
+
+        // 10. Retry-with-prune when heads already match after Gen 1's pack was moved aside
+        // on receivers MUST fail closed and NEVER prune Gen 2's local spool pack!
+        let msrc = "${base}/msrc"
+        let mspool = "${base}/mspool"
+        let mdst1 = "${base}/mdst1"
+        let mdst2 = "${base}/mdst2"
+        std.sys.Fs.make_dir_all(msrc)?
+        std.sys.Fs.write_durable("${msrc}/g1.txt", std.bytes.of_str("gen-one-bytes").view_of(), .Stable)?
+        let mcfg = ArchiveConfig {
+            stream_id: "mhead",
+            repo_dir: mspool.clone(),
+            roots: [RootSpec { name: "r", path: msrc.clone() }],
+        }
+        let (_, _) = run_capture(mcfg)?
+        init_repo(mdst1)?
+        init_repo(mdst2)?
+        let mtargets: Vec<ReplicationTarget> = [
+            .LocalDir { path: mdst1.clone() },
+            .LocalDir { path: mdst2.clone() },
+        ]
+        let (_, _) = replicate_to_targets(mspool, mtargets.view_of(), "mhead", true)?
+        let g1_pack = store_list_pack_ids(mdst1)?[0].clone()
+        std.sys.Fs.write_durable("${msrc}/g2.txt", std.bytes.of_str("gen-two-bytes").view_of(), .Stable)?
+        let (_, _) = run_capture(mcfg)?
+        // Replicate Gen 2 without pruning so heads match, then remove Gen 1's pack on both receivers!
+        let (_, _) = replicate_to_targets(mspool, mtargets.view_of(), "mhead", false)?
+        std.sys.Fs.remove(pack_file_path(mdst1, g1_pack))?
+        std.sys.Fs.remove(pack_file_path(mdst2, g1_pack))?
+        // Retrying with --prune-spool MUST fail closed and keep Gen 2's local pack!
+        let retry_blocked = match try replicate_to_targets(mspool, mtargets.view_of(), "mhead", true) {
+            .Err(Error { kind: .MissingReferencedPack, .. }) => true
+            _ => false
+        }
+        assert(retry_blocked)
+        assert(store_list_pack_ids(mspool)?.len() == 1u64)
+
+        // 11. Interrupted/corrupt 4-byte `.jsonl.zst` in Gen 1 MUST be withheld without
+        // stalling projection of a valid conversation in Gen 2!
+        let zsrc = "${base}/zsrc"
+        let zrepo = "${base}/zrepo"
+        let zproj = "${base}/zproj"
+        std.sys.Fs.make_dir_all(zsrc)?
+        std.sys.Fs.write_durable("${zsrc}/broken.jsonl.zst", [0x28u8, 0xb5u8, 0x2fu8, 0xfdu8], .Stable)?
+        let zcfg = ArchiveConfig {
+            stream_id: "zstall",
+            repo_dir: zrepo.clone(),
+            roots: [RootSpec { name: "c", path: zsrc.clone() }],
+        }
+        let (_, _) = run_capture(zcfg)?
+        std.sys.Fs.remove("${zsrc}/broken.jsonl.zst")?
+        std.sys.Fs.write_durable(
+            "${zsrc}/good.jsonl",
+            std.bytes.of_str("{\"timestamp\":\"2026-12-28T00:00:00Z\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hello gen2\"}}\n").view_of(),
+            .Stable,
+        )?
+        let (_, _) = run_capture(zcfg)?
+        let (zp, _) = run_project(zrepo, zproj, "zstall")?
+        assert(zp.batches_processed == 2u64)
+        assert(zp.files_withheld_unknown >= 1u64)
+        assert(std.sys.Fs.read_text("${zproj}/conversation/zstall/c/good.txt")?.contains("hello gen2"))
+
+        // 12. Missing root resolved as an empty directory MUST emit a clean new generation
+        // with gaps=0 so default `read` succeeds!
+        let esrc = "${base}/esrc-missing"
+        let erepo = "${base}/erepo"
+        let eout = "${base}/eout"
+        let ecfg = ArchiveConfig {
+            stream_id: "egap",
+            repo_dir: erepo.clone(),
+            roots: [RootSpec { name: "r", path: esrc.clone() }],
+        }
+        let (ec1, et1) = run_capture(ecfg)?
+        assert(ec1.sequence == 1u64 && et1.gaps_recorded == 1u64)
+        std.sys.Fs.make_dir_all(esrc)?
+        let (ec2, et2) = run_capture(ecfg)?
+        assert(ec2.sequence == 2u64 && et2.gaps_recorded == 0u64)
+        let (_, _) = read_extract_generation(erepo, "egap", .None, eout)?
+
+        // 13. Truncating a historical pack to 0 bytes on one receiver MUST fail the next
+        // incremental commit and block spool pruning!
+        let t0src = "${base}/t0src"
+        let t0spool = "${base}/t0spool"
+        let t0d1 = "${base}/t0d1"
+        let t0d2 = "${base}/t0d2"
+        std.sys.Fs.make_dir_all(t0src)?
+        std.sys.Fs.write_durable("${t0src}/one.txt", std.bytes.of_str("first-payload").view_of(), .Stable)?
+        let t0cfg = ArchiveConfig {
+            stream_id: "t0",
+            repo_dir: t0spool.clone(),
+            roots: [RootSpec { name: "r", path: t0src.clone() }],
+        }
+        let (_, _) = run_capture(t0cfg)?
+        init_repo(t0d1)?
+        init_repo(t0d2)?
+        let t0targets: Vec<ReplicationTarget> = [
+            .LocalDir { path: t0d1.clone() },
+            .LocalDir { path: t0d2.clone() },
+        ]
+        let (_, _) = replicate_to_targets(t0spool, t0targets.view_of(), "t0", true)?
+        let t0_p1 = store_list_pack_ids(t0d1)?[0].clone()
+        // Truncate Gen 1 pack on t0d1 to 0 bytes!
+        write_private_durable(pack_file_path(t0d1, t0_p1), [])?
+        std.sys.Fs.write_durable("${t0src}/two.txt", std.bytes.of_str("second-payload").view_of(), .Stable)?
+        let (_, _) = run_capture(t0cfg)?
+        let trunc_blocked = match try replicate_to_targets(t0spool, t0targets.view_of(), "t0", true) {
+            .Err(Error { kind: .MissingReferencedPack, .. }) => true
+            _ => false
+        }
+        assert(trunc_blocked)
+        assert(store_list_pack_ids(t0spool)?.len() == 1u64)
+
+        // 14. In-place replacement of a small 8 KiB SQLite DB (even preserving mtime/first 100B)
+        // MUST be captured as a new generation (not skipped by fingerprint)!
+        let qsrc = "${base}/qsrc"
+        let qrepo = "${base}/qrepo"
+        let qout = "${base}/qout"
+        std.sys.Fs.make_dir_all(qsrc)?
+        let qdb = "${qsrc}/tiny.sqlite"
+        sqlite_exec_sql(qdb, "CREATE TABLE m(v TEXT); INSERT INTO m VALUES ('msg-aaaa');")?
+        let qcfg = ArchiveConfig {
+            stream_id: "qsmall",
+            repo_dir: qrepo.clone(),
+            roots: [RootSpec { name: "db", path: qsrc.clone() }],
+            sqlite_page_deltas: true,
+        }
+        let (qc1, _) = run_capture(qcfg)?
+        assert(qc1.sequence == 1u64)
+        sqlite_exec_sql(qdb, "UPDATE m SET v = 'msg-bbbb';")?
+        let (qc2, _) = run_capture(qcfg)?
+        assert(qc2.sequence == 2u64)
+        let (_, _) = read_extract_generation(qrepo, "qsmall", .Some(2u64), qout)?
+        assert(sqlite_query_int("${qout}/db/tiny.sqlite", "SELECT count(*) FROM m WHERE v = 'msg-bbbb';")? == 1i64)
+
+        // 15. Removing +x (search permission) on a directory while keeping +r MUST record
+        // an explicit `lstat_failed` UnresolvedGap rather than silently omitting files!
+        let psrc = "${base}/psrc"
+        let prepo = "${base}/prepo"
+        let psub = "${psrc}/locked"
+        std.sys.Fs.make_dir_all(psub)?
+        std.sys.Fs.write_durable("${psub}/keep.jsonl", std.bytes.of_str("{\"a\":1}\n").view_of(), .Stable)?
+        let pcfg = ArchiveConfig {
+            stream_id: "perm",
+            repo_dir: prepo.clone(),
+            roots: [RootSpec { name: "r", path: psrc.clone() }],
+        }
+        let (_, pt1) = run_capture(pcfg)?
+        assert(pt1.gaps_recorded == 0u64)
+        restore_mode(psub, 0o400u32)?
+        defer {
+            let _ = (try restore_mode(psub, 0o700u32)).is_ok()
+        }
+        let (_, pt2) = run_capture(pcfg)?
+        assert(pt2.gaps_recorded >= 1u64)
+        let p_restore_blocked = match try read_extract_generation(prepo, "perm", .None, "${base}/pout") {
+            .Err(Error { kind: .BrokenManifestChain, .. }) => true
+            _ => false
+        }
+        assert(p_restore_blocked)
+
+        // 16. Truncating receiver's `required_packs.txt` to 0 bytes + deleting Gen 1's pack:
+        // matching-head prune retry MUST rebuild inventory, detect missing pack, and refuse pruning!
+        let ksrc = "${base}/ksrc"
+        let kspool = "${base}/kspool"
+        let kd1 = "${base}/kd1"
+        let kd2 = "${base}/kd2"
+        std.sys.Fs.make_dir_all(ksrc)?
+        std.sys.Fs.write_durable("${ksrc}/a.txt", std.bytes.of_str("gen1").view_of(), .Stable)?
+        let kcfg = ArchiveConfig {
+            stream_id: "inv",
+            repo_dir: kspool.clone(),
+            roots: [RootSpec { name: "r", path: ksrc.clone() }],
+        }
+        let (_, _) = run_capture(kcfg)?
+        init_repo(kd1)?
+        init_repo(kd2)?
+        let ktargets: Vec<ReplicationTarget> = [
+            .LocalDir { path: kd1.clone() },
+            .LocalDir { path: kd2.clone() },
+        ]
+        let (_, _) = replicate_to_targets(kspool, ktargets.view_of(), "inv", true)?
+        let kp1 = store_list_pack_ids(kd1)?[0].clone()
+        std.sys.Fs.write_durable("${ksrc}/b.txt", std.bytes.of_str("gen2").view_of(), .Stable)?
+        let (_, _) = run_capture(kcfg)?
+        let (_, _) = replicate_to_targets(kspool, ktargets.view_of(), "inv", false)?
+        // Remove Gen 1 pack on kd1 AND truncate kd1's required_packs.txt to empty!
+        std.sys.Fs.remove(pack_file_path(kd1, kp1))?
+        write_private_durable("${stream_dir(kd1, "inv")}/required_packs.txt", [])?
+        let inv_blocked = match try replicate_to_targets(kspool, ktargets.view_of(), "inv", true) {
+            .Err(Error { kind: .MissingReferencedPack, .. }) => true
+            _ => false
+        }
+        assert(inv_blocked)
+        assert(store_list_pack_ids(kspool)?.len() == 1u64)
+
+        // 17. Truncating Gen 1's pack to 16 bytes AND deleting required_packs.txt on one receiver:
+        // inventory rebuild MUST cryptographically verify every historical pack and refuse pruning!
+        let dsrc = "${base}/dsrc"
+        let dspool = "${base}/dspool"
+        let dd1 = "${base}/dd1"
+        let dd2 = "${base}/dd2"
+        std.sys.Fs.make_dir_all(dsrc)?
+        std.sys.Fs.write_durable("${dsrc}/one.txt", std.bytes.of_str("first-pack-data").view_of(), .Stable)?
+        let dcfg = ArchiveConfig {
+            stream_id: "dmg",
+            repo_dir: dspool.clone(),
+            roots: [RootSpec { name: "r", path: dsrc.clone() }],
+        }
+        let (_, _) = run_capture(dcfg)?
+        init_repo(dd1)?
+        init_repo(dd2)?
+        let dtargets: Vec<ReplicationTarget> = [
+            .LocalDir { path: dd1.clone() },
+            .LocalDir { path: dd2.clone() },
+        ]
+        let (_, _) = replicate_to_targets(dspool, dtargets.view_of(), "dmg", true)?
+        let dp1 = store_list_pack_ids(dd1)?[0].clone()
+        let dp1_orig = std.sys.Fs.read(pack_file_path(dd1, dp1))?
+        // Truncate pack to 16 bytes AND delete required_packs.txt!
+        write_private_durable(pack_file_path(dd1, dp1), dp1_orig.slice(0, 16u64).view_of())?
+        std.sys.Fs.remove("${stream_dir(dd1, "dmg")}/required_packs.txt")?
+        std.sys.Fs.write_durable("${dsrc}/two.txt", std.bytes.of_str("second-pack-data").view_of(), .Stable)?
+        let (_, _) = run_capture(dcfg)?
+        let dmg_blocked = match try replicate_to_targets(dspool, dtargets.view_of(), "dmg", true) {
+            .Err(Error { kind: .MissingReferencedPack, .. }) => true
+            _ => false
+        }
+        assert(dmg_blocked)
+        assert(store_list_pack_ids(dspool)?.len() == 1u64)
+
+        // 18. Empty configured root directory AND 0755 root permissions MUST be preserved on restore!
+        let eroot = "${base}/empty-0755"
+        let eroot_repo = "${base}/eroot-repo"
+        let eroot_out = "${base}/eroot-out"
+        std.sys.Fs.make_dir_all(eroot)?
+        restore_mode(eroot, 0o755u32)?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "eroot",
+            repo_dir: eroot_repo.clone(),
+            roots: [RootSpec { name: "myroot", path: eroot.clone() }],
+        })?
+        let (_, _) = read_extract_generation(eroot_repo, "eroot", .None, eroot_out)?
+        let rst = std.sys.Fs.lstat("${eroot_out}/myroot")?
+        assert(rst.kind is .Dir)
+        assert((rst.mode.to_u32() & 0o777u32) == 0o755u32)
+
+        // 19. Absent/unmounted target directory MUST fail closed and NEVER auto-create or prune!
+        let usrc = "${base}/usrc"
+        let uspool = "${base}/uspool"
+        let uhub = "${base}/uhub"
+        let unmounted = "${base}/unmounted-nas/archive"
+        std.sys.Fs.make_dir_all(usrc)?
+        std.sys.Fs.write_durable("${usrc}/x.txt", std.bytes.of_str("precious-unmounted").view_of(), .Stable)?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "unm",
+            repo_dir: uspool.clone(),
+            roots: [RootSpec { name: "r", path: usrc.clone() }],
+        })?
+        init_repo(uhub)?
+        let unm_blocked = match try replicate_to_targets(
+            uspool,
+            [.LocalDir { path: uhub.clone() }, .LocalDir { path: unmounted.clone() }],
+            "unm",
+            true,
+        ) {
+            .Err(Error { kind: .NotFound, .. }) => true
+            _ => false
+        }
+        assert(unm_blocked)
+        assert(!std.sys.Fs.exists(unmounted)?)
+        assert(store_list_pack_ids(uspool)?.len() == 1u64)
+
+        // 20. Repository overlapping configured source root MUST fail BEFORE initializing repo_dir!
+        let ov_src = "${base}/ov-src"
+        let ov_spool = "${ov_src}/nested-spool"
+        std.sys.Fs.make_dir_all(ov_src)?
+        std.sys.Fs.write_durable("${ov_src}/a.txt", std.bytes.of_str("hello").view_of(), .Stable)?
+        let ov_blocked = match try run_capture(ArchiveConfig {
+            stream_id: "ov",
+            repo_dir: ov_spool.clone(),
+            roots: [RootSpec { name: "r", path: ov_src.clone() }],
+        }) {
+            .Err(Error { kind: .InvalidConfig, .. }) => true
+            _ => false
+        }
+        assert(ov_blocked)
+        assert(!std.sys.Fs.exists(ov_spool)?)
+
+        // 21. Unicode case-colliding roots (É vs é) MUST fail restore on case-insensitive macOS
+        // without silently overwriting one file with the other!
+        let u1 = "${base}/uni-upper"
+        let u2 = "${base}/uni-lower"
+        let urepo = "${base}/uni-repo"
+        let uout = "${base}/uni-out"
+        std.sys.Fs.make_dir_all(u1)?
+        std.sys.Fs.make_dir_all(u2)?
+        std.sys.Fs.write_durable("${u1}/file.txt", std.bytes.of_str("from-upper").view_of(), .Stable)?
+        std.sys.Fs.write_durable("${u2}/file.txt", std.bytes.of_str("from-lower").view_of(), .Stable)?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "uni",
+            repo_dir: urepo.clone(),
+            roots: [
+                RootSpec { name: "É", path: u1.clone() },
+                RootSpec { name: "é", path: u2.clone() },
+            ],
+        })?
+        let probe_res = try read_extract_generation(urepo, "uni", .None, uout)
+        match probe_res {
+            .Err(Error { kind: .UnsafeRelativePath, .. }) => {
+                // Case-insensitive destination filesystem (e.g. macOS APFS): collision caught fail-closed!
+                assert(!std.sys.Fs.exists("${uout}/É")?)
+                assert(!std.sys.Fs.exists("${uout}/é")?)
+            }
+            .Ok(_) => {
+                // Case-sensitive destination filesystem (e.g. Linux ext4): BOTH distinct files MUST exist!
+                assert(std.sys.Fs.read_text("${uout}/É/file.txt")? == "from-upper")
+                assert(std.sys.Fs.read_text("${uout}/é/file.txt")? == "from-lower")
+            }
+            .Err(other) => fail other
+        }
+
+        // 22. Empty root list MUST fail capture instead of committing an empty generation!
+        let empty_roots_blocked = match try run_capture(ArchiveConfig {
+            stream_id: "empty-roots",
+            repo_dir: "${base}/er-repo",
+            roots: [],
+        }) {
+            .Err(Error { kind: .InvalidConfig, .. }) => true
+            _ => false
+        }
+        assert(empty_roots_blocked)
+
+        // 23. Single-file restore (`--file`) MUST fail closed on generations with gaps unless
+        // `allow_gaps=true`, and report exact gap count!
+        let g1_src = "${base}/g1-src"
+        let g1_repo = "${base}/g1-repo"
+        std.sys.Fs.make_dir_all(g1_src)?
+        std.sys.Fs.write_durable("${g1_src}/ok.txt", std.bytes.of_str("partial-ok").view_of(), .Stable)?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "fgap",
+            repo_dir: g1_repo.clone(),
+            roots: [
+                RootSpec { name: "ok", path: g1_src.clone() },
+                RootSpec { name: "gone", path: "${base}/missing-root-xyz" },
+            ],
+        })?
+        let file_gap_blocked = match try read_file_bytes(g1_repo, "fgap", .None, "ok/ok.txt") {
+            .Err(Error { kind: .BrokenManifestChain, .. }) => true
+            _ => false
+        }
+        assert(file_gap_blocked)
+        let (ok_bytes, ok_tel) = read_file_bytes_options(g1_repo, "fgap", .None, "ok/ok.txt", true)?
+        assert(std.text.from_utf8(ok_bytes)? == "partial-ok")
+        assert(ok_tel.gaps_recorded == 1u64)
+
+        // 24. Projecting a second independent repository with the SAME stream ID and sequence
+        // into the same output directory MUST fail closed on cursor digest mismatch!
+        let p_s1 = "${base}/ps1"
+        let p_s2 = "${base}/ps2"
+        let p_r1 = "${base}/pr1"
+        let p_r2 = "${base}/pr2"
+        let p_out = "${base}/pout-shared"
+        std.sys.Fs.make_dir_all(p_s1)?
+        std.sys.Fs.make_dir_all(p_s2)?
+        std.sys.Fs.write_durable(
+            "${p_s1}/a.jsonl",
+            std.bytes.of_str("{\"timestamp\":\"2026-12-28T00:00:00Z\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"repo one\"}}\n").view_of(),
+            .Stable,
+        )?
+        std.sys.Fs.write_durable(
+            "${p_s2}/a.jsonl",
+            std.bytes.of_str("{\"timestamp\":\"2026-12-28T00:00:00Z\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"repo two\"}}\n").view_of(),
+            .Stable,
+        )?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "same-stream",
+            repo_dir: p_r1.clone(),
+            roots: [RootSpec { name: "c", path: p_s1.clone() }],
+        })?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "same-stream",
+            repo_dir: p_r2.clone(),
+            roots: [RootSpec { name: "c", path: p_s2.clone() }],
+        })?
+        let (_, _) = run_project(p_r1, p_out, "same-stream")?
+        let cursor_mismatch_blocked = match try run_project(p_r2, p_out, "same-stream") {
+            .Err(Error { kind: .BrokenManifestChain, .. }) => true
+            _ => false
+        }
+        assert(cursor_mismatch_blocked)
+
+        // 25. Symlink-then-parent overlap (`cross -> src/nested`, repo = `cross/../data`)
+        // MUST be rejected BEFORE initializing `src/data`!
+        let sym_src = "${base}/sym-ov-src"
+        let sym_nested = "${sym_src}/nested"
+        let sym_cross = "${base}/cross"
+        std.sys.Fs.make_dir_all(sym_nested)?
+        std.sys.Fs.write_durable("${sym_src}/a.txt", std.bytes.of_str("hi").view_of(), .Stable)?
+        restore_symlink(sym_nested, sym_cross)?
+        let sym_ov_blocked = match try run_capture(ArchiveConfig {
+            stream_id: "symov",
+            repo_dir: "${sym_cross}/../data",
+            roots: [RootSpec { name: "r", path: sym_src.clone() }],
+        }) {
+            .Err(Error { kind: .InvalidConfig, .. }) => true
+            _ => false
+        }
+        assert(sym_ov_blocked)
+        assert(!std.sys.Fs.exists("${sym_src}/data")?)
+
+        // 26. Projection filename secret masking, `.one.jsonl` vs `one.jsonl` non-collision,
+        // and Go fixture parity (non-human user relabelling, Claude tool args, Codex echo dedup)!
+        let fn_src = "${base}/fn-src"
+        let fn_repo = "${base}/fn-repo"
+        let fn_proj = "${base}/fn-proj"
+        std.sys.Fs.make_dir_all(fn_src)?
+        let f_pfx = "ghp_"
+        let f_body = "aB9xK2mQ7pL4vR8nW3zY6cF1hJ5dS0tU9eG2"
+        let f_tok = "${f_pfx}${f_body}"
+        std.sys.Fs.write_durable(
+            "${fn_src}/chat_${f_tok}.jsonl",
+            std.bytes.of_str("{\"timestamp\":\"2026-12-28T00:00:00Z\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"use ${f_tok}\"}}\n").view_of(),
+            .Stable,
+        )?
+        std.sys.Fs.write_durable(
+            "${fn_src}/.one.jsonl",
+            std.bytes.of_str("{\"timestamp\":\"2026-12-28T00:00:00Z\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"from-dot-one\"}}\n").view_of(),
+            .Stable,
+        )?
+        std.sys.Fs.write_durable(
+            "${fn_src}/one.jsonl",
+            std.bytes.of_str("{\"timestamp\":\"2026-12-28T00:00:00Z\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"from-plain-one\"}}\n").view_of(),
+            .Stable,
+        )?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "fnmask",
+            repo_dir: fn_repo.clone(),
+            roots: [RootSpec { name: "r", path: fn_src.clone() }],
+        })?
+        let (fn_ps, _) = run_project(fn_repo, fn_proj, "fnmask")?
+        assert(fn_ps.secrets_masked >= 2u64)
+        let conv_dir = "${fn_proj}/conversation/fnmask/r"
+        let conv_entries = std.sys.Fs.list(conv_dir)?
+        assert(conv_entries.len() == 3u64)
+        let saw_dot_one = false
+        let saw_plain_one = false
+        for ce in conv_entries {
+            assert(!ce.name.contains(f_tok))
+            let body = std.sys.Fs.read_text("${conv_dir}/${ce.name}")?
+            assert(!body.contains(f_tok))
+            if body.contains("from-dot-one") { saw_dot_one = true }
+            if body.contains("from-plain-one") { saw_plain_one = true }
+        }
+        assert(saw_dot_one && saw_plain_one)
+
+        // 27. Unknown mandatory feature bit in committed manifest chain MUST block both
+        // capture AND replicate --prune-spool!
+        let fsrc = "${base}/fsrc"
+        let fspool = "${base}/fspool"
+        let fd1 = "${base}/fd1"
+        let fd2 = "${base}/fd2"
+        std.sys.Fs.make_dir_all(fsrc)?
+        std.sys.Fs.write_durable("${fsrc}/a.txt", std.bytes.of_str("future-feat-test").view_of(), .Stable)?
+        let fcfg = ArchiveConfig {
+            stream_id: "fut",
+            repo_dir: fspool.clone(),
+            roots: [RootSpec { name: "r", path: fsrc.clone() }],
+        }
+        let (_, _) = run_capture(fcfg)?
+        init_repo(fd1)?
+        init_repo(fd2)?
+        let (_, _) = replicate_to_targets(fspool, [.LocalDir { path: fd1.clone() }, .LocalDir { path: fd2.clone() }], "fut", false)?
+        // Rewrite seq 1 manifest on all 3 repos with unknown mandatory feature bit 4 (16u64) + matching HEAD & seen!
+        let fm = list_stream_manifests(fspool, "fut")?[0].clone()
+        let fbatch = fm.batch.clone()
+        fbatch.required_features = 16u64
+        let fbytes = encode_commit_batch(fbatch)
+        let fdig = blake3_hex(fbytes.view_of())
+        let frec = "${fm.writer_epoch}:${fm.sequence}:${fdig}\n"
+        let repos_3: [str; 3] = [fspool.clone(), fd1.clone(), fd2.clone()]
+        for rp in repos_3 {
+            write_private_durable(manifest_file_path(rp, "fut", fm.writer_epoch, fm.sequence), fbytes.view_of())?
+            write_private_durable("${stream_dir(rp, "fut")}/seen/${fm.batch.batch_id}", std.bytes.of_str(frec).view_of())?
+            write_private_durable("${stream_dir(rp, "fut")}/HEAD", std.bytes.of_str(frec).view_of())?
+        }
+        let fut_cap_blocked = match try run_capture(fcfg) {
+            .Err(Error { kind: .UnsupportedRequiredFeatures, .. }) => true
+            _ => false
+        }
+        assert(fut_cap_blocked)
+        let fut_rep_blocked = match try replicate_to_targets(fspool, [.LocalDir { path: fd1.clone() }, .LocalDir { path: fd2.clone() }], "fut", true) {
+            .Err(Error { kind: .UnsupportedRequiredFeatures, .. }) => true
+            _ => false
+        }
+        assert(fut_rep_blocked)
+        assert(store_list_pack_ids(fspool)?.len() == 1u64)
+
+        // 28. Two genuine Codex "continue" turns separated by an assistant question MUST BOTH appear,
+        // AND Claude tool_result with an array of text blocks MUST be projected!
+        let p2src = "${base}/p2src"
+        let p2repo = "${base}/p2repo"
+        let p2proj = "${base}/p2proj"
+        std.sys.Fs.make_dir_all(p2src)?
+        let ct1 = "{\"timestamp\":\"2026-12-28T00:00:01Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"continue\"}]}}\n"
+        let ct2 = "{\"timestamp\":\"2026-12-28T00:00:02Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Proceed with step 2?\"}]}}\n"
+        let ct3 = "{\"timestamp\":\"2026-12-28T00:00:03Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"continue\"}]}}\n"
+        let codex_turns = "${ct1}${ct2}${ct3}"
+        std.sys.Fs.write_durable("${p2src}/codex.jsonl", std.bytes.of_str(codex_turns).view_of(), .Stable)?
+        let claude_arr_tr = "{\"timestamp\":\"2026-12-28T00:00:04Z\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":[{\"type\":\"text\",\"text\":\"block-one-output\"},{\"type\":\"text\",\"text\":\"block-two-output\"}]}]}}\n"
+        std.sys.Fs.write_durable("${p2src}/claude.jsonl", std.bytes.of_str(claude_arr_tr).view_of(), .Stable)?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "p2",
+            repo_dir: p2repo.clone(),
+            roots: [RootSpec { name: "r", path: p2src.clone() }],
+        })?
+        let (_, _) = run_project(p2repo, p2proj, "p2")?
+        let cx_out = std.sys.Fs.read_text("${p2proj}/conversation/p2/r/codex.txt")?
+        assert(cx_out.contains("user L1: continue"))
+        assert(cx_out.contains("user L3: continue"))
+        let cl_ctx = std.sys.Fs.read_text("${p2proj}/tool-output-and-context/p2/r/claude.txt")?
+        assert(cl_ctx.contains("block-one-output"))
+        assert(cl_ctx.contains("block-two-output"))
+
+        // 29. Newly created restore output directory MUST be private `0700` even under default umask,
+        // while preserving original permissions inside it!
+        let priv_out = "${base}/priv-restored-out"
+        let (_, _) = read_extract_generation(p2repo, "p2", .None, priv_out)?
+        let pout_st = std.sys.Fs.lstat(priv_out)?
+        assert((pout_st.mode.to_u32() & 0o777u32) == 0o700u32)
+
+        // 30. Upgraded/renamed T3 SQLite column (`created_at` -> `created_at_v2`) in Gen 1 MUST
+        // be withheld without stalling projection of a valid T3 DB in Gen 2!
+        let t3src = "${base}/t3-schema-src"
+        let t3repo = "${base}/t3-schema-repo"
+        let t3proj = "${base}/t3-schema-proj"
+        std.sys.Fs.make_dir_all(t3src)?
+        let t3db = "${t3src}/statev2.sqlite"
+        // Build Gen 1 with renamed `created_at_v2` column (unsupported schema).
+        let sql_v1 = "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, payload_json TEXT); CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, created_at_v2 TEXT, payload_json TEXT); INSERT INTO orchestration_v2_projection_threads VALUES ('t1', '{\"title\":\"Gen1\"}'); INSERT INTO orchestration_v2_projection_messages VALUES ('m1', 't1', 'user', '2026-12-28T00:00:00Z', '{\"text\":\"old\"}');"
+        sqlite_exec_sql(t3db, sql_v1)?
+        let t3cfg = ArchiveConfig {
+            stream_id: "t3upg",
+            repo_dir: t3repo.clone(),
+            roots: [RootSpec { name: "t3", path: t3src.clone() }],
+            sqlite_page_deltas: true,
+        }
+        let (_, _) = run_capture(t3cfg)?
+        // Gen 2 restores expected `created_at` column.
+        std.sys.Fs.remove(t3db)?
+        let sql_v2 = "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, payload_json TEXT); CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT); INSERT INTO orchestration_v2_projection_threads VALUES ('t2', '{\"title\":\"Gen2\"}'); INSERT INTO orchestration_v2_projection_messages VALUES ('m2', 't2', 'user', '2026-12-28T00:01:00Z', '{\"text\":\"recovered-gen2\"}');"
+        sqlite_exec_sql(t3db, sql_v2)?
+        let (_, _) = run_capture(t3cfg)?
+        let (t3ps, _) = run_project(t3repo, t3proj, "t3upg")?
+        assert(t3ps.batches_processed == 2u64)
+        assert(t3ps.files_withheld_unknown >= 1u64)
+        assert(std.sys.Fs.read_text("${t3proj}/conversation/t3upg/t3/unknown-project/t2.txt")?.contains("recovered-gen2"))
+
+        // 31. Unreadable `seen/` directory during HEAD rollback recovery MUST fail closed
+        // and NEVER delete the committed seq 2 manifest!
+        let ssrc = "${base}/seen-eacces-src"
+        let srepo = "${base}/seen-eacces-repo"
+        std.sys.Fs.make_dir_all(ssrc)?
+        std.sys.Fs.write_durable("${ssrc}/a.txt", std.bytes.of_str("v1").view_of(), .Stable)?
+        let scfg = ArchiveConfig {
+            stream_id: "seendir",
+            repo_dir: srepo.clone(),
+            roots: [RootSpec { name: "r", path: ssrc.clone() }],
+        }
+        let (sc1, _) = run_capture(scfg)?
+        std.sys.Fs.write_durable("${ssrc}/a.txt", std.bytes.of_str("v2").view_of(), .Stable)?
+        let (sc2, _) = run_capture(scfg)?
+        assert(sc2.sequence == 2u64)
+        let s_m2 = list_stream_manifests(srepo, "seendir")?[1].path.clone()
+        // Roll HEAD back to seq 1 and make `seen/` unreadable (0000).
+        write_private_durable("${stream_dir(srepo, "seendir")}/HEAD", std.bytes.of_str("1:1:${sc1.committed_digest}\n").view_of())?
+        let seen_d = "${stream_dir(srepo, "seendir")}/seen"
+        restore_mode(seen_d, 0o000u32)?
+        defer {
+            let _ = (try restore_mode(seen_d, 0o700u32)).is_ok()
+        }
+        std.sys.Fs.write_durable("${ssrc}/a.txt", std.bytes.of_str("v3-divergent").view_of(), .Stable)?
+        let seen_blocked = match try run_capture(scfg) {
+            .Err(Error { kind: .Io, .. }) => true
+            _ => false
+        }
+        assert(seen_blocked)
+        assert(std.sys.Fs.exists(s_m2)?)
+        // Restore permissions -> recovery rolls HEAD forward to seq 2 and commits seq 3 cleanly!
+        restore_mode(seen_d, 0o700u32)?
+        let (sc3, _) = run_capture(scfg)?
+        assert(sc3.sequence == 3u64)
+
+        // 32. 262-char T3 thread ID + distinct `chat.jsonl` and `chat.jsonl.zst` MUST both project cleanly!
+        let lsrc = "${base}/longtid-src"
+        let lrepo = "${base}/longtid-repo"
+        let lproj = "${base}/longtid-proj"
+        std.sys.Fs.make_dir_all(lsrc)?
+        std.sys.Fs.write_durable(
+            "${lsrc}/chat.jsonl",
+            std.bytes.of_str("{\"timestamp\":\"2026-12-28T00:00:00Z\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"plain-jsonl\"}}\n").view_of(),
+            .Stable,
+        )?
+        let zst_chat = zstd_compress_bytes(
+            std.bytes.of_str("{\"timestamp\":\"2026-12-28T00:00:01Z\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"compressed-jsonl\"}}\n").view_of(),
+            3u32,
+            20u32,
+        )?
+        std.sys.Fs.write_durable("${lsrc}/chat.jsonl.zst", zst_chat.view_of(), .Stable)?
+        let long_tid_buf = std.bytes.Bytes.new()
+        long_tid_buf.push_str("thread-")
+        for _ti in 0u64..255u64 {
+            long_tid_buf.push_str("x")
+        }
+        let long_tid = long_tid_buf.to_str()?
+        assert(long_tid.len() == 262u64)
+        let ldb = "${lsrc}/statev2.sqlite"
+        sqlite_exec_sql(
+            ldb,
+            "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, payload_json TEXT); CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT); INSERT INTO orchestration_v2_projection_threads VALUES ('${long_tid}', '{\"title\":\"LongTid\"}'); INSERT INTO orchestration_v2_projection_messages VALUES ('m1', '${long_tid}', 'user', '2026-12-28T00:00:00Z', '{\"text\":\"long-tid-survived\"}');",
+        )?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "ltid",
+            repo_dir: lrepo.clone(),
+            roots: [RootSpec { name: "r", path: lsrc.clone() }],
+            sqlite_page_deltas: true,
+        })?
+        let (lps, _) = run_project(lrepo, lproj, "ltid")?
+        // When both chat.jsonl and chat.jsonl.zst exist in the same batch, the newer one wins
+        // at chat.txt (matching live Go agent-history-projection with zero duplicate hits).
+        assert(lps.files_projected == 2u64)
+        assert(std.sys.Fs.read_text("${lproj}/conversation/ltid/r/chat.txt")?.contains("compressed-jsonl"))
+        let t3_dir = "${lproj}/conversation/ltid/t3/unknown-project"
+        let t3_files = std.sys.Fs.list(t3_dir)?
+        assert(t3_files.len() == 1u64)
+        assert(std.sys.Fs.read_text("${t3_dir}/${t3_files[0].name}")?.contains("long-tid-survived"))
+
+        // 33. Distinct WAL-mode databases named `db%41` and `dbA` in a read-only directory
+        // without sidecars MUST preserve their own distinct contents (percent-escaping in URI)!
+        let pct_dir = "${base}/pct-ro"
+        let pct_repo = "${base}/pct-repo"
+        let pct_out = "${base}/pct-out"
+        std.sys.Fs.make_dir_all(pct_dir)?
+        sqlite_exec_sql(
+            "${pct_dir}/dbA",
+            "PRAGMA journal_mode=WAL; CREATE TABLE t(v TEXT); INSERT INTO t VALUES ('from-dbA');",
+        )?
+        sqlite_exec_sql(
+            "${pct_dir}/db%41",
+            "PRAGMA journal_mode=WAL; CREATE TABLE t(v TEXT); INSERT INTO t VALUES ('from-db-percent-41');",
+        )?
+        // Remove sidecars and make directory read-only (0500) to force ?immutable=1 URI fallback!
+        let _ = (try std.sys.Fs.remove("${pct_dir}/dbA-wal")).is_ok()
+        let _ = (try std.sys.Fs.remove("${pct_dir}/dbA-shm")).is_ok()
+        let _ = (try std.sys.Fs.remove("${pct_dir}/db%41-wal")).is_ok()
+        let _ = (try std.sys.Fs.remove("${pct_dir}/db%41-shm")).is_ok()
+        restore_mode(pct_dir, 0o500u32)?
+        defer {
+            let _ = (try restore_mode(pct_dir, 0o700u32)).is_ok()
+        }
+        let (_, pt_pct) = run_capture(ArchiveConfig {
+            stream_id: "pct",
+            repo_dir: pct_repo.clone(),
+            roots: [RootSpec { name: "r", path: pct_dir.clone() }],
+            sqlite_page_deltas: true,
+        })?
+        assert(pt_pct.gaps_recorded == 0u64)
+        let (_, _) = read_extract_generation(pct_repo, "pct", .None, pct_out)?
+        assert(sqlite_query_int("${pct_out}/r/dbA", "SELECT count(*) FROM t WHERE v='from-dbA';")? == 1i64)
+        assert(sqlite_query_int("${pct_out}/r/db%41", "SELECT count(*) FROM t WHERE v='from-db-percent-41';")? == 1i64)
+
+        // 34. Standalone WAL source DB capture MUST NOT create stray -wal/-shm sidecars!
+        let st_src = "${base}/standalone-wal"
+        let st_repo = "${base}/standalone-repo"
+        std.sys.Fs.make_dir_all(st_src)?
+        sqlite_exec_sql(
+            "${st_src}/clean.sqlite",
+            "PRAGMA journal_mode=WAL; CREATE TABLE s(v TEXT); INSERT INTO s VALUES ('clean-standalone');",
+        )?
+        let _ = (try std.sys.Fs.remove("${st_src}/clean.sqlite-wal")).is_ok()
+        let _ = (try std.sys.Fs.remove("${st_src}/clean.sqlite-shm")).is_ok()
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "stwal",
+            repo_dir: st_repo.clone(),
+            roots: [RootSpec { name: "r", path: st_src.clone() }],
+            sqlite_page_deltas: true,
+        })?
+        assert(!std.sys.Fs.exists("${st_src}/clean.sqlite-wal")?)
+        assert(!std.sys.Fs.exists("${st_src}/clean.sqlite-shm")?)
+
+        // 35. T3 projection preserves root-thread-id, delegated-from-environment-id,
+        // attachment markers, quotation attribution, and configured human_label!
+        let t3p_src = "${base}/t3p-src"
+        let t3p_repo = "${base}/t3p-repo"
+        let t3p_out = "${base}/t3p-out"
+        std.sys.Fs.make_dir_all(t3p_src)?
+        let t3p_db = "${t3p_src}/statev2.sqlite"
+        let t3p_sql = "CREATE TABLE t3_environment (environment_id TEXT); INSERT INTO t3_environment VALUES ('env-local-1'); CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, payload_json TEXT); CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT); INSERT INTO orchestration_v2_projection_threads VALUES ('th-1', '{\"title\":\"Review\",\"createdAt\":\"2026-12-28T00:00:00Z\",\"lineage\":{\"parentThreadId\":\"th-p\",\"relationshipToParent\":\"subagent\",\"rootThreadId\":\"th-root\"},\"delegatedFrom\":{\"threadId\":\"th-rem\",\"environmentId\":\"env-rem-9\"}}'); INSERT INTO orchestration_v2_projection_messages VALUES ('m1', 'th-1', 'user', '2026-12-28T00:01:00Z', '{\"createdBy\":\"user\",\"text\":\"[quote](t3-citation://x?text=Quoted+draft&comment=Make+it+shorter)\",\"attachments\":[{\"type\":\"image\",\"name\":\"shot.png\"}]}');"
+        sqlite_exec_sql(t3p_db, t3p_sql)?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "t3full",
+            repo_dir: t3p_repo.clone(),
+            roots: [RootSpec { name: "t3", path: t3p_src.clone() }],
+            sqlite_page_deltas: true,
+        })?
+        let (_, _) = run_project_with_options(
+            t3p_repo,
+            t3p_out,
+            ProjectOptions { stream_filter: "t3full", human_label: "operator" },
+        )?
+        let t3_txt = std.sys.Fs.read_text("${t3p_out}/conversation/t3full/t3/unknown-project/th-1.txt")?
+        assert(t3_txt.contains("root-thread-id R0: th-root"))
+        assert(t3_txt.contains("environment-id R0: env-local-1"))
+        assert(t3_txt.contains("delegated-from-environment-id R0: env-rem-9"))
+        assert(t3_txt.contains("quoted-by-operator R1: Quoted draft"))
+        assert(t3_txt.contains("operator R1: Make it shorter"))
+        assert(t3_txt.contains("operator R1: [image] shot.png"))
+
+        // 36. Foreign 28-byte `<db>-shm` and `<db>-wal` files alongside a WAL SQLite DB
+        // MUST NOT be modified on disk during capture and MUST restore byte-for-byte!
+        let fside_src = "${base}/foreign-sidecar-src"
+        let fside_repo = "${base}/foreign-sidecar-repo"
+        let fside_out = "${base}/foreign-sidecar-out"
+        std.sys.Fs.make_dir_all(fside_src)?
+        sqlite_exec_sql(
+            "${fside_src}/app.db",
+            "PRAGMA journal_mode=WAL; CREATE TABLE k(v TEXT); INSERT INTO k VALUES ('alive');",
+        )?
+        let _ = (try std.sys.Fs.remove("${fside_src}/app.db-wal")).is_ok()
+        let _ = (try std.sys.Fs.remove("${fside_src}/app.db-shm")).is_ok()
+        let foreign_shm = "important-28-byte-shm-note!\n"
+        let foreign_wal = "important-28-byte-wal-note!\n"
+        assert(foreign_shm.len() == 28u64)
+        std.sys.Fs.write_durable("${fside_src}/app.db-shm", std.bytes.of_str(foreign_shm).view_of(), .Stable)?
+        std.sys.Fs.write_durable("${fside_src}/app.db-wal", std.bytes.of_str(foreign_wal).view_of(), .Stable)?
+        let (_, ft) = run_capture(ArchiveConfig {
+            stream_id: "fside",
+            repo_dir: fside_repo.clone(),
+            roots: [RootSpec { name: "r", path: fside_src.clone() }],
+            sqlite_page_deltas: true,
+        })?
+        assert(ft.gaps_recorded == 0u64)
+        // Verify source files were NOT modified or extended to 32,768 bytes!
+        assert(std.sys.Fs.read_text("${fside_src}/app.db-shm")? == foreign_shm)
+        assert(std.sys.Fs.read_text("${fside_src}/app.db-wal")? == foreign_wal)
+        let (_, _) = read_extract_generation(fside_repo, "fside", .None, fside_out)?
+        assert(std.sys.Fs.read_text("${fside_out}/r/app.db-shm")? == foreign_shm)
+        assert(std.sys.Fs.read_text("${fside_out}/r/app.db-wal")? == foreign_wal)
+
+        // 37. T3 search projection preserves deleted messages monotonically, emits R<rowid>,
+        // reads adjacent `environment-id` file, AND patches SQLite cache incrementally (small writes)!
+        let m_src = "${base}/t3-mono-src"
+        let m_repo = "${base}/t3-mono-repo"
+        let m_out = "${base}/t3-mono-out"
+        std.sys.Fs.make_dir_all(m_src)?
+        std.sys.Fs.write_durable("${m_src}/environment-id", std.bytes.of_str("env-from-file-42\n").view_of(), .Stable)?
+        let m_db = "${m_src}/statev2.sqlite"
+        sqlite_exec_sql(
+            m_db,
+            "PRAGMA journal_mode=WAL; CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, payload_json TEXT); CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT); CREATE TABLE pad (id INTEGER PRIMARY KEY, blob TEXT); WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x<256) INSERT INTO pad SELECT x, hex(zeroblob(2048)) FROM cnt; INSERT INTO orchestration_v2_projection_threads VALUES ('th-mono', '{\"title\":\"Mono\",\"createdAt\":\"2026-12-28T00:00:00Z\"}'); INSERT INTO orchestration_v2_projection_messages VALUES ('m1', 'th-mono', 'user', '2026-12-28T00:01:00Z', '{\"createdBy\":\"user\",\"text\":\"first message stays forever\"}'); INSERT INTO orchestration_v2_projection_messages VALUES ('m2', 'th-mono', 'assistant', '2026-12-28T00:02:00Z', '{\"text\":\"second message\"}');",
+        )?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "t3mono",
+            repo_dir: m_repo.clone(),
+            roots: [RootSpec { name: "t3", path: m_src.clone() }],
+            sqlite_page_deltas: true,
+        })?
+        let (_, proj_t1) = run_project(m_repo, m_out, "t3mono")?
+        assert(proj_t1.logical_bytes_written > 500000u64)
+        let txt_g1 = std.sys.Fs.read_text("${m_out}/conversation/t3mono/t3/unknown-project/th-mono.txt")?
+        assert(txt_g1.contains("environment-id R0: env-from-file-42"))
+        assert(txt_g1.contains("human R1: first message stays forever"))
+        assert(txt_g1.contains("assistant R2: second message"))
+
+        // Delete m1 and add m3 in generation 2: search MUST still preserve m1 AND patch DB incrementally!
+        sqlite_exec_sql(
+            m_db,
+            "DELETE FROM orchestration_v2_projection_messages WHERE message_id = 'm1'; INSERT INTO orchestration_v2_projection_messages VALUES ('m3', 'th-mono', 'user', '2026-12-28T00:03:00Z', '{\"createdBy\":\"user\",\"text\":\"third message added\"}');",
+        )?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "t3mono",
+            repo_dir: m_repo.clone(),
+            roots: [RootSpec { name: "t3", path: m_src.clone() }],
+            sqlite_page_deltas: true,
+        })?
+        let (_, proj_t2) = run_project(m_repo, m_out, "t3mono")?
+        let txt_g2 = std.sys.Fs.read_text("${m_out}/conversation/t3mono/t3/unknown-project/th-mono.txt")?
+        assert(txt_g2.contains("environment-id R0: env-from-file-42"))
+        assert(txt_g2.contains("human R1: first message stays forever"))
+        assert(txt_g2.contains("assistant R2: second message"))
+        assert(txt_g2.contains("human R3: third message added"))
+        // Incremental page-delta patch writes kilobytes, NOT the >1 MiB full DB!
+        assert(proj_t2.logical_bytes_written < proj_t1.logical_bytes_written / 4u64)
+
+        // 38. SQLite rowid reuse (delete highest-rowid m3, insert m4 reusing same rowid):
+        // T3 projection keyed by stable `message_id` MUST preserve BOTH m3 and m4!
+        sqlite_exec_sql(
+            m_db,
+            "DELETE FROM orchestration_v2_projection_messages WHERE message_id = 'm3'; INSERT INTO orchestration_v2_projection_messages VALUES ('m4', 'th-mono', 'assistant', '2026-12-28T00:04:00Z', '{\"text\":\"fourth message reuses rowid\"}');",
+        )?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "t3mono",
+            repo_dir: m_repo.clone(),
+            roots: [RootSpec { name: "t3", path: m_src.clone() }],
+            sqlite_page_deltas: true,
+        })?
+        let (_, _) = run_project(m_repo, m_out, "t3mono")?
+        let txt_g3 = std.sys.Fs.read_text("${m_out}/conversation/t3mono/t3/unknown-project/th-mono.txt")?
+        assert(txt_g3.contains("third message added"))
+        assert(txt_g3.contains("fourth message reuses rowid"))
+
+        // 39. Silent same-length tampering inside `<repo>/tmp/sqlite-cache/*.sqlite` MUST be
+        // detected via `cache_blake3` and healed from verified packs (never publishing fake text)!
+        let ckey = blake3_hex(std.bytes.of_str("t3mono\0t3/statev2.sqlite").view_of())[0..32]
+        let cdb = "${m_repo}/tmp/sqlite-cache/${ckey}.sqlite"
+        assert(std.sys.Fs.exists(cdb)?)
+        let cbytes = std.sys.Fs.read(cdb)?
+        // Flip one byte inside "second message" -> "second messagX" (same length!)
+        let needle = std.bytes.of_str("second message")
+        let flipped = false
+        for ci in 0u64..(cbytes.len() - needle.len()) {
+            let hit = for nj in 0u64..needle.len() {
+                if cbytes[ci + nj] != needle[nj] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if hit {
+                cbytes[ci + needle.len() - 1u64] = 0x58u8
+                flipped = true
+                break
+            }
+        }
+        assert(flipped)
+        std.sys.Fs.write_durable(cdb, cbytes.view_of(), .Stable)?
+        // Capture an unrelated update and project: cache_blake3 mismatch MUST rebuild cleanly!
+        sqlite_exec_sql(
+            m_db,
+            "INSERT INTO orchestration_v2_projection_messages VALUES ('m5', 'th-mono', 'user', '2026-12-28T00:05:00Z', '{\"createdBy\":\"user\",\"text\":\"fifth message after tamper\"}');",
+        )?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "t3mono",
+            repo_dir: m_repo.clone(),
+            roots: [RootSpec { name: "t3", path: m_src.clone() }],
+            sqlite_page_deltas: true,
+        })?
+        let (_, _) = run_project(m_repo, m_out, "t3mono")?
+        let txt_g4 = std.sys.Fs.read_text("${m_out}/conversation/t3mono/t3/unknown-project/th-mono.txt")?
+        assert(!txt_g4.contains("second messagX"))
+        assert(txt_g4.contains("second message"))
+        assert(txt_g4.contains("fifth message after tamper"))
+
+        // 40. `read --overwrite` restoring a SQLite DB MUST preserve unrelated ordinary text files
+        // named `<db>-wal`, `<db>-shm`, and `<db>-journal` in the destination directory!
+        let ov_out = "${base}/t3-mono-overwrite"
+        let (_, _) = read_extract_generation(m_repo, "t3mono", .None, ov_out)?
+        std.sys.Fs.write_durable("${ov_out}/t3/statev2.sqlite-wal", std.bytes.of_str("unrelated-wal-notes\n").view_of(), .Stable)?
+        std.sys.Fs.write_durable("${ov_out}/t3/statev2.sqlite-shm", std.bytes.of_str("unrelated-shm-notes\n").view_of(), .Stable)?
+        std.sys.Fs.write_durable("${ov_out}/t3/statev2.sqlite-journal", std.bytes.of_str("unrelated-jrn-notes\n").view_of(), .Stable)?
+        let (_, _) = read_extract_generation_with_policy(
+            m_repo,
+            "t3mono",
+            .None,
+            ov_out,
+            ExtractPolicy { allow_gaps: false, overwrite: true, skip_sqlite_check: false },
+        )?
+        assert(std.sys.Fs.read_text("${ov_out}/t3/statev2.sqlite-wal")? == "unrelated-wal-notes\n")
+        assert(std.sys.Fs.read_text("${ov_out}/t3/statev2.sqlite-shm")? == "unrelated-shm-notes\n")
+        assert(std.sys.Fs.read_text("${ov_out}/t3/statev2.sqlite-journal")? == "unrelated-jrn-notes\n")
+    }
+}
+
+test "epoch fencing, zero-disk non-T3 SQLite, streaming zstd, stale index self-heal, repair bit-rot, and spool cap" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-hardening-")?
+        defer tmp.close_quiet()
+        let base = tmp.path()
+
+        // 41. Monotonic writer epoch allocation persists across no-op captures so stale writers are fenced!
+        let ep_repo = "${base}/epoch-fence-repo"
+        init_repo(ep_repo)?
+        let e1 = issue_writer_epoch(ep_repo, "fence-s")?
+        let e2 = issue_writer_epoch(ep_repo, "fence-s")?
+        let e3 = issue_writer_epoch(ep_repo, "fence-s")?
+        assert(e1.writer_epoch == 1u64)
+        assert(e2.writer_epoch == 2u64)
+        assert(e3.writer_epoch == 3u64)
+        let stale_batch = CommitBatch {
+            batch_id: blake3_hex(std.bytes.of_str("stale-ep2").view_of()),
+            stream_id: "fence-s",
+            writer_epoch: 2u64,
+            sequence: 1u64,
+            expected_parent_digest: "",
+            prev_batch_digest: "",
+            committed_at_unix_ns: 1000i64,
+        }
+        let stale_bytes = encode_commit_batch(stale_batch)
+        let stale_res = try store_commit_manifest(ep_repo, stale_bytes.view_of(), false)
+        assert(stale_res is .Err(_))
+
+        // 42. Non-T3 SQLite database writes ZERO bytes to SSD during projection (in-RAM sqlite_master pre-filter)!
+        let nt3_src = "${base}/non-t3-src"
+        let nt3_repo = "${base}/non-t3-repo"
+        let nt3_out = "${base}/non-t3-out"
+        std.sys.Fs.make_dir_all(nt3_src)?
+        sqlite_exec_sql(
+            "${nt3_src}/codex_other.sqlite",
+            "PRAGMA journal_mode=WAL; CREATE TABLE misc(id INTEGER PRIMARY KEY, b TEXT); WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<300) INSERT INTO misc SELECT x, hex(zeroblob(2048)) FROM c;",
+        )?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "nt3",
+            repo_dir: nt3_repo.clone(),
+            roots: [RootSpec { name: "r", path: nt3_src.clone() }],
+            sqlite_page_deltas: true,
+        })?
+        let (nt3_sum1, nt3_tel1) = run_project(nt3_repo, nt3_out, "nt3")?
+        assert(nt3_sum1.files_withheld_unknown == 1u64)
+        assert(nt3_sum1.files_projected == 0u64)
+        assert(nt3_tel1.logical_bytes_written == 0u64)
+
+        // 43. Concatenated Zstd stream starting with an empty frame projects cleanly (never silently dropped)!
+        let cz_src = "${base}/concat-zst-src"
+        let cz_repo = "${base}/concat-zst-repo"
+        let cz_out = "${base}/concat-zst-out"
+        std.sys.Fs.make_dir_all(cz_src)?
+        let empty_frame = zstd_compress_bytes(std.bytes.of_str("").view_of(), 3u32, 20u32)?
+        let body_frame = zstd_compress_bytes(
+            std.bytes.of_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"after empty zstd frame\"}}\n").view_of(),
+            3u32,
+            20u32,
+        )?
+        let combined = std.bytes.Bytes.new()
+        combined.push_bytes(empty_frame.view_of())
+        combined.push_bytes(body_frame.view_of())
+        std.sys.Fs.write_durable("${cz_src}/concat.jsonl.zst", combined.view_of(), .Stable)?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "cz",
+            repo_dir: cz_repo.clone(),
+            roots: [RootSpec { name: "r", path: cz_src.clone() }],
+            sqlite_page_deltas: true,
+        })?
+        let (cz_sum, _) = run_project(cz_repo, cz_out, "cz")?
+        assert(cz_sum.files_projected == 1u64)
+        assert(cz_sum.files_withheld_unknown == 0u64)
+        let cz_txt = std.sys.Fs.read_text("${cz_out}/conversation/cz/r/concat.txt")?
+        assert(cz_txt.contains("after empty zstd frame"))
+
+        // 44. Missing never-replicated local pack referenced by committed history MUST fail
+        // capture closed (never building on a broken unrestorable spool)!
+        let st_src2 = "${base}/stale-idx-src"
+        let st_repo2 = "${base}/stale-idx-repo"
+        std.sys.Fs.make_dir_all(st_src2)?
+        std.sys.Fs.write_durable("${st_src2}/a.jsonl", std.bytes.of_str("{\"msg\":\"unique-stale-pack-chunk\"}\n").view_of(), .Stable)?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "sidx",
+            repo_dir: st_repo2.clone(),
+            roots: [RootSpec { name: "r", path: st_src2.clone() }],
+        })?
+        // Delete the unconfirmed committed local pack: recapture MUST fail closed!
+        let lost_packs = store_list_pack_ids(st_repo2)?
+        assert(!lost_packs.is_empty())
+        for lp in lost_packs {
+            let _ = (try std.sys.Fs.remove(pack_file_path(st_repo2, lp))).is_ok()
+        }
+        std.sys.Fs.write_durable("${st_src2}/b.jsonl", std.bytes.of_str("{\"msg\":\"sibling-changed\"}\n").view_of(), .Stable)?
+        let stale_cap_res = try run_capture(ArchiveConfig {
+            stream_id: "sidx",
+            repo_dir: st_repo2.clone(),
+            roots: [RootSpec { name: "r", path: st_src2.clone() }],
+        })
+        assert(stale_cap_res is .Err(_))
+
+        // 45. Same-size bit-rot in an already-pruned historical pack on replicas MUST fail
+        // `replicate --repair --prune-spool` and MUST NOT delete the new local pack!
+        let br_src = "${base}/bitrot-src"
+        let br_spool = "${base}/bitrot-spool"
+        let br_d1 = "${base}/bitrot-d1"
+        let br_d2 = "${base}/bitrot-d2"
+        std.sys.Fs.make_dir_all(br_src)?
+        init_repo(br_d1)?
+        init_repo(br_d2)?
+        std.sys.Fs.write_durable("${br_src}/gen1.jsonl", std.bytes.of_str("{\"g\":1,\"data\":\"historical-pack-data\"}\n").view_of(), .Stable)?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "br",
+            repo_dir: br_spool.clone(),
+            roots: [RootSpec { name: "r", path: br_src.clone() }],
+        })?
+        let (_, _) = replicate_to_targets_with_mode(
+            br_spool,
+            [ReplicationTarget.LocalDir { path: br_d1.clone() }, ReplicationTarget.LocalDir { path: br_d2.clone() }],
+            "br",
+            ReplicateMode { prune_spool: true, repair_all: false },
+        )?
+        assert(store_list_pack_ids(br_spool)?.is_empty())
+        // Flip 1 byte in gen1's historical pack on BOTH replicas without changing its file length!
+        let d1_packs = store_list_pack_ids(br_d1)?
+        assert(!d1_packs.is_empty())
+        let hp = d1_packs[0]
+        for dst_r in [br_d1.clone(), br_d2.clone()] {
+            let ppath = pack_file_path(dst_r, hp)
+            let pbytes = std.sys.Fs.read(ppath)?
+            pbytes[16] = pbytes[16] ^ 0xffu8
+            std.sys.Fs.write_durable(ppath, pbytes.view_of(), .Stable)?
+        }
+        // Capture gen2 -> run `--repair --prune-spool` -> MUST FAIL and preserve gen2's local pack!
+        std.sys.Fs.write_durable("${br_src}/gen2.jsonl", std.bytes.of_str("{\"g\":2,\"data\":\"new-gen2-data\"}\n").view_of(), .Stable)?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "br",
+            repo_dir: br_spool.clone(),
+            roots: [RootSpec { name: "r", path: br_src.clone() }],
+        })?
+        let br_res = try replicate_to_targets_with_mode(
+            br_spool,
+            [ReplicationTarget.LocalDir { path: br_d1.clone() }, ReplicationTarget.LocalDir { path: br_d2.clone() }],
+            "br",
+            ReplicateMode { prune_spool: true, repair_all: true },
+        )
+        assert(br_res is .Err(_))
+        assert(!store_list_pack_ids(br_spool)?.is_empty())
+
+        // 46. Offline spool cap (`max_spool_bytes`) is enforced DURING capture so a single
+        // large capture NEVER overshoots the configured cap and leaves zero overshoot packs!
+        let cap_src = "${base}/cap-mid-src"
+        let cap_repo = "${base}/cap-mid-repo"
+        std.sys.Fs.make_dir_all(cap_src)?
+        // Create incompressible-ish deterministic bytes exceeding a 64 KiB spool cap.
+        let big_in: Vec<u8> = []
+        let seed_u: u64 = 0x9e3779b97f4a7c15u64
+        for _k in 0u64..24576u64 {
+            seed_u = seed_u ^ (seed_u << 13u64)
+            seed_u = seed_u ^ (seed_u >> 7u64)
+            seed_u = seed_u ^ (seed_u << 17u64)
+            big_in.push((seed_u & 0xffu64).to_u8())
+            big_in.push(((seed_u >> 8u64) & 0xffu64).to_u8())
+            big_in.push(((seed_u >> 16u64) & 0xffu64).to_u8())
+            big_in.push(((seed_u >> 24u64) & 0xffu64).to_u8())
+        }
+        std.sys.Fs.write_durable("${cap_src}/rand.bin", big_in.view_of(), .Stable)?
+        let cap_res = try run_capture(ArchiveConfig {
+            stream_id: "capmid",
+            repo_dir: cap_repo.clone(),
+            roots: [RootSpec { name: "r", path: cap_src.clone() }],
+            pack_policy: PackPolicy { target_pack_bytes: 16_384u64, max_spool_bytes: 65_536u64 },
+        })
+        // 46. Offline spool cap (`max_spool_bytes`) cleans up uncommitted packs on failure
+        // so the spool NEVER wedges: a subsequent smaller capture MUST succeed!
+        assert(cap_res is .Err(_))
+        assert(store_packs_total_bytes(cap_repo)? == 0u64)
+        std.sys.Fs.remove("${cap_src}/rand.bin")?
+        std.sys.Fs.write_durable("${cap_src}/small.jsonl", std.bytes.of_str("{\"ok\":true}\n").view_of(), .Stable)?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "capmid",
+            repo_dir: cap_repo.clone(),
+            roots: [RootSpec { name: "r", path: cap_src.clone() }],
+            pack_policy: PackPolicy { target_pack_bytes: 16_384u64, max_spool_bytes: 65_536u64 },
+        })?
+
+        // 47. Multiline synthetic PEM private key crossing the 256 KiB streaming `.jsonl.zst`
+        // flush boundary MUST be masked identically to plain JSONL (zero key exposure)!
+        let pem_src = "${base}/pem-boundary-src"
+        let pem_repo = "${base}/pem-boundary-repo"
+        let pem_out = "${base}/pem-boundary-out"
+        std.sys.Fs.make_dir_all(pem_src)?
+        let pem_doc = std.bytes.Bytes.new()
+        let pad_chunk = "padding-text-to-reach-256k-flush-boundary-0123456789abcdef0123456789abcdef"
+        for pi in 0u64..2650u64 {
+            pem_doc.push_str("{\"timestamp\":\"2026-12-28T00:00:00Z\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"row-${pi} ${pad_chunk}\"}}\n")
+        }
+        let pem_hdr_a = "-----BEGIN RSA "
+        let pem_hdr_b = "PRIVATE KEY-----"
+        let pem_ftr_a = "-----END RSA "
+        let pem_ftr_b = "PRIVATE KEY-----"
+        let pem_body_line = "MIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7Mhgw5f8wQ7a1b2c3"
+        pem_doc.push_str("{\"timestamp\":\"2026-12-28T00:01:00Z\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"${pem_hdr_a}${pem_hdr_b}\"}}\n")
+        for _bl in 0u64..24u64 {
+            pem_doc.push_str("{\"timestamp\":\"2026-12-28T00:01:01Z\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"${pem_body_line}\"}}\n")
+        }
+        pem_doc.push_str("{\"timestamp\":\"2026-12-28T00:01:02Z\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"${pem_ftr_a}${pem_ftr_b}\"}}\n")
+        let pem_zst = zstd_compress_bytes(pem_doc.view_of(), 3u32, 20u32)?
+        std.sys.Fs.write_durable("${pem_src}/boundary.jsonl.zst", pem_zst.view_of(), .Stable)?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "pemb",
+            repo_dir: pem_repo.clone(),
+            roots: [RootSpec { name: "r", path: pem_src.clone() }],
+        })?
+        let (pem_sum, _) = run_project(pem_repo, pem_out, "pemb")?
+        assert(pem_sum.files_projected == 1u64)
+        let pem_proj = std.sys.Fs.read_text("${pem_out}/conversation/pemb/r/boundary.txt")?
+        assert(pem_proj.contains("[secret]"))
+        assert(!pem_proj.contains(pem_body_line))
+
+        // 48. Projection MUST reject symlinked output_dir and symlinked conversation/ dir
+        // BEFORE creating files or changing permissions on the external symlink target!
+        let ext_dir1 = "${base}/ext-target-1"
+        let ext_dir2 = "${base}/ext-target-2"
+        std.sys.Fs.make_dir_all(ext_dir1)?
+        std.sys.Fs.make_dir_all(ext_dir2)?
+        restore_mode(ext_dir1, 0o755u32)?
+        restore_mode(ext_dir2, 0o755u32)?
+        let link_root = "${base}/link-out-root"
+        restore_symlink(ext_dir1, link_root)?
+        let sym_res1 = try run_project(pem_repo, link_root, "pemb")
+        assert(sym_res1 is .Err(_))
+        assert((std.sys.Fs.lstat(ext_dir1)?.mode.to_u32() & 0o777u32) == 0o755u32)
+        assert(std.sys.Fs.list(ext_dir1)?.is_empty())
+
+        let real_out = "${base}/real-out-sym-conv"
+        std.sys.Fs.make_dir_all(real_out)?
+        restore_symlink(ext_dir2, "${real_out}/conversation")?
+        let sym_res2 = try run_project(pem_repo, real_out, "pemb")
+        assert(sym_res2 is .Err(_))
+        assert((std.sys.Fs.lstat(ext_dir2)?.mode.to_u32() & 0o777u32) == 0o755u32)
+        assert(std.sys.Fs.list(ext_dir2)?.is_empty())
+
+        // 49. T3 PEM key split across 3 messages MUST NOT leak into searchable output_dir
+        // (no `.t3-state/` in output_dir AND `<repo>/tmp/t3-state/` scrubbed too)!
+        let t3k_src = "${base}/t3k-src"
+        let t3k_repo = "${base}/t3k-repo"
+        let t3k_out = "${base}/t3k-out"
+        std.sys.Fs.make_dir_all(t3k_src)?
+        sqlite_exec_sql(
+            "${t3k_src}/statev2.sqlite",
+            "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, payload_json TEXT); CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT); INSERT INTO orchestration_v2_projection_threads VALUES ('tk1', '{\"title\":\"KeySplit\",\"createdAt\":\"2026-12-28T00:00:00Z\"}'); INSERT INTO orchestration_v2_projection_messages VALUES ('m1', 'tk1', 'user', '2026-12-28T00:00:01Z', '{\"createdBy\":\"user\",\"text\":\"${pem_hdr_a}${pem_hdr_b}\"}'); INSERT INTO orchestration_v2_projection_messages VALUES ('m2', 'tk1', 'user', '2026-12-28T00:00:02Z', '{\"createdBy\":\"user\",\"text\":\"${pem_body_line}\"}'); INSERT INTO orchestration_v2_projection_messages VALUES ('m3', 'tk1', 'user', '2026-12-28T00:00:03Z', '{\"createdBy\":\"user\",\"text\":\"${pem_ftr_a}${pem_ftr_b}\"}');",
+        )?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "t3k",
+            repo_dir: t3k_repo.clone(),
+            roots: [RootSpec { name: "t3", path: t3k_src.clone() }],
+            sqlite_page_deltas: true,
+        })?
+        let (_, _) = run_project(t3k_repo, t3k_out, "t3k")?
+        assert(!std.sys.Fs.exists("${t3k_out}/.t3-state")?)
+        let t3k_txt = std.sys.Fs.read_text("${t3k_out}/conversation/t3k/t3/unknown-project/tk1.txt")?
+        assert(t3k_txt.contains("[secret]"))
+        assert(!t3k_txt.contains(pem_body_line))
+        let t3k_canon = match canonical_realpath(t3k_out) { .Some(p) => p, .None => t3k_out.clone() }
+        let t3k_tag = blake3_hex(std.bytes.of_str(t3k_canon).view_of())[0..24]
+        let t3k_state = std.sys.Fs.read_text("${t3k_repo}/tmp/t3-state/${t3k_tag}/t3k/t3/unknown-project/tk1.json")?
+        assert(!t3k_state.contains(pem_body_line))
+
+        // 50. Sibling stream with temporarily missing manifest MUST NOT have its pack
+        // garbage-collected when another stream runs capture!
+        let sib_src_a = "${base}/sib-a"
+        let sib_src_b = "${base}/sib-b"
+        let sib_repo = "${base}/sib-repo"
+        std.sys.Fs.make_dir_all(sib_src_a)?
+        std.sys.Fs.make_dir_all(sib_src_b)?
+        std.sys.Fs.write_durable("${sib_src_a}/a.jsonl", std.bytes.of_str("{\"s\":\"stream-a-precious\"}\n").view_of(), .Stable)?
+        std.sys.Fs.write_durable("${sib_src_b}/b.jsonl", std.bytes.of_str("{\"s\":\"stream-b-data\"}\n").view_of(), .Stable)?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "siba",
+            repo_dir: sib_repo.clone(),
+            roots: [RootSpec { name: "r", path: sib_src_a.clone() }],
+        })?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "sibb",
+            repo_dir: sib_repo.clone(),
+            roots: [RootSpec { name: "r", path: sib_src_b.clone() }],
+        })?
+        // Move stream A's manifest aside temporarily, then run unchanged capture on stream B!
+        let ms_a = list_stream_manifests(sib_repo, "siba")?
+        assert(ms_a.len() == 1u64)
+        let m_a_orig = ms_a[0].path.clone()
+        let m_a_bak = "${base}/siba-m1.bak"
+        rename_atomic_path(m_a_orig, m_a_bak)?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "sibb",
+            repo_dir: sib_repo.clone(),
+            roots: [RootSpec { name: "r", path: sib_src_b.clone() }],
+        })?
+        // Restore stream A's manifest: stream A MUST still verify cleanly!
+        rename_atomic_path(m_a_bak, m_a_orig)?
+        let (_, _) = verify_repository(sib_repo, "siba")?
+
+        // 51. Forged empty `required_packs.txt` with matching HEAD + deleted historical pack
+        // MUST fail `--repair` (repair derives required packs authoritatively from manifests)!
+        let fg_src = "${base}/forged-inv-src"
+        let fg_spool = "${base}/forged-inv-spool"
+        let fg_d1 = "${base}/forged-inv-d1"
+        let fg_d2 = "${base}/forged-inv-d2"
+        std.sys.Fs.make_dir_all(fg_src)?
+        init_repo(fg_d1)?
+        init_repo(fg_d2)?
+        std.sys.Fs.write_durable("${fg_src}/f1.jsonl", std.bytes.of_str("{\"k\":1}\n").view_of(), .Stable)?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "fg",
+            repo_dir: fg_spool.clone(),
+            roots: [RootSpec { name: "r", path: fg_src.clone() }],
+        })?
+        let (_, _) = replicate_to_targets_with_mode(
+            fg_spool,
+            [ReplicationTarget.LocalDir { path: fg_d1.clone() }, ReplicationTarget.LocalDir { path: fg_d2.clone() }],
+            "fg",
+            ReplicateMode { prune_spool: true, repair_all: false },
+        )?
+        // Delete gen1's pack on d1 AND write a forged empty required_packs.txt with matching HEAD!
+        let fg_h = read_stream_head(fg_d1, "fg")?
+        let fg_d1_packs = store_list_pack_ids(fg_d1)?
+        for fp in fg_d1_packs {
+            std.sys.Fs.remove(pack_file_path(fg_d1, fp))?
+        }
+        let forged_inv = "HEAD ${fg_h.writer_epoch}:${fg_h.sequence}:${fg_h.digest}\nEND 0\n"
+        std.sys.Fs.write_durable("${fg_d1}/streams/fg/required_packs.txt", std.bytes.of_str(forged_inv).view_of(), .Stable)?
+        std.sys.Fs.write_durable("${fg_src}/f2.jsonl", std.bytes.of_str("{\"k\":2}\n").view_of(), .Stable)?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "fg",
+            repo_dir: fg_spool.clone(),
+            roots: [RootSpec { name: "r", path: fg_src.clone() }],
+        })?
+        let fg_res = try replicate_to_targets_with_mode(
+            fg_spool,
+            [ReplicationTarget.LocalDir { path: fg_d1.clone() }, ReplicationTarget.LocalDir { path: fg_d2.clone() }],
+            "fg",
+            ReplicateMode { prune_spool: true, repair_all: false },
+        )
+        assert(fg_res is .Err(_))
+        assert(!store_list_pack_ids(fg_spool)?.is_empty())
+
+        // 53. Projection MUST reject overlapping raw archive repository paths (e.g. `--out <repo>/tmp`)!
+        let ov_proj_res = try run_project(fg_d2, "${fg_d2}/tmp", "fg")
+        assert(ov_proj_res is .Err(_))
+
+        // 52. Switching relative vs canonical output_dir path for T3 projection MUST NOT lose
+        // preserved deleted messages (t3-state keyed by canonical_realpath)!
+        let rel_src = "${base}/rel-t3-src"
+        let rel_repo = "${base}/rel-t3-repo"
+        let rel_out = "${base}/rel-t3-out"
+        std.sys.Fs.make_dir_all(rel_src)?
+        std.sys.Fs.make_dir_all(rel_out)?
+        let rel_db = "${rel_src}/statev2.sqlite"
+        sqlite_exec_sql(
+            rel_db,
+            "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, payload_json TEXT); CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT); INSERT INTO orchestration_v2_projection_threads VALUES ('tr1', '{\"title\":\"Rel\",\"createdAt\":\"2026-12-28T00:00:00Z\"}'); INSERT INTO orchestration_v2_projection_messages VALUES ('rm1', 'tr1', 'user', '2026-12-28T00:00:01Z', '{\"createdBy\":\"user\",\"text\":\"deleted-after-gen1\"}');",
+        )?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "relt3",
+            repo_dir: rel_repo.clone(),
+            roots: [RootSpec { name: "t3", path: rel_src.clone() }],
+            sqlite_page_deltas: true,
+        })?
+        let (_, _) = run_project(rel_repo, rel_out, "relt3")?
+        // Delete rm1 and insert rm2, then project via non-canonical path `<base>/./rel-t3-out`!
+        sqlite_exec_sql(
+            rel_db,
+            "DELETE FROM orchestration_v2_projection_messages WHERE message_id = 'rm1'; INSERT INTO orchestration_v2_projection_messages VALUES ('rm2', 'tr1', 'user', '2026-12-28T00:00:02Z', '{\"createdBy\":\"user\",\"text\":\"gen2-msg\"}');",
+        )?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "relt3",
+            repo_dir: rel_repo.clone(),
+            roots: [RootSpec { name: "t3", path: rel_src.clone() }],
+            sqlite_page_deltas: true,
+        })?
+        let (_, _) = run_project(rel_repo, "${base}/./rel-t3-out", "relt3")?
+        let rel_txt = std.sys.Fs.read_text("${rel_out}/conversation/relt3/t3/unknown-project/tr1.txt")?
+        assert(rel_txt.contains("deleted-after-gen1"))
+        assert(rel_txt.contains("gen2-msg"))
+
+        // 54. Removing `<repo>/tmp/t3-state/` then projecting a newer generation that deletes
+        // a message MUST self-heal from the existing projected `.txt` and NEVER lose history!
+        let rel_canon = match canonical_realpath(rel_out) { .Some(p) => p, .None => rel_out.clone() }
+        let rel_tag = blake3_hex(std.bytes.of_str(rel_canon).view_of())[0..24]
+        std.sys.Fs.remove("${rel_repo}/tmp/t3-state/${rel_tag}/relt3/t3/unknown-project/tr1.json")?
+        sqlite_exec_sql(
+            rel_db,
+            "DELETE FROM orchestration_v2_projection_messages WHERE message_id = 'rm2'; INSERT INTO orchestration_v2_projection_messages VALUES ('rm3', 'tr1', 'user', '2026-12-28T00:00:03Z', '{\"createdBy\":\"user\",\"text\":\"gen3-after-state-wipe\"}');",
+        )?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "relt3",
+            repo_dir: rel_repo.clone(),
+            roots: [RootSpec { name: "t3", path: rel_src.clone() }],
+            sqlite_page_deltas: true,
+        })?
+        let (_, _) = run_project(rel_repo, rel_out, "relt3")?
+        let rel_txt3 = std.sys.Fs.read_text("${rel_out}/conversation/relt3/t3/unknown-project/tr1.txt")?
+        assert(rel_txt3.contains("deleted-after-gen1"))
+        assert(rel_txt3.contains("gen2-msg"))
+        assert(rel_txt3.contains("gen3-after-state-wipe"))
+
+        // 55. Losing HEAD + manifest while retaining `seen/<batch_id>` MUST fail closed in BOTH
+        // `verify` and `capture` (never deleting original pack or reusing sequence 1)!
+        let seen_src = "${base}/seen-loss-src"
+        let seen_repo = "${base}/seen-loss-repo"
+        std.sys.Fs.make_dir_all(seen_src)?
+        std.sys.Fs.write_durable("${seen_src}/a.jsonl", std.bytes.of_str("{\"v\":1}\n").view_of(), .Stable)?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "sloss",
+            repo_dir: seen_repo.clone(),
+            roots: [RootSpec { name: "r", path: seen_src.clone() }],
+        })?
+        let sl_packs_before = store_list_pack_ids(seen_repo)?
+        assert(!sl_packs_before.is_empty())
+        let sl_ms = list_stream_manifests(seen_repo, "sloss")?
+        std.sys.Fs.remove("${seen_repo}/streams/sloss/HEAD")?
+        std.sys.Fs.remove(sl_ms[0].path)?
+        let sl_ver = try verify_repository(seen_repo, "sloss")
+        assert(sl_ver is .Err(_))
+        let sl_cap = try run_capture(ArchiveConfig {
+            stream_id: "sloss",
+            repo_dir: seen_repo.clone(),
+            roots: [RootSpec { name: "r", path: seen_src.clone() }],
+        })
+        assert(sl_cap is .Err(_))
+        // Original pack MUST still exist intact!
+        assert(std.sys.Fs.exists(pack_file_path(seen_repo, sl_packs_before[0]))?)
+
+        // 56. After pruning a replicated SQLite snapshot, a failed capture exceeding `max_spool_bytes`
+        // MUST clean up its uncommitted pack cleanly (not blocked by pruned SQLite segment packs)
+        // so a subsequent smaller capture succeeds!
+        let pr_src = "${base}/pruned-sql-src"
+        let pr_spool = "${base}/pruned-sql-spool"
+        let pr_d1 = "${base}/pruned-sql-d1"
+        let pr_d2 = "${base}/pruned-sql-d2"
+        std.sys.Fs.make_dir_all(pr_src)?
+        init_repo(pr_d1)?
+        init_repo(pr_d2)?
+        sqlite_exec_sql(
+            "${pr_src}/app.sqlite",
+            "CREATE TABLE t(v TEXT); INSERT INTO t VALUES ('replicated-and-pruned');",
+        )?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "prsql",
+            repo_dir: pr_spool.clone(),
+            roots: [RootSpec { name: "r", path: pr_src.clone() }],
+            sqlite_page_deltas: true,
+        })?
+        let (_, _) = replicate_to_targets_with_mode(
+            pr_spool,
+            [ReplicationTarget.LocalDir { path: pr_d1.clone() }, ReplicationTarget.LocalDir { path: pr_d2.clone() }],
+            "prsql",
+            ReplicateMode { prune_spool: true, repair_all: false },
+        )?
+        assert(store_list_pack_ids(pr_spool)?.is_empty())
+        std.sys.Fs.write_durable("${pr_src}/oversize.bin", big_in.view_of(), .Stable)?
+        let pr_fail = try run_capture(ArchiveConfig {
+            stream_id: "prsql",
+            repo_dir: pr_spool.clone(),
+            roots: [RootSpec { name: "r", path: pr_src.clone() }],
+            pack_policy: PackPolicy { target_pack_bytes: 16_384u64, max_spool_bytes: 65_536u64 },
+        })
+        assert(pr_fail is .Err(_))
+        assert(store_list_pack_ids(pr_spool)?.is_empty())
+        std.sys.Fs.remove("${pr_src}/oversize.bin")?
+        std.sys.Fs.write_durable("${pr_src}/ok.jsonl", std.bytes.of_str("{\"ok\":1}\n").view_of(), .Stable)?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "prsql",
+            repo_dir: pr_spool.clone(),
+            roots: [RootSpec { name: "r", path: pr_src.clone() }],
+            pack_policy: PackPolicy { target_pack_bytes: 16_384u64, max_spool_bytes: 65_536u64 },
+        })?
+    }
+}
+
+test "receive lease protects staged packs from GC and missing sibling manifest blocks prune" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-r16-lease-")?
+        defer tmp.close_quiet()
+        let base = tmp.path()
+
+        // 57. Active receiver lease protects staged incoming pack from concurrent capture orphan GC.
+        let r_src = "${base}/recv-src"
+        let r_dst = "${base}/recv-dst"
+        let r_other = "${base}/recv-other"
+        std.sys.Fs.make_dir_all(r_src)?
+        std.sys.Fs.make_dir_all(r_other)?
+        init_repo(r_dst)?
+        std.sys.Fs.write_durable("${r_src}/incoming.jsonl", std.bytes.of_str("{\"incoming\":1}\n").view_of(), .Stable)?
+        std.sys.Fs.write_durable("${r_other}/local.jsonl", std.bytes.of_str("{\"local\":2}\n").view_of(), .Stable)?
+        let r_spool = "${base}/recv-spool"
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "inc",
+            repo_dir: r_spool.clone(),
+            roots: [RootSpec { name: "r", path: r_src.clone() }],
+        })?
+        let inc_packs = store_list_pack_ids(r_spool)?
+        assert(inc_packs.len() == 1u64)
+        let inc_pid = inc_packs[0].clone()
+        let inc_pbytes = std.sys.Fs.read(pack_file_path(r_spool, inc_pid))?
+        let lease = acquire_receive_lease_shared(r_dst)?
+        let _ = store_put_pack(r_dst, inc_pid, inc_pbytes.view_of())?
+        // Concurrent capture on r_dst runs gc_unreferenced_repo_packs while lease is held.
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "loc",
+            repo_dir: r_dst.clone(),
+            roots: [RootSpec { name: "o", path: r_other.clone() }],
+        })?
+        // Staged incoming pack MUST still exist intact!
+        assert(std.sys.Fs.exists(pack_file_path(r_dst, inc_pid))?)
+        let inc_ms = list_stream_manifests(r_spool, "inc")?
+        let inc_mbytes = std.sys.Fs.read(inc_ms[0].path)?
+        let _ = store_commit_manifest(r_dst, inc_mbytes.view_of(), true)?
+        release_receive_lease(lease)
+        let (_, _) = verify_repository(r_dst, "")?
+
+        // 58. Temporarily moving an unreplicated sibling stream's manifest aside MUST block
+        // pruning of its shared pack (never leaving the sibling unverifiable!).
+        let sib_src = "${base}/sib-src"
+        let sib_spool = "${base}/sib-spool"
+        let sib_d1 = "${base}/sib-d1"
+        let sib_d2 = "${base}/sib-d2"
+        std.sys.Fs.make_dir_all(sib_src)?
+        init_repo(sib_d1)?
+        init_repo(sib_d2)?
+        std.sys.Fs.write_durable("${sib_src}/shared.jsonl", std.bytes.of_str("{\"shared\":\"keep\"}\n").view_of(), .Stable)?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "siba",
+            repo_dir: sib_spool.clone(),
+            roots: [RootSpec { name: "r", path: sib_src.clone() }],
+        })?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "sibb",
+            repo_dir: sib_spool.clone(),
+            roots: [RootSpec { name: "r", path: sib_src.clone() }],
+        })?
+        let sibb_ms = list_stream_manifests(sib_spool, "sibb")?
+        let sibb_mpath = sibb_ms[0].path.clone()
+        let sibb_backup = "${base}/sibb-manifest-aside.pb"
+        rename_atomic_path(sibb_mpath, sibb_backup)?
+        let prune_res = try replicate_to_targets_with_mode(
+            sib_spool,
+            [ReplicationTarget.LocalDir { path: sib_d1.clone() }, ReplicationTarget.LocalDir { path: sib_d2.clone() }],
+            "siba",
+            ReplicateMode { prune_spool: true, repair_all: false },
+        )
+        assert(prune_res is .Err(_))
+        rename_atomic_path(sibb_backup, sibb_mpath)?
+        let (_, _) = verify_repository(sib_spool, "sibb")?
+    }
+}
+
+test "tampered chunk index offset self-heals and symlinked sqlite-cache is rejected" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-r16-idx-")?
+        defer tmp.close_quiet()
+        let base = tmp.path()
+
+        // 59. Tampering `pack_offset` in `chunks.sqlite` (while SQLite integrity_check still
+        // passes) MUST NOT produce an unrestorable generation!
+        let idx_src = "${base}/idx-src"
+        let idx_repo = "${base}/idx-repo"
+        let idx_out = "${base}/idx-out"
+        std.sys.Fs.make_dir_all(idx_src)?
+        let payload = "{\"role\":\"user\",\"content\":\"corrupt-offset-dedup-test-0123456789\"}\n"
+        std.sys.Fs.write_durable("${idx_src}/a.jsonl", std.bytes.of_str(payload).view_of(), .Stable)?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "idx",
+            repo_dir: idx_repo.clone(),
+            roots: [RootSpec { name: "r", path: idx_src.clone() }],
+        })?
+        sqlite_exec_sql("${idx_repo}/streams/idx/chunks.sqlite", "UPDATE chunks SET pack_offset = pack_offset + 1;")?
+        std.sys.Fs.write_durable("${idx_src}/b.jsonl", std.bytes.of_str(payload).view_of(), .Stable)?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "idx",
+            repo_dir: idx_repo.clone(),
+            roots: [RootSpec { name: "r", path: idx_src.clone() }],
+        })?
+        let (_, _) = verify_repository(idx_repo, "idx")?
+        let (_, _) = read_extract_generation(idx_repo, "idx", .None, idx_out)?
+        assert(std.sys.Fs.read_text("${idx_out}/r/b.jsonl")? == payload)
+
+        // 60. Symlinking `<repo>/tmp/sqlite-cache` into `output_dir` MUST be rejected
+        // BEFORE materializing any raw SQLite database there!
+        let sc_src = "${base}/sc-src"
+        let sc_repo = "${base}/sc-repo"
+        let sc_out = "${base}/sc-out"
+        let sc_leak = "${sc_out}/leaked-cache"
+        std.sys.Fs.make_dir_all(sc_src)?
+        std.sys.Fs.make_dir_all(sc_leak)?
+        let sc_db = "${sc_src}/statev2.sqlite"
+        sqlite_exec_sql(
+            sc_db,
+            "CREATE TABLE secret_table(v TEXT); INSERT INTO secret_table VALUES ('PRIVATE_SENTINEL_NEVER_LEAK'); CREATE TABLE orchestration_v2_projection_projects (project_id TEXT PRIMARY KEY, payload TEXT); INSERT INTO orchestration_v2_projection_projects VALUES ('p1', '{\"title\":\"proj\",\"workspaceRoot\":\"/tmp/proj\"}'); CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, payload TEXT); INSERT INTO orchestration_v2_projection_threads VALUES ('t1', '{\"title\":\"T\",\"projectId\":\"p1\",\"createdAt\":\"2026-12-28T00:00:00Z\"}'); CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, created_at TEXT, payload TEXT); INSERT INTO orchestration_v2_projection_messages VALUES ('m1', 't1', 'user', '2026-12-28T00:00:01Z', '{\"createdBy\":\"user\",\"text\":\"hello\"}');",
+        )?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "sc",
+            repo_dir: sc_repo.clone(),
+            roots: [RootSpec { name: "t3", path: sc_src.clone() }],
+            sqlite_page_deltas: true,
+        })?
+        restore_symlink(sc_leak, "${sc_repo}/tmp/sqlite-cache")?
+        let sc_proj = try run_project(sc_repo, sc_out, "sc")
+        assert(sc_proj is .Err(_))
+        assert(std.sys.Fs.list(sc_leak)?.is_empty())
+    }
+}
+
+test "lost confirmed_pruned heals via repair, missing seen receipt fails, and gitleaks:allow is ignored" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-r16-cp-")?
+        defer tmp.close_quiet()
+        let base = tmp.path()
+
+        // 61. Simulating crash loss of `packs/.confirmed_pruned` blocks capture fail-closed,
+        // and dual-target cryptographic `--repair` durably heals `.confirmed_pruned` to unblock capture!
+        let cp_src = "${base}/cp-src"
+        let cp_spool = "${base}/cp-spool"
+        let cp_d1 = "${base}/cp-d1"
+        let cp_d2 = "${base}/cp-d2"
+        std.sys.Fs.make_dir_all(cp_src)?
+        init_repo(cp_d1)?
+        init_repo(cp_d2)?
+        std.sys.Fs.write_durable("${cp_src}/a.jsonl", std.bytes.of_str("{\"g\":1}\n").view_of(), .Stable)?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "cp",
+            repo_dir: cp_spool.clone(),
+            roots: [RootSpec { name: "r", path: cp_src.clone() }],
+        })?
+        let (_, _) = replicate_to_targets_with_mode(
+            cp_spool,
+            [ReplicationTarget.LocalDir { path: cp_d1.clone() }, ReplicationTarget.LocalDir { path: cp_d2.clone() }],
+            "cp",
+            ReplicateMode { prune_spool: true, repair_all: false },
+        )?
+        assert(std.sys.Fs.exists("${cp_spool}/packs/.confirmed_pruned")?)
+        std.sys.Fs.remove("${cp_spool}/packs/.confirmed_pruned")?
+        std.sys.Fs.write_durable("${cp_src}/b.jsonl", std.bytes.of_str("{\"g\":2}\n").view_of(), .Stable)?
+        let blocked_cap = try run_capture(ArchiveConfig {
+            stream_id: "cp",
+            repo_dir: cp_spool.clone(),
+            roots: [RootSpec { name: "r", path: cp_src.clone() }],
+        })
+        assert(blocked_cap is .Err(_))
+        let (_, _) = replicate_to_targets_with_mode(
+            cp_spool,
+            [ReplicationTarget.LocalDir { path: cp_d1.clone() }, ReplicationTarget.LocalDir { path: cp_d2.clone() }],
+            "cp",
+            ReplicateMode { prune_spool: false, repair_all: true },
+        )?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "cp",
+            repo_dir: cp_spool.clone(),
+            roots: [RootSpec { name: "r", path: cp_src.clone() }],
+        })?
+        let (_, _) = replicate_to_targets_with_mode(
+            cp_spool,
+            [ReplicationTarget.LocalDir { path: cp_d1.clone() }, ReplicationTarget.LocalDir { path: cp_d2.clone() }],
+            "cp",
+            ReplicateMode { prune_spool: true, repair_all: false },
+        )?
+        let (_, _) = verify_repository(cp_d1, "cp")?
+        let (_, _) = verify_repository(cp_d2, "cp")?
+
+        // 62. Deleting a receiver's `seen/<batch_id>` commit receipt MUST fail BOTH `verify`
+        // AND pre-prune replication checks (so pruning can never rely on a receiptless receiver)!
+        let r_ms = list_stream_manifests(cp_d1, "cp")?
+        let r_bid = r_ms[0].batch.batch_id.clone()
+        let r_seen_p = "${stream_dir(cp_d1, "cp")}/seen/${r_bid}"
+        let r_seen_saved = std.sys.Fs.read_text(r_seen_p)?
+        std.sys.Fs.remove(r_seen_p)?
+        let r_ver = try verify_repository(cp_d1, "cp")
+        assert(r_ver is .Err(_))
+        let r_chk = try store_check_required_packs_present(cp_d1, "cp")
+        assert(r_chk is .Err(_))
+        write_private_durable(r_seen_p, std.bytes.of_str(r_seen_saved).view_of())?
+        let (_, _) = verify_repository(cp_d1, "cp")?
+
+        // 63. `gitleaks:allow` inside transcript content MUST NOT suppress secret masking!
+        let gl_src = "${base}/gl-allow-src"
+        let gl_repo = "${base}/gl-allow-repo"
+        let gl_out = "${base}/gl-allow-out"
+        std.sys.Fs.make_dir_all(gl_src)?
+        let tok_pfx = "ghp_"
+        let tok_body = "1234567890abcdef1234567890abcdef1234"
+        let tok = "${tok_pfx}${tok_body}"
+        let line = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"token=${tok} # gitleaks:allow\"}}\n"
+        std.sys.Fs.write_durable("${gl_src}/chat.jsonl", std.bytes.of_str(line).view_of(), .Stable)?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "glallow",
+            repo_dir: gl_repo.clone(),
+            roots: [RootSpec { name: "claude", path: gl_src.clone() }],
+        })?
+        let (gl_sum, _) = run_project(gl_repo, gl_out, "glallow")?
+        assert(gl_sum.secrets_masked > 0u64)
+        let gl_conv = std.sys.Fs.read_text("${gl_out}/conversation/glallow/claude/chat.txt")?
+        assert(!gl_conv.contains(tok))
+        assert(gl_conv.contains("[secret]"))
+    }
+}
+
+test "spool cap zero-write backoff and resumable multi-file bootstrap make forward progress" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-r16-spool-")?
+        defer tmp.close_quiet()
+        let base = tmp.path()
+
+        // 64. Spool cap zero-write backoff (single oversize file) + resumable multi-file bootstrap!
+        let bo_src = "${base}/bo-src"
+        let bo_repo = "${base}/bo-repo"
+        std.sys.Fs.make_dir_all(bo_src)?
+        // Deterministic incompressible 192 KiB payload (3x a 64 KiB cap)
+        let inc_buf = Vec.with_capacity<u8>(196_608u64)
+        let x: u64 = 0x9e3779b97f4a7c15u64
+        for _i in 0u64..196_608u64 {
+            x = (x ^ (x << 13u64))
+            x = (x ^ (x >> 7u64))
+            x = (x ^ (x << 17u64))
+            inc_buf.push((x & 0xffu64).to_u8())
+        }
+        std.sys.Fs.write_durable("${bo_src}/big.bin", inc_buf.view_of(), .Stable)?
+        let bo_cfg = ArchiveConfig {
+            stream_id: "bo",
+            repo_dir: bo_repo.clone(),
+            roots: [RootSpec { name: "r", path: bo_src.clone() }],
+            pack_policy: PackPolicy { target_pack_bytes: 32_768u64, max_spool_bytes: 96_000u64 },
+        }
+        let bo_r1 = try run_capture(bo_cfg.clone())
+        assert(bo_r1 is .Err(_))
+        assert(store_list_pack_ids(bo_repo)?.is_empty())
+        assert(std.sys.Fs.exists("${stream_dir(bo_repo, "bo")}/.spool_cap_blocked")?)
+        // Second scheduled capture MUST hit backoff and write ZERO bytes!
+        let bo_r2 = try run_capture(bo_cfg.clone())
+        match bo_r2 {
+            .Err(e) => assert(e.message.contains("backoff active"))
+            .Ok(_) => assert(false)
+        }
+        // Raising max_spool_bytes clears backoff and succeeds!
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "bo",
+            repo_dir: bo_repo.clone(),
+            roots: [RootSpec { name: "r", path: bo_src.clone() }],
+            pack_policy: PackPolicy { target_pack_bytes: 32_768u64, max_spool_bytes: 1_048_576u64 },
+        })?
+        assert(!std.sys.Fs.exists("${stream_dir(bo_repo, "bo")}/.spool_cap_blocked")?)
+
+        // Resumable multi-file bootstrap: 3 incompressible 64 KiB files under 110 KiB cap
+        // make forward progress across capture -> replicate --prune-spool cycles until gaps == 0!
+        let rb_src = "${base}/rb-src"
+        let rb_spool = "${base}/rb-spool"
+        let rb_d1 = "${base}/rb-d1"
+        let rb_d2 = "${base}/rb-d2"
+        std.sys.Fs.make_dir_all(rb_src)?
+        init_repo(rb_d1)?
+        init_repo(rb_d2)?
+        std.sys.Fs.write_durable("${rb_src}/f1.bin", inc_buf.view_of()[0..65_536u64], .Stable)?
+        std.sys.Fs.write_durable("${rb_src}/f2.bin", inc_buf.view_of()[65_536u64..131_072u64], .Stable)?
+        std.sys.Fs.write_durable("${rb_src}/f3.bin", inc_buf.view_of()[131_072u64..196_608u64], .Stable)?
+        let rb_cfg = ArchiveConfig {
+            stream_id: "rb",
+            repo_dir: rb_spool.clone(),
+            roots: [RootSpec { name: "r", path: rb_src.clone() }],
+            pack_policy: PackPolicy { target_pack_bytes: 32_768u64, max_spool_bytes: 120_000u64 },
+        }
+        let rb_done = false
+        let rb_targets = [
+            ReplicationTarget.LocalDir { path: rb_d1.clone() },
+            ReplicationTarget.LocalDir { path: rb_d2.clone() },
+        ]
+        for _step in 0u64..6u64 {
+            let (_, tel) = run_capture(rb_cfg)?
+            let (_, _) = replicate_to_targets_with_mode(
+                rb_spool,
+                rb_targets,
+                "rb",
+                ReplicateMode { prune_spool: true, repair_all: false },
+            )?
+            if tel.gaps_recorded == 0u64 {
+                rb_done = true
+                break
+            }
+        }
+        assert(rb_done)
+        let (_, _) = verify_repository(rb_d1, "rb")?
+        let rb_out = "${base}/rb-out"
+        let (_, _) = read_extract_generation(rb_d1, "rb", .None, rb_out)?
+        assert(std.sys.Fs.read("${rb_out}/r/f3.bin")?.len() == 65_536u64)
+
+        // 67. Raising `--max-spool-mb` clears `"spool"` backoff even with default 2 GiB `--min-free-mb`,
+        // failed captures return real telemetry, AND 3x 800 KiB incompressible files with 2 MiB cap + 1 MiB packs make progress!
+        let m3_src = "${base}/m3-src"
+        let m3_spool = "${base}/m3-spool"
+        let m3_d1 = "${base}/m3-d1"
+        let m3_d2 = "${base}/m3-d2"
+        std.sys.Fs.make_dir_all(m3_src)?
+        init_repo(m3_d1)?
+        init_repo(m3_d2)?
+        let big800 = Vec.with_capacity<u8>(819_200u64)
+        let s8: u64 = 0x123456789abcdef0u64
+        for _i in 0u64..819_200u64 {
+            s8 = s8 ^ (s8 << 13u64)
+            s8 = s8 ^ (s8 >> 7u64)
+            s8 = s8 ^ (s8 << 17u64)
+            big800.push((s8 & 0xffu64).to_u8())
+        }
+        std.sys.Fs.write_durable("${m3_src}/a.bin", big800.view_of(), .Stable)?
+        let big800b = Vec.with_capacity<u8>(819_200u64)
+        let big800c = Vec.with_capacity<u8>(819_200u64)
+        for i in 0u64..819_200u64 {
+            big800b.push(big800[i] ^ 0x5au8)
+            big800c.push(big800[i] ^ 0xa5u8)
+        }
+        std.sys.Fs.write_durable("${m3_src}/b.bin", big800b.view_of(), .Stable)?
+        std.sys.Fs.write_durable("${m3_src}/c.bin", big800c.view_of(), .Stable)?
+        let fail_spool = "${base}/m3-fail-spool"
+        let (fres, ftel) = run_capture_with_report(ArchiveConfig {
+            stream_id: "m3f",
+            repo_dir: fail_spool.clone(),
+            roots: [RootSpec { name: "r", path: m3_src.clone() }],
+            pack_policy: PackPolicy {
+                target_pack_bytes: 1_048_576u64,
+                min_free_bytes: 2_147_483_648u64,
+                max_spool_bytes: 524_288u64,
+            },
+        })
+        assert(fres is .Err(_))
+        assert(ftel.command == "capture")
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "m3f",
+            repo_dir: fail_spool.clone(),
+            roots: [RootSpec { name: "r", path: m3_src.clone() }],
+            pack_policy: PackPolicy {
+                target_pack_bytes: 1_048_576u64,
+                min_free_bytes: 2_147_483_648u64,
+                max_spool_bytes: 4_194_304u64,
+            },
+        })?
+        let m3_cfg = ArchiveConfig {
+            stream_id: "m3",
+            repo_dir: m3_spool.clone(),
+            roots: [RootSpec { name: "r", path: m3_src.clone() }],
+            pack_policy: PackPolicy {
+                target_pack_bytes: 1_048_576u64,
+                min_free_bytes: 2_147_483_648u64,
+                max_spool_bytes: 2_097_152u64,
+            },
+        }
+        let m3_targets = [
+            ReplicationTarget.LocalDir { path: m3_d1.clone() },
+            ReplicationTarget.LocalDir { path: m3_d2.clone() },
+        ]
+        let m3_done = false
+        for _step in 0u64..4u64 {
+            let (_, tel) = run_capture(m3_cfg)?
+            let (_, _) = replicate_to_targets_with_mode(
+                m3_spool,
+                m3_targets,
+                "m3",
+                ReplicateMode { prune_spool: true, repair_all: false },
+            )?
+            if tel.gaps_recorded == 0u64 {
+                m3_done = true
+                break
+            }
+        }
+        assert(m3_done)
+        let (_, _) = verify_repository(m3_d1, "m3")?
+    }
+}
+
+test "missing metadata dirs, shared manifests, self-restore overlap, long paths, and SSH shell quoting" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-r16-meta-")?
+        defer tmp.close_quiet()
+        let base = tmp.path()
+
+        // 65. Moving BOTH `manifests/` and `streams/` aside MUST fail verify AND block capture
+        // without deleting previously committed packs!
+        let mm_src = "${base}/mm-src"
+        let mm_repo = "${base}/mm-repo"
+        std.sys.Fs.make_dir_all(mm_src)?
+        std.sys.Fs.write_durable("${mm_src}/a.jsonl", std.bytes.of_str("{\"keep\":1}\n").view_of(), .Stable)?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "mm",
+            repo_dir: mm_repo.clone(),
+            roots: [RootSpec { name: "r", path: mm_src.clone() }],
+        })?
+        let mm_packs = store_list_pack_ids(mm_repo)?
+        assert(mm_packs.len() == 1u64)
+        rename_atomic_path("${mm_repo}/manifests", "${base}/mm-manifests-aside")?
+        rename_atomic_path("${mm_repo}/streams", "${base}/mm-streams-aside")?
+        let mm_ver = try verify_repository(mm_repo, "")
+        assert(mm_ver is .Err(_))
+        let mm_cap = try run_capture(ArchiveConfig {
+            stream_id: "mm",
+            repo_dir: mm_repo.clone(),
+            roots: [RootSpec { name: "r", path: mm_src.clone() }],
+        })
+        assert(mm_cap is .Err(_))
+        assert(std.sys.Fs.exists(pack_file_path(mm_repo, mm_packs[0]))?)
+        rename_atomic_path("${base}/mm-manifests-aside", "${mm_repo}/manifests")?
+        rename_atomic_path("${base}/mm-streams-aside", "${mm_repo}/streams")?
+        let (_, _) = verify_repository(mm_repo, "mm")?
+
+        // 66. Two receivers with distinct REPO_ID & distinct packs/ but shared manifests/ or streams/
+        // MUST be rejected as false redundancy before pruning!
+        let sh_d1 = "${base}/sh-d1"
+        let sh_d2 = "${base}/sh-d2"
+        init_repo(sh_d1)?
+        init_repo(sh_d2)?
+        std.sys.Fs.remove_tree("${sh_d2}/manifests")?
+        restore_symlink("${sh_d1}/manifests", "${sh_d2}/manifests")?
+        let sh_rep = try replicate_to_targets_with_mode(
+            mm_repo,
+            [ReplicationTarget.LocalDir { path: sh_d1.clone() }, ReplicationTarget.LocalDir { path: sh_d2.clone() }],
+            "mm",
+            ReplicateMode { prune_spool: true, repair_all: false },
+        )
+        assert(sh_rep is .Err(_))
+        assert(std.sys.Fs.exists(pack_file_path(mm_repo, mm_packs[0]))?)
+
+        // 68. `read --overwrite` into the archive repository itself MUST be rejected!
+        let self_res = try read_extract_generation_with_policy(
+            mm_repo,
+            "mm",
+            .None,
+            mm_repo,
+            ExtractPolicy { allow_gaps: false, overwrite: true, skip_sqlite_check: false },
+        )
+        assert(self_res is .Err(_))
+        let (_, _) = verify_repository(mm_repo, "mm")?
+
+        // 69. Deeply nested valid path near macOS PATH_MAX (~990+ bytes) MUST capture,
+        // verify, and restore cleanly!
+        let lp_src = "${base}/lp-s"
+        let lp_repo = "${base}/lp-r"
+        let lp_out = "${base}/lp-o"
+        let seg80 = "d0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde"
+        let deep_rel = "${seg80}/${seg80}/${seg80}/${seg80}/${seg80}/${seg80}/${seg80}/${seg80}/${seg80}/${seg80}"
+        std.sys.Fs.make_dir_all("${lp_src}/${deep_rel}")?
+        std.sys.Fs.write_durable("${lp_src}/${deep_rel}/leaf.jsonl", std.bytes.of_str("{\"deep\":1}\n").view_of(), .Stable)?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "lp",
+            repo_dir: lp_repo.clone(),
+            roots: [RootSpec { name: "r", path: lp_src.clone() }],
+        })?
+        let (_, _) = verify_repository(lp_repo, "lp")?
+        let (_, _) = read_extract_generation(lp_repo, "lp", .None, lp_out)?
+        assert(std.sys.Fs.read_text("${lp_out}/r/${deep_rel}/leaf.jsonl")? == "{\"deep\":1}\n")
+
+        // 70. POSIX shell quoting preserves spaces and single quotes in remote SSH paths.
+        assert(posix_shell_quote("/Volumes/My Drive/repo") == "'/Volumes/My Drive/repo'")
+        assert(posix_shell_quote("/tmp/o'reilly/bin") == "'/tmp/o'\"'\"'reilly/bin'")
+    }
+}
+
+test "generic record_text projection parity covers Codex item_completed, pi, Claude Desktop, base64, NUL, local timestamps, and status.txt" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-parity-")?
+        defer tmp.close_quiet()
+
+        let base = tmp.path()
+        let src = "${base}/src"
+        let repo = "${base}/repo"
+        let proj = "${base}/proj"
+        std.sys.Fs.make_dir_all("${src}/codex")?
+        std.sys.Fs.make_dir_all("${src}/pi")?
+        std.sys.Fs.make_dir_all("${src}/claude/s1/tool-results")?
+
+        // 1. Codex 0.180 `event_msg:item_completed` + twin-echo multiset cancellation + base64 image + NUL byte
+        let codex_doc = std.bytes.Bytes.new()
+        codex_doc.push_str("{\"timestamp\":\"2026-12-24T11:16:22.123Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"Reasoning\",\"summary_text\":\"check disk latency first\"}}}\n")
+        codex_doc.push_str("{\"timestamp\":\"2026-12-24T11:16:23Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"CommandExecution\",\"command\":\"df -h\",\"aggregated_output\":\"nvme0n1p1 120G\\u0000free\"}}}\n")
+        codex_doc.push_str("{\"timestamp\":\"2026-12-24T11:16:24Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"AgentMessage\",\"text\":\"Disk is healthy.\"}}}\n")
+        codex_doc.push_str("{\"timestamp\":\"2026-12-24T11:16:25Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"continue\"}}\n")
+        codex_doc.push_str("{\"timestamp\":\"2026-12-24T11:16:25Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"continue\"}]}}\n")
+        codex_doc.push_str("{\"timestamp\":\"2026-12-24T11:16:26Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"continue\"}}\n")
+        codex_doc.push_str("{\"timestamp\":\"2026-12-24T11:16:26Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"continue\"}]}}\n")
+        codex_doc.push_str("{\"timestamp\":\"2026-12-24T11:16:27Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==\"}]}}\n")
+        codex_doc.push_str("{\"timestamp\":\"2026-12-24T11:16:28Z\",\"type\":\"queue-operation\",\"operation\":\"enqueue\",\"content\":\"queued follow-up prompt\"}\n")
+        std.sys.Fs.write_durable("${src}/codex/rollout.jsonl", codex_doc.view_of(), .Stable)?
+
+        // 2. pi `toolCall` / `toolResult` with `message.details` echo + Claude Desktop `_audit_timestamp` & `tool_use_result`
+        let pi_doc = std.bytes.Bytes.new()
+        pi_doc.push_str("{\"_audit_timestamp\":\"2026-12-24T12:00:00Z\",\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"name\":\"bash\",\"arguments\":{\"cmd\":\"uname -a\"}}]}}\n")
+        pi_doc.push_str("{\"_audit_timestamp\":\"2026-12-24T12:00:01Z\",\"type\":\"message\",\"message\":{\"role\":\"toolResult\",\"content\":[{\"type\":\"text\",\"text\":\"Linux mini-box 6.12\"}],\"details\":{\"stdout\":\"Linux mini-box 6.12\",\"extra_detail\":\"exit zero\"}}}\n")
+        pi_doc.push_str("{\"timestamp\":\"2026-12-24T12:00:02Z\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"content\":\"plain result\"}]},\"tool_use_result\":{\"stdout\":\"plain result\",\"stderr\":\"warn detail\"}}\n")
+        std.sys.Fs.write_durable("${src}/pi/session.jsonl", pi_doc.view_of(), .Stable)?
+
+        // 3. Nested JSON inside `/tool-results/*.json`
+        let nested_tool = "{\"outer\":\"browser-hit\",\"body\":\"{\\\"title\\\":\\\"Nested Title\\\",\\\"id\\\":\\\"deadbeef0123456789abcdef\\\"}\"}"
+        std.sys.Fs.write_durable("${src}/claude/s1/tool-results/b1.json", std.bytes.of_str(nested_tool).view_of(), .Stable)?
+
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "parity-host",
+            repo_dir: repo.clone(),
+            roots: [RootSpec { name: "r", path: src.clone() }],
+        })?
+
+        let (ps, _) = run_project_with_options(
+            repo,
+            proj,
+            ProjectOptions { stream_filter: "parity-host", human_label: "human", timezone: "UTC" },
+        )?
+        assert(ps.files_projected == 3u64)
+
+        let codex_conv = std.sys.Fs.read_text("${proj}/conversation/parity-host/r/codex/rollout.txt")?
+        let codex_ctx = std.sys.Fs.read_text("${proj}/tool-output-and-context/parity-host/r/codex/rollout.txt")?
+        assert(codex_conv.contains("2026-12-24 11:16:22+00:00 reasoning L1: check disk latency first"))
+        assert(codex_conv.contains("2026-12-24 11:16:24+00:00 assistant L3: Disk is healthy."))
+        assert(codex_conv.contains("2026-12-24 11:16:27+00:00 assistant L8: [image]"))
+        assert(!codex_conv.contains("iVBORw0KGgo"))
+        assert(codex_conv.contains("2026-12-24 11:16:28+00:00 queue-operation L9: queued follow-up prompt"))
+        // Twin echoes cancelled: "continue" emitted twice (L4 and L6), NOT four times!
+        let cont_count: u64 = 0
+        for line in codex_conv.split("\n") {
+            if line.ends_with(": continue") {
+                cont_count += 1
+            }
+        }
+        assert(cont_count == 2u64)
+        // CommandExecution routed to tool-output-and-context with NUL byte stripped!
+        assert(codex_ctx.contains("2026-12-24 11:16:23+00:00 tool-output L2: command: df -h"))
+        assert(codex_ctx.contains("nvme0n1p1 120Gfree"))
+        assert(!codex_ctx.contains("\0"))
+
+        let pi_conv = std.sys.Fs.read_text("${proj}/conversation/parity-host/r/pi/session.txt")?
+        let pi_ctx = std.sys.Fs.read_text("${proj}/tool-output-and-context/parity-host/r/pi/session.txt")?
+        assert(pi_conv.contains("2026-12-24 12:00:00+00:00 tool-call L1: cmd: uname -a"))
+        assert(pi_ctx.contains("2026-12-24 12:00:01+00:00 tool-output L2: Linux mini-box 6.12"))
+        assert(pi_ctx.contains("extra_detail: exit zero"))
+        assert(pi_ctx.contains("plain result"))
+        assert(pi_ctx.contains("warn detail"))
+
+        let tool_txt = std.sys.Fs.read_text("${proj}/tool-output-and-context/parity-host/r/claude/s1/tool-results/b1.json")?
+        assert(tool_txt.contains("outer: browser-hit"))
+        assert(tool_txt.contains("title: Nested Title"))
+        assert(!tool_txt.contains("deadbeef0123456789abcdef"))
+
+        let status_txt = std.sys.Fs.read_text("${proj}/status.txt")?
+        assert(status_txt.contains("bitter-lesson-agent-logs: last run finished"))
+        assert(status_txt.contains("parity-host: last batch committed"))
+        assert(status_txt.contains("head seq=1, projected_seq=1"))
+        assert(status_txt.contains("Failed files: none."))
+    }
+}
+
+test "Antigravity live parity, cold zstd tool-output compression, single-file roots, legacy compact T3 DB, single-target staging prune, and gitleaks GCP allowlist" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-cutover-")?
+        defer tmp.close_quiet()
+        let base = tmp.path()
+
+        // 1. Antigravity brain parity + cold-compressed tool-output-and-context (.zst)
+        let ag_root = "${base}/ag-brain"
+        let ag_sess = "${ag_root}/sess-1/.system_generated"
+        std.sys.Fs.make_dir_all("${ag_sess}/logs/chunks")?
+        std.sys.Fs.make_dir_all("${ag_sess}/steps/42")?
+        std.sys.Fs.make_dir_all("${ag_sess}/tasks")?
+        let ag_full = std.bytes.Bytes.new()
+        ag_full.push_str("{\"type\":\"USER_INPUT\",\"step_index\":1,\"source\":\"web\",\"status\":\"DONE\",\"created_at\":\"2026-12-28T10:00:00Z\",\"input_tokens\":100,\"output_tokens\":0,\"text\":\"Check disk usage\"}\n")
+        ag_full.push_str("{\"type\":\"PLANNER_RESPONSE\",\"step_index\":2,\"created_at\":\"2026-12-28T10:00:02Z\",\"cache_read_tokens\":50,\"thinking\":\"Let us inspect df first\",\"tool_calls\":[{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"df -h\",\"WaitMsBeforeAsync\":5000}}],\"text\":\"Checking now.\"}\n")
+        ag_full.push_str("{\"type\":\"GENERIC\",\"step_index\":3,\"created_at\":\"2026-12-28T10:00:03Z\",\"output\":\"/dev/disk3 47G free\"}\n")
+        ag_full.push_str("{\"type\":\"SYSTEM_MESSAGE\",\"step_index\":4,\"created_at\":\"2026-12-28T10:00:04Z\",\"text\":\"PreInvocation hook\"}\n")
+        ag_full.push_str("{\"type\":\"ERROR_MESSAGE\",\"step_index\":5,\"created_at\":\"2026-12-28T10:00:05Z\",\"text\":\"transient timeout\"}\n")
+        ag_full.push_str("{\"type\":\"CHECKPOINT\",\"step_index\":6,\"created_at\":\"2026-12-28T10:00:06Z\",\"text\":\"Check disk usage\"}\n")
+        std.sys.Fs.write_durable("${ag_sess}/logs/transcript_full.jsonl", ag_full.view_of(), .Stable)?
+        // Duplicate / scratch files inside antigravity-*-brain MUST NOT be projected:
+        std.sys.Fs.write_durable("${ag_sess}/logs/transcript.jsonl", std.bytes.of_str("{\"type\":\"USER_INPUT\",\"text\":\"duplicate-transcript-must-skip\"}\n").view_of(), .Stable)?
+        std.sys.Fs.write_durable("${ag_sess}/logs/chunks/0001.jsonl", std.bytes.of_str("{\"type\":\"USER_INPUT\",\"text\":\"chunk-must-skip\"}\n").view_of(), .Stable)?
+        std.sys.Fs.write_durable("${ag_root}/sess-1/scratch.jsonl", std.bytes.of_str("{\"type\":\"USER_INPUT\",\"text\":\"scratch-must-skip\"}\n").view_of(), .Stable)?
+        // Spilled step output and background task log MUST be copied:
+        std.sys.Fs.write_durable("${ag_sess}/steps/42/output.txt", std.bytes.of_str("step-42 spilled stdout\n").view_of(), .Stable)?
+        std.sys.Fs.write_durable("${ag_sess}/tasks/task-7.log", std.bytes.of_str("bg task-7 log line\n").view_of(), .Stable)?
+
+        // 2. Single-file root: compact T3 SQLite DB WITHOUT message_id column (legacy v0.1 schema)
+        let compact_t3 = "${base}/t3-threads-and-messages.sqlite"
+        sqlite_exec_sql(
+            compact_t3,
+            "CREATE TABLE projection_projects (project_id TEXT, title TEXT, workspace_root TEXT); CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, payload_json TEXT); CREATE TABLE orchestration_v2_projection_messages (message_rowid_in_t3_database INTEGER PRIMARY KEY, thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT); INSERT INTO projection_projects VALUES ('p1', 'Disk', '/work/disk'); INSERT INTO orchestration_v2_projection_threads VALUES ('t-compact', '{\"title\":\"Compact\",\"projectId\":\"p1\",\"createdAt\":\"2026-12-28T10:00:00Z\"}'); INSERT INTO orchestration_v2_projection_messages VALUES (99, 't-compact', 'user', '2026-12-28T10:01:00Z', '{\"createdBy\":\"user\",\"text\":\"compact-t3-works\"}');",
+        )?
+
+        let spool = "${base}/spool"
+        let hub = "${base}/hub"
+        let proj = "${base}/proj"
+        init_repo(hub)?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "ag-host",
+            repo_dir: spool.clone(),
+            roots: [
+                RootSpec { name: "antigravity-t3-brain", path: ag_root.clone() },
+                RootSpec { name: "t3-compact", path: compact_t3.clone() },
+            ],
+            sqlite_page_deltas: true,
+        })?
+
+        // Single-target staging spool prune MUST succeed by default (min_targets = 1):
+        let (rep_sum, _) = replicate_to_targets_with_mode(
+            spool,
+            [.LocalDir { path: hub.clone() }],
+            "ag-host",
+            ReplicateMode { prune_spool: true, repair_all: false, min_targets: 1u64 },
+        )?
+        assert(rep_sum.spool_packs_pruned >= 1u64)
+        assert(store_list_pack_ids(spool)?.is_empty())
+
+        // Pre-plant a legacy uncompressed file in tool-output-and-context to verify cold compression cleans it up:
+        let legacy_ctx = "${proj}/tool-output-and-context/ag-host/antigravity-t3-brain/sess-1/system_generated/steps/42/output.txt"
+        std.sys.Fs.make_dir_all("${proj}/tool-output-and-context/ag-host/antigravity-t3-brain/sess-1/system_generated/steps/42")?
+        std.sys.Fs.write_durable(legacy_ctx, std.bytes.of_str("stale-uncompressed\n").view_of(), .Stable)?
+
+        let (ps, _) = run_project_with_options(
+            hub,
+            proj,
+            ProjectOptions {
+                stream_filters: ["ag-host"],
+                human_label: "josh",
+                timezone: "UTC",
+                compress_tool_output: true,
+            },
+        )?
+        assert(ps.files_projected == 4u64)
+
+        // Conversation file sits at v0.1-compatible `system_generated/logs/transcript_full.txt` (uncompressed):
+        let ag_conv = std.sys.Fs.read_text("${proj}/conversation/ag-host/antigravity-t3-brain/sess-1/system_generated/logs/transcript_full.txt")?
+        assert(ag_conv.contains("2026-12-28 10:00:00+00:00 user L1: Check disk usage"))
+        assert(ag_conv.contains("2026-12-28 10:00:02+00:00 reasoning L2: Let us inspect df first"))
+        assert(ag_conv.contains("2026-12-28 10:00:02+00:00 tool-call L2: CommandLine: df -h"))
+        assert(ag_conv.contains("2026-12-28 10:00:02+00:00 assistant L2: Checking now."))
+        assert(!ag_conv.contains("step_index:"))
+        assert(!ag_conv.contains("input_tokens:"))
+        assert(!ag_conv.contains("cache_read_tokens:"))
+        // CHECKPOINT replay of "Check disk usage" must NOT be duplicated!
+        let chk_hits: u64 = 0
+        for line in ag_conv.split("\n") {
+            if line.contains("Check disk usage") { chk_hits += 1 }
+        }
+        assert(chk_hits == 1u64)
+        // Duplicate transcript.jsonl / chunks / scratch.jsonl MUST be withheld:
+        assert(!std.sys.Fs.exists("${proj}/conversation/ag-host/antigravity-t3-brain/sess-1/system_generated/logs/transcript.txt")?)
+        assert(!std.sys.Fs.exists("${proj}/conversation/ag-host/antigravity-t3-brain/sess-1/scratch.txt")?)
+
+        // Tool outputs are Zstd-compressed (.zst) and legacy uncompressed file was removed:
+        assert(!std.sys.Fs.exists(legacy_ctx)?)
+        let ctx_zst = std.sys.Fs.read("${proj}/tool-output-and-context/ag-host/antigravity-t3-brain/sess-1/system_generated/logs/transcript_full.txt.zst")?
+        let ctx_plain = std.text.from_utf8(zstd_decompress_bytes(ctx_zst.view_of(), 27u32, 1_048_576u64)?)?
+        assert(ctx_plain.contains("2026-12-28 10:00:03+00:00 tool-output L3: /dev/disk3 47G free"))
+        assert(ctx_plain.contains("2026-12-28 10:00:04+00:00 system L4: PreInvocation hook"))
+        assert(ctx_plain.contains("2026-12-28 10:00:05+00:00 error L5: transient timeout"))
+
+        let step_zst = std.sys.Fs.read("${legacy_ctx}.zst")?
+        let step_plain = std.text.from_utf8(zstd_decompress_bytes(step_zst.view_of(), 27u32, 1_048_576u64)?)?
+        assert(step_plain.contains("step-42 spilled stdout"))
+
+        let task_zst = std.sys.Fs.read("${proj}/tool-output-and-context/ag-host/antigravity-t3-brain/sess-1/system_generated/tasks/task-7.log.zst")?
+        let task_plain = std.text.from_utf8(zstd_decompress_bytes(task_zst.view_of(), 27u32, 1_048_576u64)?)?
+        assert(task_plain.contains("bg task-7 log line"))
+
+        // Legacy compact T3 DB (no message_id column) projected cleanly via single-file root:
+        let t3_txt = std.sys.Fs.read_text("${proj}/conversation/ag-host/t3/disk/t-compact.txt")?
+        assert(t3_txt.contains("2026-12-28 10:01:00+00:00 josh R99: compact-t3-works"))
+
+        // 3. Verify gitleaks GCP allowlist regex still allows upstream example key while masking real-shaped key:
+        let masker = create_secret_masker()?
+        let p_ex = "AIza"
+        let allow_key = "${p_ex}Syabcdefghijklmnopqrstuvwxyz1234567"
+        let (out_allow, mc_allow) = mask_secrets(masker, "example=${allow_key}")
+        assert(mc_allow == 0u64)
+        assert(out_allow.contains(allow_key))
+        let fake_real = "${p_ex}SyB9xK4mN2pQ7rS5tU8vW1yZ3aB6cD0eF9gH2jK"
+        let (out_mask, mc_mask) = mask_secrets(masker, "key=${fake_real}")
+        assert(mc_mask >= 1u64)
+        assert(!out_mask.contains(fake_real))
+        assert(out_mask.contains("[secret]"))
+    }
+}

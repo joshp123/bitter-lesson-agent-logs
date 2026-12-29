@@ -1,0 +1,571 @@
+/// The filters of RAR archives, which turn back what was done to files before they were packed. RAR 3
+/// can bring its own as programs for a small machine.
+namespace gitleaks
+
+@derive(Copy)
+enum RarFilterKind {
+    /// Bytes that are told by how much they differ, one channel after the other.
+    Delta { channels: u64 },
+    /// The same, with the channels in the first register.
+    OldDelta,
+    /// Jumps of x86. `short` for RAR 5, where places are counted up to 16 MB.
+    Jumps { other: u8, short: bool },
+    Arm,
+    Itanium,
+    Colors,
+    Sound,
+    Program { index: u64 },
+}
+
+/// A filter for `len` bytes. The offset is from the end of the filter before it, or the next byte.
+struct RarFilter {
+    kind: RarFilterKind
+    offset: i64
+    len: u64
+    /// What a program gets: registers by number, and a part of its memory.
+    registers: Vec<(u64, u32)> = []
+    global: Vec<u8> = []
+}
+
+/// The filters that every version of RAR brings are known by their sum.
+fn known_filter(code: [u8]) -> Option<RarFilterKind> {
+    let kind: RarFilterKind = match (std.hash.crc32(code), code.len()) {
+        (0xad576887, 53) => .Jumps { other: 0xe8, short: false },
+        (0x3cd7e57e, 57) => .Jumps { other: 0xe9, short: false },
+        (0x3769893f, 120) => .Itanium,
+        (0x0e06077d, 29) => .OldDelta,
+        (0x1c2c5dc8, 149) => .Colors,
+        (0xbc85e701, 216) => .Sound,
+        _ => return .None,
+    }
+    .Some(kind)
+}
+
+fn RarFilter.register(f: RarFilter, i: u64) -> u32 {
+    for (k, v) in f.registers { if k == i { return v } }
+    0
+}
+
+/// Turn back a block that comes after `total` bytes of the file.
+fn RarFilter.apply(f: RarFilter, move data: Vec<u8>, total: u64) -> Vec<u8> {
+    match f.kind {
+        .Delta { channels } => un_delta(data, channels),
+        .OldDelta => un_delta(data, f.register(0).to_u64()),
+        .Jumps { other, short } => {
+            un_jump(mut data, other, short, total)
+            data
+        },
+        .Arm => {
+            un_branch(mut data, total)
+            data
+        },
+        .Itanium => {
+            un_itanium(mut data, total)
+            data
+        },
+        .Colors => un_color(move data, f.register(0), f.register(1)),
+        .Sound => un_sound(data, f.register(0).to_u64()),
+        .Program { .. } => data,
+    }
+}
+
+@overflow(wrap)
+priv fn un_jump(mut b: Vec<u8>, other: u8, short: bool, total: u64) {
+    let place = (total & 0xffff_ffff).to_u32().to_i32()
+    let at: u64 = 0
+    while b.len() - at >= 5 {
+        let c = b[at]
+        at += 1
+        place += 1
+        if c != 0xe8 && c != other { continue }
+        if short { place %= 0x100_0000 }
+        let to = std.bytes.load_u32_le(b, at).to_i32()
+        if to < 0 { if to + place >= 0 { store_32(mut b, at, (to + 0x100_0000).to_u32()) } } else if to < 0x100_0000 { store_32(mut b, at, (to - place).to_u32()) }
+        place += 4
+        at += 4
+    }
+}
+
+fn store_32(mut b: Vec<u8>, at: u64, v: u32) {
+    b[at] = (v & 255).to_u8()
+    b[at + 1] = (v >> 8 & 255).to_u8()
+    b[at + 2] = (v >> 16 & 255).to_u8()
+    b[at + 3] = (v >> 24).to_u8()
+}
+
+@overflow(wrap)
+priv fn un_branch(mut b: Vec<u8>, total: u64) {
+    let i: u64 = 0
+    while b.len() - i > 3 {
+        if b[i + 3] == 0xeb {
+            let n = std.bytes.load_u32_le(b, i).to_u64() & 0xff_ffff
+            n -= (total + i) / 4
+            b[i] = (n & 255).to_u8()
+            b[i + 1] = (n >> 8 & 255).to_u8()
+            b[i + 2] = (n >> 16 & 255).to_u8()
+        }
+        i += 4
+    }
+}
+
+priv const ITANIUM_SLOTS: [u8; 16] = [4, 4, 6, 6, 0, 0, 7, 7, 4, 4, 0, 0, 4, 4, 0, 0]
+
+@overflow(wrap)
+priv fn un_itanium(mut b: Vec<u8>, total: u64) {
+    let place = (total & 0xffff_ffff).to_u32() >> 4
+    let at: u64 = 0
+    while b.len() - at > 21 {
+        let kind = b[at] & 0x1f
+        if kind >= 0x10 {
+            let slots = ITANIUM_SLOTS[(kind - 0x10).to_u64()]
+            for i in 0u64..3 {
+                if slots.to_u64() >> i & 1 == 0 { continue }
+                let bit = i * 41 + 18
+                if std.bytes.load_u32_le(b, at + (bit + 24) / 8) >> ((bit + 24) % 8).to_u32() & 15 != 5 { continue }
+                let shift = (bit % 8).to_u32()
+                let old = std.bytes.load_u32_le(b, at + bit / 8)
+                let mask: u32 = 0xf_ffff << shift
+                store_32(mut b, at + bit / 8, old & ~mask | (((old >> shift & 0xf_ffff) - place) << shift) & mask)
+            }
+        }
+        place += 1
+        at += 16
+    }
+}
+
+@overflow(wrap)
+priv fn un_delta(b: [u8], channels: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(b.len(), 0u8)
+    let i: u64 = 0
+    for channel in 0..std.num.min(channels, b.len()) {
+        let c: u8 = 0
+        let k = channel
+        while k < out.len() {
+            c -= b[i]
+            i += 1
+            out[k] = c
+            k += channels
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn un_color(move b: Vec<u8>, line: u32, red: u32) -> Vec<u8> {
+    let width = (line - 3).to_i64()
+    let out: Vec<u8> = Vec.filled(b.len(), 0u8)
+    let at: u64 = 0
+    for channel in 0u64..3 {
+        let last: i64 = 0
+        let i = channel
+        while i < out.len() {
+            let guess = last
+            let above = i.to_i64() - width
+            if above >= 3 {
+                let up = out[above.to_u64()].to_i64()
+                let corner = out[above.to_u64() - 3].to_i64()
+                guess = last + up - corner
+                let (a, c, d) = (distance(guess, last), distance(guess, up), distance(guess, corner))
+                guess = if a <= c && a <= d { last } else if c <= d { up } else { corner }
+            }
+            last = guess - b[at].to_i64() & 255
+            out[i] = last.to_u8()
+            at += 1
+            i += 3
+        }
+    }
+    let i = red.to_u64()
+    while i + 2 < out.len() {
+        let c = out[i + 1]
+        out[i] += c
+        out[i + 2] += c
+        i += 3
+    }
+    out
+}
+
+/// The number that the lowest byte stands for.
+@overflow(wrap)
+priv fn signed_byte(v: i64) -> i64 { (v & 255 ^ 128) - 128 }
+
+@overflow(wrap)
+priv fn un_sound(b: [u8], channels: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(b.len(), 0u8)
+    let at: u64 = 0
+    for channel in 0..std.num.min(channels, b.len()) {
+        let (last, count): (i64, u64) = (0, 0)
+        let errors: [i64; 7] = [0; 7]
+        let d: [i64; 3] = [0; 3]
+        let k: [i64; 3] = [0; 3]
+        let i = channel
+        while i < out.len() {
+            let c = signed_byte(b[at].to_i64())
+            at += 1
+            let guess = signed_byte(last * 8 + k[0] * d[0] + k[1] * d[1] + k[2] * d[2] >> 3) - c
+            out[i] = (guess & 255).to_u8()
+            let off = c * 8
+            errors[0] += distance(off, 0)
+            for j in 0u64..3 {
+                errors[2 * j + 1] += distance(off, d[j])
+                errors[2 * j + 2] += distance(off, -d[j])
+            }
+            let change = signed_byte(guess - last)
+            last = guess
+            d = [change, change - d[0], d[1]]
+            if count % 32 == 0 {
+                let least: u64 = 0
+                for j in 1u64..7 { if errors[j] < errors[least] { least = j } }
+                errors = [0; 7]
+                if least > 0 {
+                    let m = (least - 1) / 2
+                    if least % 2 == 1 { if k[m] >= -16 { k[m] -= 1 } } else if k[m] < 16 { k[m] += 1 }
+                }
+            }
+            count += 1
+            i += channels
+        }
+    }
+    out
+}
+
+// The machine.
+
+priv const MEMORY: u64 = 0x40000
+priv const MEMORY_MASK: u32 = 0x3ffff
+/// Where programs find what they are told, how much that can be, and how much of it is always there.
+priv const GLOBAL: u64 = 0x3c000
+priv const MOST_GLOBAL: u64 = 0x2000
+priv const FIXED_GLOBAL: u64 = 0x40
+priv const MOST_STEPS: u64 = 25_000_000
+
+priv const CARRY: u32 = 1
+priv const ZERO: u32 = 2
+priv const SIGN: u32 = 0x8000_0000
+
+/// What an operand is: a number, a register, or memory at a place, which may be in a register.
+@derive(Copy)
+priv struct Operand {
+    kind: OperandKind = .Number
+    register: u64 = 0
+    number: u32 = 0
+}
+
+@derive(Copy, Eq)
+priv enum OperandKind { Number, Register, Memory, Indirect }
+
+@derive(Copy)
+priv struct Step {
+    code: u64
+    /// Whether it works on bytes.
+    small: bool
+    a: Operand
+    b: Operand
+}
+
+/// A program of an archive, with what it keeps between two runs.
+struct RarProgram {
+    steps: Vec<Step>
+    fixed: Vec<u8>
+    kept: Vec<u8>
+    runs: u32
+}
+
+/// Whether each instruction has a form for bytes, how many operands it takes, and whether it jumps.
+priv const STEP_KINDS: [(bool, u64, bool); 40] = [
+    (true, 2, false), (true, 2, false), (true, 2, false), (true, 2, false), (false, 1, true), (false, 1, true), (true, 1, false), (true, 1, false), (false, 1, true), (true, 2, false),
+    (true, 2, false), (true, 2, false), (true, 2, false), (false, 1, true), (false, 1, true), (false, 1, true), (false, 1, true), (false, 1, true), (false, 1, true), (false, 1, false),
+    (false, 1, false), (false, 1, true), (false, 0, false), (true, 1, false), (true, 2, false), (true, 2, false), (true, 2, false), (true, 1, false), (false, 0, false), (false, 0, false),
+    (false, 0, false), (false, 0, false), (false, 2, false), (false, 2, false), (true, 2, false), (true, 2, false), (true, 2, false), (true, 2, false), (true, 2, false), (false, 0, false),
+]
+
+fn RarProgram.read(code: [u8]) -> RarProgram fails { RarStop } {
+    let b: [u8] = code[1..code.len()]
+    let r = RarBits.over(b.len())
+    let p = RarProgram { steps: [], fixed: [], kept: [], runs: 0 }
+    if r.bits(b, 1)? == 1 {
+        let n = r.number(b)?.to_u64() + 1 & 0xffff_ffff
+        p.fixed = r.many(b, n)?
+    }
+    while true {
+        let step = try { r.step(b, p.steps.len())? } catch {
+            RarStop.Eof => break,
+            e => fail e,
+        }
+        p.steps.push(step)
+    }
+    p
+}
+
+@overflow(wrap)
+priv fn RarBits.step(mut r: RarBits, b: [u8], at: u64) -> Step fails { RarStop } {
+    let code = r.bits(b, 4)?
+    if code & 8 != 0 { code = (code << 2 | r.bits(b, 2)?) - 24 }
+    if code >= 40 { fail rar_error("invalid vm instruction") }
+    let (has_small, count, jumps) = STEP_KINDS[code]
+    let s = Step { code, small: false, a: Operand {}, b: Operand {} }
+    if has_small { s.small = r.bits(b, 1)? == 1 }
+    if count > 0 { s.a = r.operand(b, s.small)? }
+    if count > 1 { s.b = r.operand(b, s.small)? }
+    if jumps && s.a.kind == .Number {
+        let n = s.a.number
+        if n >= 256 { s.a.number = n - 256 } else {
+            if n >= 136 { n -= 264 } else if n >= 16 { n -= 8 } else if n >= 8 { n -= 16 }
+            s.a.number = n + at.to_u32()
+        }
+    }
+    s
+}
+
+priv fn RarBits.operand(mut r: RarBits, b: [u8], small: bool) -> Operand fails { RarStop } {
+    if r.bits(b, 1)? == 1 { return Operand { kind: .Register, register: r.bits(b, 3)? } }
+    if r.bits(b, 1)? == 0 { return Operand { kind: .Number, number: if small { r.bits(b, 8)?.to_u32() } else { r.number(b)? } } }
+    if r.bits(b, 1)? == 0 { return Operand { kind: .Indirect, register: r.bits(b, 3)? } }
+    if r.bits(b, 1)? == 0 {
+        let register = r.bits(b, 3)?
+        return Operand { kind: .Indirect, register, number: r.number(b)? }
+    }
+    Operand { kind: .Memory, number: r.number(b)? & MEMORY_MASK }
+}
+
+priv struct Machine {
+    at: u32
+    flags: u32
+    r: [u32; 8]
+    memory: Vec<u8>
+}
+
+/// Run a program over a block that comes after `total` bytes of the file.
+@overflow(wrap)
+fn RarProgram.run(mut p: RarProgram, f: RarFilter, move data: Vec<u8>, total: u64) -> Vec<u8> fails { RarStop } {
+    let len = data.len()
+    if len > GLOBAL { fail rar_error("invalid filter") }
+    let m = Machine { at: 0, flags: 0, r: [0; 8], memory: move data }
+    m.memory.resize_u8(MEMORY + 4, 0)
+    m.r[3] = GLOBAL.to_u32()
+    m.r[4] = len.to_u32()
+    m.r[5] = p.runs
+    m.r[7] = MEMORY.to_u32()
+    for (i, v) in f.registers { m.r[i] = v }
+    for i in 0u64..7 { store_32(mut m.memory, GLOBAL + 4 * i, m.r[i]) }
+    store_32(mut m.memory, GLOBAL + 0x1c, len.to_u32())
+    store_32(mut m.memory, GLOBAL + 0x24, (total & 0xffff_ffff).to_u32())
+    store_32(mut m.memory, GLOBAL + 0x28, (total >> 32).to_u32())
+    store_32(mut m.memory, GLOBAL + 0x2c, p.runs)
+    m.r[6] = (total & 0xffff_ffff).to_u32()
+    let at = GLOBAL + FIXED_GLOBAL
+    let end = GLOBAL + MOST_GLOBAL
+    for c in if p.kept.is_empty() { f.global.view_of() } else { p.kept.view_of() } {
+        if at == end { break }
+        m.memory[at] = c
+        at += 1
+    }
+    for c in p.fixed {
+        if at == end { break }
+        m.memory[at] = c
+        at += 1
+    }
+    for _ in 0..MOST_STEPS {
+        if m.at.to_u64() >= p.steps.len() { break }
+        let step = p.steps[m.at.to_u64()]
+        if !m.run(step) { m.at += 1 }
+    }
+    p.runs += 1
+    let keep = std.num.min(std.bytes.load_u32_le(m.memory, GLOBAL + 0x30).to_u64(), MOST_GLOBAL - FIXED_GLOBAL)
+    p.kept = m.memory[GLOBAL + FIXED_GLOBAL..GLOBAL + FIXED_GLOBAL + keep].to_vec()
+    let n = (std.bytes.load_u32_le(m.memory, GLOBAL + 0x1c) & MEMORY_MASK).to_u64()
+    let from = (std.bytes.load_u32_le(m.memory, GLOBAL + 0x20) & MEMORY_MASK).to_u64()
+    if from + n > MEMORY { return [] }
+    m.memory[from..from + n].to_vec()
+}
+
+@overflow(wrap)
+priv fn Machine.place(m: Machine, o: Operand) -> u64 { (if o.kind == .Memory { o.number } else { m.r[o.register] + o.number & MEMORY_MASK }).to_u64() }
+
+priv fn Machine.get(m: Machine, o: Operand, small: bool) -> u32 {
+    let v = match o.kind {
+        .Number => return o.number,
+        .Register => m.r[o.register],
+        _ => std.bytes.load_u32_le(m.memory, m.place(o)),
+    }
+    if small { v & 255 } else { v }
+}
+
+priv fn Machine.set(mut m: Machine, o: Operand, small: bool, v: u32) {
+    match o.kind {
+        .Number => {},
+        .Register => { m.r[o.register] = if small { m.r[o.register] & 0xffff_ff00 | v & 255 } else { v } },
+        _ => {
+            let at = m.place(o)
+            if small { m.memory[at] = (v & 255).to_u8() } else { store_32(mut m.memory, at, v) }
+        },
+    }
+}
+
+priv fn result_flags(v: u32) -> u32 { if v == 0 { ZERO } else { v & SIGN } }
+
+priv const TOP_OF_STACK: Operand = Operand { kind: .Indirect, register: 7, number: 0 }
+
+@overflow(wrap)
+priv fn Machine.push(mut m: Machine, v: u32) {
+    m.r[7] -= 4
+    m.set(TOP_OF_STACK, false, v)
+}
+
+/// Shift by any amount, like Go.
+priv fn shift_left(v: u32, by: u32) -> u32 { if by > 31 { 0 } else { v << by } }
+
+priv fn shift_right(v: u32, by: u32) -> u32 { if by > 31 { 0 } else { v >> by } }
+
+/// Run one instruction. Returns whether it jumped.
+@overflow(wrap)
+priv fn Machine.run(mut m: Machine, s: Step) -> bool {
+    let (a, b, small) = (s.a, s.b, s.small)
+    let flags = m.flags
+    match s.code {
+        0 => m.set(a, small, m.get(b, small)),
+        // Compare, and subtract.
+        1 | 3 => {
+            let old = m.get(a, small)
+            let v = old - m.get(b, small)
+            m.flags = result_flags(v) | if v > old { CARRY } else { 0 }
+            if s.code == 3 { m.set(a, small, v) }
+        },
+        2 => {
+            let old = m.get(a, small)
+            let v = old + m.get(b, small)
+            if small { v &= 255 }
+            let sign: u32 = if small { 0x80 } else { SIGN }
+            m.flags = (if v == 0 { ZERO } else if v & sign != 0 { SIGN } else { 0 }) | if v < old { CARRY } else { 0 }
+            m.set(a, small, v)
+        },
+        4 => if flags & ZERO != 0 { return m.jump(a) },
+        5 => if flags & ZERO == 0 { return m.jump(a) },
+        6 => {
+            let v = m.get(a, small) + 1
+            if small { v &= 255 }
+            m.set(a, small, v)
+            m.flags = result_flags(v)
+        },
+        7 => {
+            let v = m.get(a, small) - 1
+            m.set(a, small, v)
+            m.flags = result_flags(v)
+        },
+        8 => return m.jump(a),
+        9 => {
+            let v = m.get(a, small) ^ m.get(b, small)
+            m.set(a, small, v)
+            m.flags = result_flags(v)
+        },
+        10 => {
+            let v = m.get(a, small) & m.get(b, small)
+            m.set(a, small, v)
+            m.flags = result_flags(v)
+        },
+        11 => {
+            let v = m.get(a, small) | m.get(b, small)
+            m.set(a, small, v)
+            m.flags = result_flags(v)
+        },
+        12 => { m.flags = result_flags(m.get(a, small) & m.get(b, small)) },
+        13 => if flags & SIGN != 0 { return m.jump(a) },
+        14 => if flags & SIGN == 0 { return m.jump(a) },
+        15 => if flags & CARRY != 0 { return m.jump(a) },
+        16 => if flags & (CARRY | ZERO) != 0 { return m.jump(a) },
+        17 => if flags & (CARRY | ZERO) == 0 { return m.jump(a) },
+        18 => if flags & CARRY == 0 { return m.jump(a) },
+        19 => {
+            // The place it is pushed to counts already when the operand is read.
+            m.r[7] -= 4
+            m.set(TOP_OF_STACK, false, m.get(a, false))
+        },
+        20 => {
+            m.set(a, false, m.get(TOP_OF_STACK, false))
+            m.r[7] += 4
+        },
+        21 => {
+            m.push(m.at + 1)
+            return m.jump(a)
+        },
+        22 => {
+            let at = m.r[7]
+            if at.to_u64() >= MEMORY { m.at = 0xffff_ffff } else {
+                m.at = std.bytes.load_u32_le(m.memory, at.to_u64())
+                m.r[7] += 4
+            }
+            return true
+        },
+        23 => m.set(a, small, ~m.get(a, small)),
+        24 => {
+            let (v, by) = (m.get(a, small), m.get(b, small))
+            m.set(a, small, shift_left(v, by))
+            m.flags = result_flags(shift_left(v, by)) | if shift_left(v, by - 1) & SIGN != 0 { CARRY } else { 0 }
+        },
+        25 => {
+            let (v, by) = (m.get(a, small), m.get(b, small))
+            m.set(a, small, shift_right(v, by))
+            m.flags = result_flags(shift_right(v, by)) | if shift_right(v, by - 1) & 1 != 0 { CARRY } else { 0 }
+        },
+        26 => {
+            let (v, by) = (m.get(a, small), m.get(b, small))
+            let filled: u32 = if v & SIGN != 0 { 0xffff_ffff } else { 0 }
+            let out = if by > 31 { filled } else if by == 0 { v } else { v >> by | filled << 32 - by }
+            m.set(a, small, out)
+            m.flags = result_flags(out) | if shift_right(v, by - 1) & 1 != 0 { CARRY } else { 0 }
+        },
+        27 => {
+            let v = 0 - m.get(a, small)
+            m.set(a, small, v)
+            m.flags = if v == 0 { ZERO } else { v & SIGN | CARRY }
+        },
+        28 => {
+            let at = m.r[7]
+            for i in 0u64..8 {
+                at = at - 4 & MEMORY_MASK
+                store_32(mut m.memory, at.to_u64(), m.r[i])
+            }
+            m.r[7] = at
+        },
+        29 => {
+            let at = std.num.min(m.r[7], MEMORY.to_u32())
+            for i in 0u64..8 {
+                m.r[7 - i] = std.bytes.load_u32_le(m.memory, at.to_u64())
+                at = at + 4 & MEMORY_MASK
+            }
+        },
+        30 => m.push(flags),
+        31 => {
+            m.flags = m.get(TOP_OF_STACK, false)
+            m.r[7] += 4
+        },
+        32 => m.set(a, false, m.get(b, true)),
+        33 => m.set(a, false, (m.get(b, true) & 255 ^ 128) - 128),
+        34 => {
+            let old = m.get(a, small)
+            m.set(a, small, m.get(b, small))
+            m.set(b, small, old)
+        },
+        35 => m.set(a, small, m.get(a, small) * m.get(b, small)),
+        36 => {
+            let by = m.get(b, small)
+            if by != 0 { m.set(a, small, m.get(a, small) / by) }
+        },
+        37 | 38 => {
+            let carry = flags & CARRY
+            let old = m.get(a, small)
+            let v = if s.code == 37 { old + m.get(b, small) + carry } else { old - m.get(b, small) - carry }
+            if small { v &= 255 }
+            m.set(a, small, v)
+            let over = if s.code == 37 { v < old } else { v > old }
+            m.flags = result_flags(v) | if over || (v == old && carry > 0) { CARRY } else { 0 }
+        },
+        // Print.
+        _ => {},
+    }
+    false
+}
+
+priv fn Machine.jump(mut m: Machine, to: Operand) -> bool {
+    m.at = m.get(to, false)
+    true
+}

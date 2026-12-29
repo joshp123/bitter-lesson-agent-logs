@@ -1,0 +1,250 @@
+/// Text the way Go writes and changes it.
+namespace gitleaks
+
+/// `text` in double quotes with Go's escapes, like `strconv.Quote`.
+pub fn quoted(text: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2)
+    out.push_byte('"')
+    let at: u64 = 0
+    while at < text.len() {
+        let len = goregexp.valid_len(text, at)
+        let b = text[at]
+        if len == 0 {
+            out.push_str("\\x")
+            push_hex(mut out, b.to_u32(), 2)
+            at += 1
+            continue
+        }
+        if len == 1 {
+            match b {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                7 => out.push_str("\\a"),
+                8 => out.push_str("\\b"),
+                12 => out.push_str("\\f"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                11 => out.push_str("\\v"),
+                _ => if b < 32 || b == 127 {
+                    out.push_str("\\x")
+                    push_hex(mut out, b.to_u32(), 2)
+                } else {
+                    out.push_byte(b)
+                },
+            }
+        } else {
+            let c = rune_at(text, at, len)
+            if printable(c) { out.push_bytes(text[at..at + len]) } else if c < 0x10000 {
+                out.push_str("\\u")
+                push_hex(mut out, c, 4)
+            } else {
+                out.push_str("\\U")
+                push_hex(mut out, c, 8)
+            }
+        }
+        at += len
+    }
+    out.push_byte('"')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn push_hex(mut out: std.bytes.Bytes, v: u32, digits: u64) {
+    for i in 0..digits {
+        let d = ((v >> (4 * (digits - 1 - i)).to_u32()) & 15).to_u8()
+        out.push_byte(if d < 10 { '0' + d } else { 'a' + d - 10 })
+    }
+}
+
+/// The character of `len` bytes at `at`, which must be valid.
+fn rune_at(text: [u8], at: u64, len: u64) -> u32 {
+    let first = text[at].to_u32()
+    if len == 1 { return first }
+    let c = first & (0x7fu32 >> len.to_u32())
+    for i in 1..len { c = (c << 6) | (text[at + i] & 63).to_u32() }
+    c
+}
+
+/// Whether Go prints a character that isn't ASCII as it is.
+fn printable(c: u32) -> bool {
+    if c == 0xad || c == 0xfeff { return false }
+    for name in ["L", "M", "N", "P", "S"] {
+        let ranges = regex.ucd.general_ranges(name)
+        for i in 0..ranges.len() { if ranges.get(i).lo <= c.to_u64() && c.to_u64() < ranges.get(i).hi { return true } }
+    }
+    false
+}
+
+/// `text` in lowercase, like Go's `strings.ToLower`.
+fn lower_bytes(text: [u8]) -> Vec<u8> {
+    let plain = true
+    for b in text { if b >= 128 { plain = false } }
+    if plain { return [std.text.ascii_lower(b) for b in text] }
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let len = goregexp.valid_len(text, at)
+        if len == 0 {
+            push_rune(mut out, 0xfffd)
+            at += 1
+        } else if len == 1 {
+            out.push(std.text.ascii_lower(text[at]))
+            at += 1
+        } else {
+            push_rune(mut out, lower_rune(rune_at(text, at, len)))
+            at += len
+        }
+    }
+    out
+}
+
+/// Go changes each character on its own, so a dotted capital I becomes a plain `i`.
+fn lower_rune(c: u32) -> u32 {
+    if c == 0x130 { return 'i' }
+    let one: Vec<u8> = []
+    push_rune(mut one, c)
+    let low = std.text.lower(std.text.from_utf8_lossy(one))
+    std.text.decode_char(low, 0).c
+}
+
+/// Add a character as UTF-8. One that doesn't exist becomes U+FFFD.
+fn push_rune(mut out: Vec<u8>, c: u32) {
+    if c < 0x80 { out.push(c.to_u8()) } else if c < 0x800 {
+        out.push((0xc0 | (c >> 6)).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
+    } else if (c >= 0xd800 && c < 0xe000) || c > 0x10ffff {
+        push_rune(mut out, 0xfffd)
+    } else if c < 0x10000 {
+        out.push((0xe0 | (c >> 12)).to_u8())
+        out.push((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
+    } else {
+        out.push((0xf0 | (c >> 18)).to_u8())
+        out.push((0x80 | ((c >> 12) & 63)).to_u8())
+        out.push((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
+    }
+}
+
+/// Where `needle` is in `text`, or nothing.
+pub fn index_of(text: [u8], needle: [u8]) -> Option<u64> {
+    if needle.is_empty() { return .Some(0) }
+    if needle.len() > text.len() { return .None }
+    let at = std.bytes.find(text, 0, text.len(), needle)
+    if at == text.len() { .None } else { .Some(at) }
+}
+
+/// `text` with every `from` replaced, like Go's `strings.ReplaceAll`.
+fn replace_all(text: [u8], from: [u8], to: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    if from.is_empty() {
+        // Go puts `to` before every character and at the end.
+        while at < text.len() {
+            out.push_bytes(to)
+            let len = std.num.max(goregexp.valid_len(text, at), 1)
+            out.push_bytes(text[at..at + len])
+            at += len
+        }
+        out.push_bytes(to)
+        return out
+    }
+    while index_of(text[at..text.len()], from) is .Some(skip) {
+        out.push_bytes(text[at..at + skip])
+        out.push_bytes(to)
+        at += skip + from.len()
+    }
+    out.push_bytes(text[at..text.len()])
+    out
+}
+
+/// `text` without the white space around it, like Go's `strings.TrimSpace`.
+pub fn trim_space(text: [u8]) -> [u8] {
+    let from: u64 = 0
+    let to = text.len()
+    while from < to {
+        let len = goregexp.valid_len(text, from)
+        if len == 0 || !is_space(rune_at(text, from, len)) { break }
+        from += len
+    }
+    while to > from {
+        let start = to - 1
+        while start > from && text[start] >= 0x80 && text[start] < 0xc0 && to - start < 4 { start -= 1 }
+        if goregexp.valid_len(text, start) != to - start || !is_space(rune_at(text, start, to - start)) { break }
+        to = start
+    }
+    text[from..to]
+}
+
+fn is_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a)
+        || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+/// The shortest decimal that reads back as `v`.
+fn go_f32(v: f32) -> str {
+    let text = std.text.show(v)
+    if text.ends_with(".0") { text[0..text.len() - 2].clone() } else { text }
+}
+
+@derive(Copy, Eq)
+pub enum Flaw { None, Syntax, Range }
+
+pub struct Number { pub value: i64, pub flaw: Flaw }
+
+pub fn Number.problem(n: Number, call: str, text: str) -> str {
+    match n.flaw {
+        .None => "",
+        .Syntax => "strconv.$call: parsing ${quoted(std.bytes.of_str(text))}: invalid syntax",
+        .Range => "strconv.$call: parsing ${quoted(std.bytes.of_str(text))}: value out of range",
+    }
+}
+
+/// Go's `strconv.ParseInt` with base 0: takes `0x1f`, `0b1`, `0o7`, `017` and `1_000`.
+pub fn parse_int(text: str) -> Number {
+    let bad = Number { value: 0, flaw: .Syntax }
+    let b = std.bytes.of_str(text)
+    let at: u64 = 0
+    let negative = false
+    if at < b.len() && (b[at] == '-' || b[at] == '+') {
+        negative = b[at] == '-'
+        at += 1
+    }
+    if at == b.len() { return bad }
+    let base: u64 = 10
+    // Whether a digit or the prefix is right before, so that `_` may follow.
+    let ready = false
+    if b[at] == '0' && b.len() > at + 1 {
+        let mark = b[at + 1] | 0x20
+        if b.len() > at + 2 && (mark == 'x' || mark == 'b' || mark == 'o') {
+            base = if mark == 'x' { 16 } else if mark == 'b' { 2 } else { 8 }
+            at += 2
+        } else {
+            base = 8
+            at += 1
+        }
+        ready = true
+    }
+    let value: u64 = 0
+    let over = false
+    let last: u8 = 0
+    while at < b.len() {
+        let c = b[at]
+        at += 1
+        last = c
+        if c == '_' {
+            if !ready { return bad }
+            ready = false
+            continue
+        }
+        let digit: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if (c | 0x20) >= 'a' && (c | 0x20) <= 'z' { ((c | 0x20) - 'a').to_u64() + 10 } else { 99 }
+        if digit >= base { return bad }
+        ready = true
+        if value > (1u64 << 63) / base { over = true }
+        if !over { value = value * base + digit }
+    }
+    if last == '_' { return bad }
+    let most: u64 = if negative { 1u64 << 63 } else { (1u64 << 63) - 1 }
+    if over || value > most { return Number { value: if negative { std.i64.MIN } else { std.i64.MAX }, flaw: .Range } }
+    Number { value: if value == 1u64 << 63 { std.i64.MIN } else if negative { 0 - value.to_i64() } else { value.to_i64() }, flaw: .None }
+}

@@ -1,0 +1,408 @@
+/// Unpacks the formats made of blocks that fit in memory: LZ4, Snappy, S2 and MinLZ. Broken files
+/// give as much as, and the messages of, `pierrec/lz4`, `klauspost/compress/s2` and `minio/minlz`.
+namespace gitleaks
+
+/// How the input ended where a number should be: clean, or in the middle of it.
+priv fn missing(left: u64, fault: str) -> str { if left == 0 { fault.clone() } else { cut_short(fault) } }
+
+/// Unpack an LZ4 frame. What comes after the first one is left out.
+fn unlz4(input: [u8], fault: str) -> Stream {
+    let s = Stream {}
+    let wrong = lz4_frame(input, fault, mut s.text)
+    s.end = End { again: if wrong.is_empty() { "" } else { "$wrong[readState]" }, fault: wrong, late: true }
+    s
+}
+
+priv fn lz4_frame(input: [u8], fault: str, mut out: Vec<u8>) -> str {
+    let at: u64 = 0
+    let magic: u32 = 0
+    while true {
+        if input.len() - at < 4 { return missing(input.len() - at, fault) }
+        magic = std.bytes.load_u32_le(input, at)
+        at += 4
+        if magic >> 8 != 0x18_4d2a { break }
+        if input.len() - at < 4 { return missing(input.len() - at, fault) }
+        let skip = std.bytes.load_u32_le(input, at).to_u64()
+        at += 4
+        if input.len() - at < skip { return fault.clone() }
+        at += skip
+    }
+    let old = magic == 0x184c_2102
+    if !old && magic != 0x184d_2204 { return "lz4: bad magic number" }
+    let flags: u8 = 0x20
+    let size: u64 = 8 << 20
+    if !old {
+        let head = at
+        if input.len() - at < 3 { return missing(input.len() - at, fault) }
+        flags = input[at]
+        let kind = input[at + 1] >> 4 & 7
+        at += 2
+        if flags & 8 != 0 {
+            at += 8
+            if input.len() <= at { return missing(input.len() - head - 3, fault) }
+        }
+        let sum = (lz4.xxh32(input[head..at], 0) >> 8 & 0xff).to_u8()
+        if sum != input[at] { return "lz4: invalid header checksum: got ${hex(sum.to_u64())}; expected ${hex(input[at].to_u64())}" }
+        at += 1
+        if kind < 4 { return "lz4: invalid block size" }
+        size = 1 << (8 + 2 * kind.to_u64())
+    }
+    let whole = lz4.Xxh32.new(0)
+    while true {
+        let left = input.len() - at
+        if left < 4 { return missing(left, fault) }
+        let word = std.bytes.load_u32_le(input, at)
+        at += 4
+        if old && word == magic { continue }
+        if !old && word == 0 { break }
+        let len = (word & 0x7fff_ffff).to_u64()
+        if len > size { return "lz4: invalid block size" }
+        if input.len() - at < len { return missing(input.len() - at, fault) }
+        let block = input[at..at + len]
+        at += len
+        let told: u32 = 0
+        if flags & 16 != 0 {
+            if input.len() - at < 4 { return missing(input.len() - at, fault) }
+            told = std.bytes.load_u32_le(input, at)
+            at += 4
+        }
+        let from = out.len()
+        if word >> 31 != 0 { out.push_bytes(block) } else if !unlz4_block(block, size, if flags & 0x20 != 0 { from } else { 0 }, mut out) {
+            out.truncate(from)
+            return "lz4: invalid source or destination buffer too short"
+        }
+        if flags & 16 != 0 {
+            let sum = lz4.xxh32(out[from..out.len()], 0)
+            if sum != told {
+                out.truncate(from)
+                return "lz4: invalid block checksum: got ${hex(sum.to_u64())}; expected ${hex(told.to_u64())}"
+            }
+        }
+        if flags & 4 != 0 { whole.update(out[from..out.len()]) }
+    }
+    if flags & 4 != 0 {
+        if input.len() - at < 4 { return missing(input.len() - at, fault) }
+        let told = std.bytes.load_u32_le(input, at)
+        if whole.finish() != told { return "lz4: invalid frame checksum: got ${hex(whole.finish().to_u64())}; expected ${hex(told.to_u64())}" }
+    }
+    ""
+}
+
+/// How Go's `%x` writes a number.
+priv fn hex(n: u64) -> str {
+    let digits = b"0123456789abcdef"
+    let out: Vec<u8> = []
+    let shift: u64 = 64
+    while shift > 0 {
+        shift -= 4
+        if n >> shift != 0 || shift == 0 { out.push(digits[n >> shift & 15]) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Unpack a block of at most `size` bytes. Matches reach back to `base`.
+fn unlz4_block(b: [u8], size: u64, base: u64, mut out: Vec<u8>) -> bool {
+    let limit = out.len() + size
+    let at: u64 = 0
+    if b.is_empty() { return false }
+    while at < b.len() {
+        let token = b[at].to_u64()
+        at += 1
+        let run = token >> 4
+        if run == 15 {
+            while true {
+                if at == b.len() { return false }
+                run += b[at].to_u64()
+                at += 1
+                if b[at - 1] != 255 { break }
+            }
+        }
+        if run > b.len() - at || out.len() + run > limit { return false }
+        out.push_bytes(b[at..at + run])
+        at += run
+        let len = token & 15
+        if at == b.len() && len == 0 { break }
+        if b.len() - at < 2 { return false }
+        let back = std.bytes.load_u16_le(b, at).to_u64()
+        at += 2
+        if len == 15 {
+            while true {
+                if at == b.len() { return false }
+                len += b[at].to_u64()
+                at += 1
+                if b[at - 1] != 255 { break }
+            }
+        }
+        len += 4
+        if back == 0 || back > out.len() - base || out.len() + len > limit { return false }
+        copy_back(mut out, back, len)
+    }
+    true
+}
+
+priv struct Frame {
+    /// How the messages start.
+    name: str
+    /// The largest block, and the largest chunk that holds one.
+    block: u64
+    chunk: u64
+    snappy: bool
+    small: bool
+}
+
+/// Unpack a file of Snappy or S2 (`small` is false) or MinLZ chunks.
+fn unsnappy(input: [u8], fault: str, small: bool) -> Stream {
+    let s = Stream {}
+    s.end.fault = read_chunks(input, fault, small, mut s)
+    s
+}
+
+priv fn read_chunks(input: [u8], fault: str, small: bool, mut s: Stream) -> str {
+    let f = if small { Frame { name: "minlz", block: 8 << 20, chunk: (8 << 20) + 6, snappy: false, small } } else { Frame { name: "s2", block: 4 << 20, chunk: (4 << 20) + 12, snappy: false, small } }
+    // The end of the input in the wrong place counts as a mistake in it.
+    let fault = if fault == "unexpected EOF" { f.corrupt() } else { fault.clone() }
+    let at: u64 = 0
+    // A MinLZ stream has a chunk that tells it is over.
+    let open = false
+    let started = false
+    let begin: u64 = 0
+    while true {
+        let left = input.len() - at
+        if left < 4 { return if left == 0 && !open { fault.clone() } else if fault.is_empty() { f.corrupt() } else { fault.clone() } }
+        let kind = input[at]
+        let len = std.bytes.load_u24_le(input, at + 1).to_u64()
+        at += 4
+        if !started {
+            if kind == 0xff { started = true } else if !small || (kind <= 0x3f && kind != 0x20) { return f.corrupt() }
+        }
+        let body = input[at..at + std.num.min(len, input.len() - at)]
+        let is_short = body.len() < len
+        at += body.len()
+        // What is said when the input ends in a chunk.
+        let ended = if fault.is_empty() { f.corrupt() } else { fault.clone() }
+        let packed = if small { kind == 2 || kind == 3 } else { kind == 0 }
+        if packed || kind == 1 {
+            if len < 4 || len > f.chunk { return f.corrupt() }
+            if kind == 1 && f.snappy && len - 4 > 65_536 { return f.corrupt() }
+            if kind == 1 && len - 4 > f.block { return if small { "minlz: decoded block is too large" } else { f.corrupt() } }
+            if is_short { return ended }
+            let told = std.bytes.load_u32_le(body, 0)
+            let from = s.text.len()
+            let data = body[4..body.len()]
+            let start: u64 = 0
+            if kind == 1 { s.text.push_bytes(data) } else {
+                let wrong = f.unpack(data, mut start, mut s.text)
+                if !wrong.is_empty() {
+                    s.text.truncate(from)
+                    return wrong
+                }
+            }
+            if masked_sum(if kind == 3 { data[start..data.len()] } else { s.text[from..s.text.len()] }) != told {
+                s.text.truncate(from)
+                return "${f.name}: corrupt input, crc mismatch"
+            }
+            s.cuts.push(s.text.len())
+        } else if kind == 0xff {
+            if len != 6 { return f.corrupt() }
+            if is_short { return ended }
+            if small {
+                if body[0..5] != b"MinLz" { return "minlz: unsupported input" }
+                let log = (body[5] & 15).to_u64() + 10
+                if body[5] >> 6 != 0 || log > 23 { return f.corrupt() }
+                f.block = 1 << log
+                f.chunk = f.block + 6
+                begin = s.text.len()
+                open = true
+            } else {
+                f.snappy = body == b"sNaPpY"
+                if !f.snappy && body != b"S2sTwO" { return f.corrupt() }
+            }
+        } else if small && kind == 0x20 {
+            if len > 10 { return f.corrupt() }
+            if is_short { return ended }
+            if len > 0 {
+                let i: u64 = 0
+                let size = uvarint(body, mut i)
+                if i != len || size != s.text.len() - begin { return f.corrupt() }
+            }
+            open = false
+            started = false
+        } else if kind <= (if small { 0x3fu8 } else { 0x7fu8 }) { return "${f.name}: unsupported input" } else if small && kind >= 0xc0 && kind <= 0xfd {
+            return "un-skippable user chunk found"
+        } else if is_short { return ended }
+    }
+    ""
+}
+
+priv fn Frame.corrupt(f: Frame) -> str { "${f.name}: corrupt input" }
+
+/// The sum of a chunk.
+@overflow(wrap)
+priv fn masked_sum(b: [u8]) -> u32 {
+    let sum = std.hash.crc32c(b)
+    (sum >> 15 | sum << 17) + 0xa282_ead8
+}
+
+/// Read a number of 7 bits a byte. Without one, `at` stays 0.
+priv fn uvarint(b: [u8], mut at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..std.num.min(b.len(), 10) {
+        if i == 9 && b[i] > 1 { return 0 }
+        v |= (b[i] & 127).to_u64() << (7 * i)
+        if b[i] < 128 {
+            at = i + 1
+            return v
+        }
+    }
+    0
+}
+
+/// Unpack a block and tell what is wrong with it. `at` is where it starts, after its size.
+priv fn Frame.unpack(f: Frame, chunk: [u8], mut at: u64, mut out: Vec<u8>) -> str {
+    let size = uvarint(chunk, mut at)
+    if at == 0 || size > 0xffff_ffff { return f.corrupt() }
+    let data = chunk[at..chunk.len()]
+    if f.snappy && size > 65_536 { return f.corrupt() }
+    if size > f.block { return if f.small { "minlz: decoded block is too large" } else { f.corrupt() } }
+    let end = out.len() + size
+    if f.small {
+        if size == 0 || size < data.len() || !unminlz_block(data, end, mut out) || out.len() != end { return f.corrupt() }
+    } else if !uns2_block(data, end, mut out) || out.len() != end { return f.corrupt() }
+    ""
+}
+
+/// A little-endian number of up to 4 bytes.
+priv fn number(b: [u8], from: u64, len: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..len { v |= b[from + i].to_u64() << (8 * i) }
+    v
+}
+
+priv fn uns2_block(b: [u8], end: u64, mut out: Vec<u8>) -> bool {
+    let base = out.len()
+    let at: u64 = 0
+    let back: u64 = 0
+    while at < b.len() {
+        let tag = b[at].to_u64()
+        at += 1
+        let more = tag >> 2
+        let extra = match tag & 3 {
+            0 => std.num.max(more, 59) - 59,
+            1 => 1,
+            2 => 2,
+            _ => 4,
+        }
+        if b.len() - at < extra { return false }
+        let len = more + 1
+        if tag & 3 == 0 {
+            if more >= 60 { len = number(b, at, extra) + 1 }
+            at += extra
+            if len > end - out.len() || len > b.len() - at { return false }
+            out.push_bytes(b[at..at + len])
+            at += len
+            continue
+        }
+        let far = number(b, at, extra)
+        at += extra
+        if tag & 3 == 1 {
+            far |= (tag & 0xe0) << 3
+            len = more & 7
+            if far == 0 {
+                // The same distance again. The length may be in the next bytes.
+                far = back
+                if len > 4 {
+                    let n = len - 4
+                    if b.len() - at < n { return false }
+                    len = number(b, at, n) + (if n == 1 { 4u64 } else if n == 2 { 256u64 } else { 65_536u64 })
+                    at += n
+                }
+            }
+            len += 4
+        }
+        back = far
+        if back == 0 || back > out.len() - base || len > end - out.len() { return false }
+        copy_back(mut out, back, len)
+    }
+    true
+}
+
+priv fn unminlz_block(b: [u8], end: u64, mut out: Vec<u8>) -> bool {
+    let base = out.len()
+    let at: u64 = 0
+    let back: u64 = 1
+    while at < b.len() {
+        let tag = b[at].to_u64()
+        let len: u64 = 0
+        let literals: u64 = 0
+        match tag & 3 {
+            0 => {
+                at += 1
+                len = (tag >> 3) + 1
+                if tag >> 3 > 28 {
+                    let n = (tag >> 3) - 28
+                    if b.len() - at < n { return false }
+                    len = number(b, at, n) + 30
+                    at += n
+                }
+                if tag & 4 == 0 {
+                    if len > end - out.len() || len > b.len() - at { return false }
+                    out.push_bytes(b[at..at + len])
+                    at += len
+                    continue
+                }
+            },
+            1 => {
+                if b.len() - at < 2 { return false }
+                back = (number(b, at, 2) >> 6) + 1
+                at += 2
+                len = (tag >> 2 & 15) + 4
+                if len == 19 {
+                    if at == b.len() { return false }
+                    len = b[at].to_u64() + 18
+                    at += 1
+                }
+            },
+            2 => {
+                if b.len() - at < 3 { return false }
+                back = number(b, at + 1, 2) + 64
+                at += 3
+                len = (tag >> 2) + 4
+                if tag >> 2 > 60 {
+                    let n = (tag >> 2) - 60
+                    if b.len() - at < n { return false }
+                    len = number(b, at, n) + 64
+                    at += n
+                }
+            },
+            _ => {
+                if b.len() - at < 4 { return false }
+                let word = number(b, at, 4)
+                literals = word >> 3 & 3
+                if word & 4 == 0 {
+                    at += 3
+                    len = 4 + (word >> 5 & 7)
+                    back = (word >> 8 & 0xffff) + 64
+                    literals += 1
+                } else {
+                    at += 4
+                    len = (word >> 5 & 63) + 4
+                    back = (word >> 11) + 65_536
+                    if len > 64 {
+                        let n = len - 64
+                        if b.len() - at < n { return false }
+                        len = number(b, at, n) + 64
+                        at += n
+                    }
+                }
+            },
+        }
+        if literals > 0 {
+            if literals > end - out.len() || literals > b.len() - at { return false }
+            out.push_bytes(b[at..at + literals])
+            at += literals
+        }
+        if back > out.len() - base || len > end - out.len() { return false }
+        copy_back(mut out, back, len)
+    }
+    true
+}

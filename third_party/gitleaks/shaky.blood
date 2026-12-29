@@ -1,0 +1,91 @@
+/// Files in a damaged 7z group whose reader goes on after a mistake. Every read there gives some text and
+/// a mistake with it, so the reads of gitleaks and of the buffer below it are followed one by one.
+namespace gitleaks
+
+/// A file in such a group, read through a buffer like `bufio.Reader`.
+struct Shaky {
+    /// The whole group, and which part of it is left to read.
+    text: [u8]
+    at: u64
+    end: u64
+    /// The places where a read ends with a mistake, and which one is next.
+    gaps: [(u64, str)]
+    gap: u64
+    /// What is left in the buffer, and the mistake that came with it.
+    from: u64
+    to: u64
+    fault: str = ""
+}
+
+/// What a read says at the end of the file.
+priv const FILE_END: str = "EOF"
+
+/// Read from the group.
+priv fn Shaky.pull(mut r: Shaky, most: u64) {
+    if r.at >= r.end {
+        r.fault = FILE_END
+        return
+    }
+    let to = std.num.min(r.at + most, r.end)
+    r.fault = ""
+    if r.gap < r.gaps.len() && r.gaps[r.gap].0 < to {
+        let (at, why) = r.gaps[r.gap]
+        to = std.num.max(at, r.at)
+        r.fault = seven_fault(why)
+        r.gap += 1
+    } else if to > r.text.len() {
+        to = std.num.max(r.text.len(), r.at)
+        r.fault = FILE_END
+    }
+    r.at = to
+    r.to = to
+}
+
+/// Scan such a file in chunks. Tells whether there was anything to scan.
+fn Detector.scan_shaky(d: Detector, mut s: Scanner, mut r: Shaky, origin: Origin, mut out: Vec<Finding>) -> bool {
+    let lines: i64 = 0
+    let start = r.at
+    while !d.is_late() {
+        let at = r.from
+        let why = ""
+        if r.from == r.to {
+            if r.fault.is_empty() { r.pull(CHUNK) }
+            why = std.mem.replace(mut r.fault, "")
+            if r.to == at {
+                if why.is_empty() || why == FILE_END { return at > start }
+                s.logs.say(.Error, "", stream_fields(origin, "could not read file: $why"))
+                return true
+            }
+        }
+        let stop = r.to
+        r.from = stop
+        if lines == 0 && binary_kind(r.text[at..stop]) is .Some(kind) {
+            s.say_binary(kind, origin)
+            return at > start
+        }
+        let read = stop
+        while true {
+            let (safe, dry) = safe_end(r.text[0..r.to], at, stop, MAX_PEEK)
+            read = safe
+            if !dry { break }
+            if r.fault.is_empty() { r.pull(READ_AHEAD) }
+            if r.to > read { continue }
+            let problem = std.mem.replace(mut r.fault, "")
+            if problem == FILE_END { break }
+            if !problem.is_empty() {
+                s.logs.say(.Error, "", stream_fields(origin, "could not read file: could not read until safe boundary: $problem"))
+                return true
+            }
+        }
+        r.from = read
+        if why.is_empty() || why == FILE_END {
+            for f in move d.detect(mut s, r.text[at..read], origin, lines + 1) { out.push(move f) }
+            if why == FILE_END { return true }
+        } else {
+            s.logs.say(.Warn, "issue reading file", [("error", Field.Text { text: why.clone() })])
+            s.logs.say(.Error, "", stream_fields(origin, why))
+        }
+        lines += std.bytes.count_byte(r.text[at..read], '\n').to_i64()
+    }
+    true
+}

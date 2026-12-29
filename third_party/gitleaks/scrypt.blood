@@ -1,0 +1,130 @@
+/// Scrypt, which makes a key from a password and takes its time and memory for that.
+namespace gitleaks
+
+priv fn hmac(key: [u8], text: [u8]) -> Vec<u8> { std.crypto.hmac_sha256(key, text).to_vec() }
+
+/// PBKDF2 with SHA-256 and one round.
+priv fn stretch(password: [u8], salt: [u8], len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u32 = 1
+    while out.len() < len {
+        let text = salt.to_vec()
+        push_u32(mut text, i)
+        out.push_bytes(hmac(password, text))
+        i += 1
+    }
+    out.truncate(len)
+    out
+}
+
+fn push_u32(mut out: Vec<u8>, v: u32) { for shift in [24u32, 16, 8, 0] { out.push((v >> shift & 255).to_u8()) } }
+
+@inline(always)
+priv fn turn_left(v: u32, n: u32) -> u32 { v << n | v >> (32 - n) }
+
+/// Mix `block` into `x`, with 8 rounds of Salsa20.
+@overflow(wrap)
+priv fn salsa(mut x: [u32; 16], block: [u32], from: u64) {
+    for i in 0u64..16u64 { x[i] = x[i] ^ block[from + i] }
+    let y = x
+    for _ in 0..4u64 {
+        // The columns, then the rows.
+        for (a, b, c, d) in [(0u64, 4u64, 8u64, 12u64), (5, 9, 13, 1), (10, 14, 2, 6), (15, 3, 7, 11), (0, 1, 2, 3), (5, 6, 7, 4), (10, 11, 8, 9), (15, 12, 13, 14)] {
+            y[b] = y[b] ^ turn_left(y[a] + y[d], 7)
+            y[c] = y[c] ^ turn_left(y[b] + y[a], 9)
+            y[d] = y[d] ^ turn_left(y[c] + y[b], 13)
+            y[a] = y[a] ^ turn_left(y[d] + y[c], 18)
+        }
+    }
+    for i in 0u64..16u64 { x[i] = x[i] + y[i] }
+}
+
+/// Mix `input`, which has 16 parts, into `out`.
+priv fn mix_blocks(input: [u32], mut out: Vec<u32>) {
+    let x: [u32; 16] = [0; 16]
+    for i in 0u64..16u64 { x[i] = input[240 + i] }
+    for k in 0..16u64 {
+        salsa(mut x, input, 16 * k)
+        let to = (k / 2 + if k % 2 == 1 { 8 } else { 0 }) * 16
+        for i in 0u64..16u64 { out[to + i] = x[i] }
+    }
+}
+
+/// A key of `len` bytes, for 32,768 rounds of blocks with 1,024 bytes, `lanes` times.
+fn scrypt(password: [u8], salt: [u8], lanes: u64, len: u64) -> Vec<u8> {
+    let rounds: u64 = 32_768
+    let bytes = stretch(password, salt, lanes * 1024)
+    let seen: Vec<u32> = Vec.filled(rounds * 256, 0u32)
+    for lane in 0..lanes {
+        let x: Vec<u32> = [std.bytes.load_u32_le(bytes, lane * 1024 + 4 * i) for i in 0..256u64]
+        let y: Vec<u32> = Vec.filled(256, 0u32)
+        for i in 0..rounds {
+            for k in 0..256u64 { seen[i * 256 + k] = x[k] }
+            mix_blocks(x, mut y)
+            std.mem.swap(mut x, mut y)
+        }
+        for _ in 0..rounds {
+            let j = (x[240].to_u64() & (rounds - 1)) * 256
+            for k in 0..256u64 { x[k] = x[k] ^ seen[j + k] }
+            mix_blocks(x, mut y)
+            std.mem.swap(mut x, mut y)
+        }
+        for i in 0..256u64 { for k in 0u32..4u32 { bytes[lane * 1024 + 4 * i + k.to_u64()] = (x[i] >> (8 * k) & 255).to_u8() } }
+    }
+    stretch(password, bytes, len)
+}
+
+priv const PASSWORD_SEED: str = "com.lyndir.masterpassword"
+
+/// What a password of this kind looks like, one letter for a kind of character.
+priv fn password_shapes(kind: str) -> str {
+    match kind {
+        "maximum" => "anoxxxxxxxxxxxxxxxxx axxxxxxxxxxxxxxxxxno",
+        "long" => "CvcvnoCvcvCvcv CvcvCvcvnoCvcv CvcvCvcvCvcvno CvccnoCvcvCvcv CvccCvcvnoCvcv CvccCvcvCvcvno CvcvnoCvccCvcv CvcvCvccnoCvcv CvcvCvccCvcvno CvcvnoCvcvCvcc CvcvCvcvnoCvcc CvcvCvcvCvccno CvccnoCvccCvcv CvccCvccnoCvcv CvccCvccCvcvno CvcvnoCvccCvcc CvcvCvccnoCvcc CvcvCvccCvccno CvccnoCvcvCvcc CvccCvcvnoCvcc CvccCvcvCvccno",
+        "medium" => "CvcnoCvc CvcCvcno",
+        "short" => "Cvcn",
+        "basic" => "aaanaaan aannaaan aaannaaa",
+        "pin" => "nnnn",
+        _ => "",
+    }
+}
+
+priv fn password_letters(kind: u8) -> str {
+    match kind {
+        'V' => "AEIOU",
+        'C' => "BCDFGHJKLMNPQRSTVWXYZ",
+        'v' => "aeiou",
+        'c' => "bcdfghjklmnpqrstvwxyz",
+        'A' => "AEIOUBCDFGHJKLMNPQRSTVWXYZ",
+        'a' => "AEIOUaeiouBCDFGHJKLMNPQRSTVWXYZbcdfghjklmnpqrstvwxyz",
+        'n' => "0123456789",
+        'o' => "@&%?,=[]_:-+*$$#!'^~;()/.",
+        _ => "AEIOUaeiouBCDFGHJKLMNPQRSTVWXYZbcdfghjklmnpqrstvwxyz0123456789!@#$$%^&*()",
+    }
+}
+
+/// The password that Master Password gives for a site.
+fn derive_password(counter: u32, kind: [u8], password: [u8], user: [u8], site: [u8]) -> Vec<u8> {
+    let shapes = password_shapes(std.text.from_utf8_lossy(kind))
+    if shapes.is_empty() {
+        let out = std.bytes.of_str("cannot find password template ")
+        out.push_bytes(kind)
+        return out
+    }
+    let salt = std.bytes.of_str(PASSWORD_SEED)
+    push_u32(mut salt, user.len().to_u32())
+    salt.push_bytes(user)
+    let text = std.bytes.of_str(PASSWORD_SEED)
+    push_u32(mut text, site.len().to_u32())
+    text.push_bytes(site)
+    push_u32(mut text, counter)
+    let seed = hmac(scrypt(password, salt, 2, 64), text)
+    let list = shapes.split(" ")
+    let shape = std.bytes.of_str(list[seed[0].to_u64() % list.len()])
+    let out: Vec<u8> = []
+    for i in 0..shape.len() {
+        let letters = std.bytes.of_str(password_letters(shape[i]))
+        out.push(letters[seed[i + 1].to_u64() % letters.len()])
+    }
+    out
+}

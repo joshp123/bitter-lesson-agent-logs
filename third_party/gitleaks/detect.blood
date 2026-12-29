@@ -1,0 +1,808 @@
+/// Runs the rules on text.
+namespace gitleaks
+
+pub struct Options {
+    /// How many layers of encoding to look through.
+    pub max_decode_depth: i64 = 5
+    /// How deep to look into archives inside archives. 0 skips archives.
+    pub max_archive_depth: i64 = 0
+    /// Skip larger files, if this isn't 0.
+    pub max_target_megabytes: i64 = 0
+    pub follow_symlinks: bool = false
+    /// Report secrets even on lines with a `gitleaks:allow` comment.
+    pub ignore_gitleaks_allow: bool = false
+    /// The percentage of every secret to hide.
+    pub redact: u64 = 0
+    /// When to stop, on the clock of `std.sys.Clock.now`. 0 is never.
+    pub deadline: u64 = 0
+}
+
+pub struct Detector {
+    pub config: Config
+    pub options: Options
+    /// Fingerprints of findings to leave out.
+    pub ignored: Set<Vec<u8>>
+    /// Findings that are already known.
+    pub baseline: Option<Vec<Finding>>
+    /// Never scanned.
+    pub baseline_path: str
+    /// Where the repository is on the web, for links.
+    pub remote: Option<Remote>
+    /// The rules to run, by place.
+    priv active: Vec<u64>
+    /// Whether text with a letter such as the Kelvin sign is the only text that needs care.
+    priv plain_words: bool
+    priv words: Words
+    /// How many bytes the longest word has.
+    priv longest_word: u64
+    /// The active rules for every word. The words after these are letters that need care.
+    priv word_rules: Vec<Vec<u32>>
+    /// Set once the deadline has passed.
+    priv expired: std.sync.Atomic<bool>
+}
+
+/// Where a piece of text comes from.
+pub struct Origin {
+    pub file: Vec<u8> = []
+    pub symlink: Vec<u8> = []
+    /// The path as it is written on Windows, which a pattern may expect there.
+    pub windows_file: Vec<u8> = []
+    pub commit: Option<Commit> = .None
+}
+
+pub struct Commit {
+    pub sha: str
+    pub author: Vec<u8>
+    pub email: Vec<u8>
+    pub date: str
+    pub message: Vec<u8>
+}
+
+/// What one thread needs to scan. It gets faster with use.
+pub struct Scanner {
+    pub logs: Logs
+    /// How many bytes were scanned.
+    pub bytes: u64
+    priv tools: Vec<Tool>
+    /// Which tool each pattern has, plus one.
+    priv slots: Vec<u32>
+    priv hits: Vec<(u32, u32)>
+    /// For every active rule, where its words start.
+    priv places: Vec<Vec<u32>>
+    /// The 7z group that is being read. Only used where `End.hold` says so.
+    flow: Flow
+}
+
+/// A pattern in the form that does the work.
+struct Tool {
+    regex: goregexp.Regexp
+    cache: goregexp.Cache
+    near: Option<goregexp.Near>
+    /// The cache for `near.from_word`, if there is one.
+    rest: Vec<goregexp.Cache>
+}
+
+/// Letters that Go or a pattern takes for an ASCII letter in another case.
+priv const ODD_LETTERS: [str; 3] = ["\u{212a}", "\u{17f}", "\u{130}"]
+
+pub fn Detector.new(move config: Config, move options: Options) -> Detector {
+    let all = [at for at in 0..config.rules.len()]
+    Detector.with_rules(move config, move options, all)
+}
+
+/// Run only the rules at these places in the config.
+pub fn Detector.with_rules(move config: Config, move options: Options, rules: Vec<u64>) -> Detector {
+    let list: Vec<str> = []
+    let word_rules: Vec<Vec<u32>> = []
+    let known = Map.new<str, u64>()
+    let plain = true
+    let longest: u64 = 0
+    for i in 0..rules.len() {
+        for word in config.rules[rules[i]].keywords {
+            for b in std.bytes.of_str(word) { if b >= 128 { plain = false } }
+            longest = std.num.max(longest, word.len())
+            if known.lookup(word) is .Some(at) {
+                if !word_rules[at].contains(i.to_u32()) { word_rules[at].push(i.to_u32()) }
+            } else {
+                known.insert(word.clone(), list.len())
+                list.push(word.clone())
+                word_rules.push([i.to_u32()])
+            }
+        }
+    }
+    for odd in ODD_LETTERS { list.push(odd.clone()) }
+    Detector {
+        config: move config, options, ignored: Set.new<Vec<u8>>(), baseline: .None, baseline_path: "", remote: .None, active: rules.clone(),
+        plain_words: plain, longest_word: longest, words: Words.new(list), word_rules,
+        expired: std.sync.Atomic.new<bool>(false),
+    }
+}
+
+pub fn Detector.scanner(d: Detector, level: Level) -> Scanner {
+    let places: Vec<Vec<u32>> = []
+    for _ in d.active { places.push([]) }
+    Scanner { logs: Logs.new(level), bytes: 0, tools: [], slots: Vec.filled(d.config.patterns, 0u32), hits: [], places, flow: Flow {} }
+}
+
+/// Whether there is no time left.
+fn Detector.is_late(d: Detector) -> bool { d.expired.load(.Relaxed) }
+
+/// How long until the deadline, or 0 if there is none.
+fn Detector.time_left(d: Detector) -> u64 needs { std.sys.Clock } {
+    if d.options.deadline == 0 { return 0 }
+    let now = std.sys.Clock.now()
+    if now < d.options.deadline { d.options.deadline - now } else { 1 }
+}
+
+/// See to it that nothing is scanned when the time is over before the start.
+fn Detector.look_at_clock(d: Detector) needs { std.sys.Clock } {
+    if d.options.deadline > 0 && std.sys.Clock.now() >= d.options.deadline { d.expired.store(true, .Relaxed) }
+}
+
+/// Wait until the work is done or the time is over.
+fn Detector.watch(d: Detector, done: std.sync.WaitFlag) needs { std.sys.Clock } {
+    while !done.is_set() {
+        if std.sys.Clock.now() >= d.options.deadline {
+            d.expired.store(true, .Relaxed)
+            done.notify_all()
+            return
+        }
+        let _ = done.wait_timeout(d.time_left())
+    }
+}
+
+/// The tool for a pattern. There is none if the pattern is bad, which the config was checked for.
+fn Scanner.tool(mut s: Scanner, p: Pattern, words: Vec<str>) -> Option<u64> {
+    if s.slots[p.id] > 0 { return .Some(s.slots[p.id].to_u64() - 1) }
+    let regex = compile(p.source) catch { BadConfig { .. } => return .None }
+    let near: Option<goregexp.Near> = if words.is_empty() { .None } else { regex.near(words) }
+    let rest: Vec<goregexp.Cache> = []
+    if near is .Some(n) && n.from_word is .Some(tail) { rest.push(goregexp.Cache.new(tail)) }
+    let cache = goregexp.Cache.new(regex)
+    s.tools.push(Tool { regex: move regex, cache: move cache, near: move near, rest: move rest })
+    s.slots[p.id] = s.tools.len().to_u32()
+    .Some(s.tools.len() - 1)
+}
+
+fn Scanner.matches(mut s: Scanner, p: Option<Pattern>, text: [u8]) -> bool {
+    let .Some(p) = p else { return false }
+    s.fits(p, text)
+}
+
+priv fn Scanner.fits(mut s: Scanner, p: Pattern, text: [u8]) -> bool {
+    let .Some(at) = s.tool(p, []) else { return false }
+    let clean = goregexp.readable(text)
+    if clean is .Some(c) { s.tools[at].is_match(c) } else { s.tools[at].is_match(text) }
+}
+
+/// Whether a pattern matches the path of a file, as it is written anywhere.
+priv fn Scanner.names_file(mut s: Scanner, p: Option<Pattern>, origin: Origin) -> bool {
+    (!origin.file.is_empty() && s.matches(p, origin.file)) || (!origin.windows_file.is_empty() && s.matches(p, origin.windows_file))
+}
+
+/// Whether a file or commit is left out, by the checks that need nothing else.
+priv fn Scanner.origin_allowed(mut s: Scanner, lists: Vec<Allowlist>, origin: Origin, note: str, rule: str) -> bool {
+    if origin.file.is_empty() && origin.commit.is_none() { return false }
+    for a in lists {
+        if a.commits.is_empty() && a.paths.is_none() { continue }
+        let commit = commit_allowed(a, origin)
+        let path = s.names_file(a.paths, origin)
+        let allowed = if a.all {
+            // The rest is checked with the finding.
+            if a.regexes.is_some() || !a.stop_words.is_empty() { continue }
+            (a.commits.is_empty() || commit) && (a.paths.is_none() || path)
+        } else {
+            commit || path
+        }
+        if allowed {
+            if s.logs.wants(.Trace) {
+                let fields = origin_fields(origin, rule)
+                fields.push(text_field("condition", if a.all { "AND" } else { "OR" }))
+                if commit { fields.push(plain_field("allowed-commit", "true")) }
+                if path { fields.push(plain_field("allowed-path", "true")) }
+                s.logs.say(.Trace, note, move fields)
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn commit_allowed(a: Allowlist, origin: Origin) -> bool {
+    if a.commits.is_empty() { return false }
+    let .Some(c) = origin.commit else { return false }
+    !c.sha.is_empty() && a.commits.contains(std.text.lower(c.sha))
+}
+
+fn origin_fields(origin: Origin, rule: str) -> Vec<(str, Field)> {
+    let out: Vec<(str, Field)> = []
+    if !rule.is_empty() { out.push(text_field("rule-id", rule)) }
+    out.push(text_field("path", origin.file))
+    if origin.commit is .Some(c) { out.push(text_field("commit", c.sha)) }
+    out
+}
+
+/// Whether an allowlist of the whole config names this path.
+pub fn Scanner.path_allowed(mut s: Scanner, d: Detector, path: [u8]) -> bool {
+    if path.is_empty() { return false }
+    for a in d.config.allowlists { if s.matches(a.paths, path) { return true } }
+    false
+}
+
+/// What is known about a piece of text while it is scanned.
+struct Piece {
+    /// The line it starts on.
+    first_line: i64
+    /// Where the line breaks are, once a match needs them.
+    breaks: Option<Vec<u32>>
+}
+
+/// Every secret in `raw`, which starts at line `first_line` of its origin.
+pub fn Detector.detect(d: Detector, mut s: Scanner, raw: [u8], origin: Origin, first_line: i64) -> Vec<Finding> {
+    s.bytes += raw.len()
+    if !origin.file.is_empty() {
+        let own: [u8] = d.config.path
+        let base: [u8] = d.baseline_path
+        if origin.file.view_of() == own || (!base.is_empty() && origin.file.view_of() == base) {
+            s.logs.say(.Trace, "skipping file: matches config or baseline path", [])
+            return []
+        }
+    }
+    if s.origin_allowed(d.config.allowlists, origin, "skipping file: global allowlist", "") { return [] }
+
+    let piece = Piece { first_line, breaks: .None }
+    let out: Vec<Finding> = []
+    d.run_rules(mut s, mut piece, raw, raw, origin, .None, mut out)
+    let decoder = Decoder { passes: [] }
+    d.run_decoded(mut s, mut piece, raw, raw, origin, mut decoder, mut out)
+    prefer_specific(move out, d.options.redact, mut s.logs)
+}
+
+/// Decode `text` and run every rule on what comes out, one layer after another.
+priv fn Detector.run_decoded(
+    d: Detector, mut s: Scanner, mut piece: Piece, raw: [u8], text: [u8], origin: Origin, mut decoder: Decoder, mut out: Vec<Finding>,
+) {
+    if decoder.passes.len().to_i64() >= d.options.max_decode_depth { return }
+    let .Some(next) = decoder.decode(text, mut s.logs) else { return }
+    d.run_rules(mut s, mut piece, raw, next, origin, .Some(decoder), mut out)
+    d.run_decoded(mut s, mut piece, raw, next, origin, mut decoder, mut out)
+}
+
+/// Run every rule on `text`, which is `raw` after the passes of `decoder`.
+priv fn Detector.run_rules(
+    d: Detector, mut s: Scanner, mut piece: Piece, raw: [u8], text: [u8], origin: Origin, decoder: Option<view Decoder>, mut out: Vec<Finding>,
+) {
+    let clean = goregexp.readable(text) ?? []
+    let view_text: [u8] = if clean.is_empty() { text } else { clean }
+    s.hits.clear()
+    d.words.find(view_text, mut s.hits)
+    let odd = false
+    for (word, start) in s.hits {
+        if word.to_u64() >= d.word_rules.len() { odd = true } else {
+            for rule in d.word_rules[word.to_u64()] { s.places[rule.to_u64()].push(start) }
+        }
+    }
+    if (odd || !d.plain_words) && !(d.plain_words && d.add_odd_places(mut s, view_text)) {
+        for i in 0..s.places.len() { s.places[i].clear() }
+        d.run_rules_slowly(mut s, mut piece, raw, text, view_text, origin, decoder, mut out)
+        return
+    }
+    for i in 0..d.active.len() {
+        if d.is_late() {
+            s.places[i].clear()
+            continue
+        }
+        let rule = d.config.rules[d.active[i]]
+        if !rule.keywords.is_empty() && s.places[i].is_empty() { continue }
+        let places = std.mem.take(mut s.places[i])
+        d.run_rule(mut s, mut piece, raw, text, view_text, rule, places, origin, decoder, false, mut out)
+        places.clear()
+        s.places[i] = move places
+    }
+}
+
+/// Add the places where a word can be that is written with a letter that only looks different. False when there are
+/// so many that looking everywhere is better.
+priv fn Detector.add_odd_places(d: Detector, mut s: Scanner, text: [u8]) -> bool {
+    let reach = 3 * d.longest_word
+    let more: Vec<u32> = []
+    let found: Vec<bool> = Vec.filled(d.active.len(), false)
+    let near: Vec<(u32, u32)> = []
+    for (word, start) in s.hits {
+        if word.to_u64() < d.word_rules.len() { continue }
+        let at = start.to_u64()
+        let letter = ODD_LETTERS[word.to_u64() - d.word_rules.len()]
+        // In lowercase, two of them are ordinary letters.
+        if letter != "\u{17f}" {
+            near.clear()
+            d.words.find(lower_bytes(text[at.saturating_sub(reach)..std.num.min(at + reach, text.len())]), mut near)
+            for (w, _) in near { if w.to_u64() < d.word_rules.len() { for rule in d.word_rules[w.to_u64()] { found[rule.to_u64()] = true } } }
+        }
+        let from = if letter == "\u{130}" { at } else { at.saturating_sub(reach) }
+        if !more.is_empty() { from = std.num.max(from, more[more.len() - 1].to_u64() + 1) }
+        for i in from..at + 1 { more.push(i.to_u32()) }
+        if more.len() > text.len() / 8 + 2 * reach { return false }
+    }
+    for i in 0..found.len() {
+        if s.places[i].is_empty() && !found[i] { continue }
+        for m in more { s.places[i].push(m) }
+        s.places[i].sort()
+    }
+    true
+}
+
+/// Like `run_rules`, for text where a word can hide behind a letter that only looks different.
+priv fn Detector.run_rules_slowly(
+    d: Detector, mut s: Scanner, mut piece: Piece, raw: [u8], text: [u8], view_text: [u8], origin: Origin, decoder: Option<view Decoder>,
+    mut out: Vec<Finding>,
+) {
+    let found: Vec<bool> = [d.config.rules[at].keywords.is_empty() for at in d.active]
+    let hits: Vec<(u32, u32)> = []
+    d.words.find(lower_bytes(text), mut hits)
+    for (word, _) in hits { if word.to_u64() < d.word_rules.len() { for rule in d.word_rules[word.to_u64()] { found[rule.to_u64()] = true } } }
+    for i in 0..d.active.len() {
+        let rule = d.config.rules[d.active[i]]
+        if found[i] { d.run_rule(mut s, mut piece, raw, text, view_text, rule, [], origin, decoder, false, mut out) }
+    }
+}
+
+/// Run one rule. `places` are where its words are, or empty when that isn't known. `nested` is for a rule that
+/// another one needs.
+priv fn Detector.run_rule(
+    d: Detector, mut s: Scanner, mut piece: Piece, raw: [u8], text: [u8], view_text: [u8], rule: Rule, places: [u32], origin: Origin,
+    decoder: Option<view Decoder>, nested: bool, mut out: Vec<Finding>,
+) {
+    if rule.skip_report && !nested { return }
+    if s.origin_allowed(rule.allowlists, origin, "skipping file: rule allowlist", rule.id) { return }
+    if rule.path is .Some(p) {
+        let fits = s.fits(p, origin.file) || (!origin.windows_file.is_empty() && s.fits(p, origin.windows_file))
+        if rule.regex.is_none() && decoder.is_none() {
+            if fits { out.push(path_finding(rule, origin)) }
+            return
+        }
+        if !fits { return }
+    }
+    let .Some(regex) = rule.regex else { return }
+    if d.options.max_target_megabytes > 0 {
+        let size = (text.len() / 1_000_000).to_i64()
+        if size > d.options.max_target_megabytes {
+            if s.logs.wants(.Debug) {
+                let fields = origin_fields(origin, rule.id)
+                fields.push(plain_field("size", "$size"))
+                fields.push(plain_field("max-size", "${d.options.max_target_megabytes}"))
+                s.logs.say(.Debug, "skipping fragment: size", move fields)
+            }
+            return
+        }
+    }
+    let .Some(tool) = s.tool(regex, rule.keywords) else { return }
+    let matches = s.tools[tool].find(view_text, places)
+    if matches.is_empty() { return }
+    let mine: Vec<Finding> = []
+    for (start, end) in matches {
+        if d.check(mut s, mut piece, raw, text, view_text, rule, tool, (start, end), origin, decoder) is .Some(f) { mine.push(move f) }
+    }
+    if nested || rule.required.is_empty() {
+        for f in move mine { out.push(move f) }
+        return
+    }
+    d.add_required(mut s, mut piece, raw, text, view_text, rule, origin, decoder, move mine, mut out)
+}
+
+/// Every match in `text`, looking only near the rule's words when that is enough.
+fn Tool.find(mut t: Tool, text: [u8], places: [u32]) -> Vec<(u64, u64)> {
+    if t.near is .Some(near) && !places.is_empty() {
+        return t.regex.find_near(near, mut t.cache, mut t.rest, text, places)
+    }
+    t.regex.find_all(mut t.cache, text)
+}
+
+priv fn Tool.is_match(mut t: Tool, text: [u8]) -> bool { t.regex.is_match(mut t.cache, text) }
+priv fn Tool.groups_in(mut t: Tool, text: [u8]) -> Vec<Option<(u64, u64)>> { t.regex.groups_in(mut t.cache, text) }
+
+priv fn blank_finding(rule: Rule, origin: Origin) -> Finding {
+    let f = Finding {
+        rule: rule.id.clone(), description: rule.description.clone(), start_line: 0, end_line: 0, start_column: 0, end_column: 0,
+        line: [], matched: [], secret: [], file: origin.file.clone(), symlink: origin.symlink.clone(), commit: "", link: [],
+        entropy: 0.0f32, author: [], email: [], date: "", message: [], tags: rule.tags.clone(), fingerprint: [], required: [],
+    }
+    if origin.commit is .Some(c) {
+        f.commit = c.sha.clone()
+        f.author = c.author.clone()
+        f.email = c.email.clone()
+        f.date = c.date.clone()
+        f.message = c.message.clone()
+    }
+    f
+}
+
+priv fn path_finding(rule: Rule, origin: Origin) -> Finding {
+    let f = blank_finding(rule, origin)
+    f.matched = std.bytes.of_str("file detected: ")
+    f.matched.push_bytes(origin.file)
+    f
+}
+
+/// Turn a match into a finding, unless something speaks against it.
+priv fn Detector.check(
+    d: Detector, mut s: Scanner, mut piece: Piece, raw: [u8], text: [u8], view_text: [u8], rule: Rule, tool: u64, found: (u64, u64),
+    origin: Origin, decoder: Option<view Decoder>,
+) -> Option<Finding> {
+    let (start, end) = found
+    let from = start
+    let to = end
+    while from < to && text[from] == '\n' { from += 1 }
+    while to > from && text[to - 1] == '\n' { to -= 1 }
+    let secret: [u8] = text[from..to]
+
+    let touching: Vec<u64> = []
+    let tags: Vec<str> = []
+    if decoder is .Some(dec) {
+        touching = dec.touching(start, end)
+        // Otherwise an earlier pass has found it.
+        if touching.is_empty() { return .None }
+        let (a, b) = dec.adjust(touching, start, end)
+        start = a
+        end = b
+        tags = dec.tags(touching)
+    } else {
+        end = start + secret.len()
+    }
+    let place = piece.locate(raw, start, end)
+    if end > place.line_end { place.line_end = end }
+
+    let f = blank_finding(rule, origin)
+    f.start_line = piece.first_line + place.start_line
+    f.end_line = piece.first_line + place.end_line
+    f.start_column = place.start_column
+    f.end_column = place.end_column
+    f.line = raw[std.num.min(place.line_start, place.line_end)..std.num.min(place.line_end, raw.len())].to_vec()
+    f.matched = secret.to_vec()
+    for tag in tags { f.tags.push(tag.clone()) }
+    if !d.options.ignore_gitleaks_allow && index_of(f.line, "gitleaks:allow").is_some() {
+        s.skip_note(rule, origin, secret, "skipping finding: 'gitleaks:allow' signature", [])
+        return .None
+    }
+
+    let value: [u8] = secret
+    let pick = s.pick_group(rule, tool, view_text[from..to])
+    match pick {
+        .Whole => {},
+        .Group { from: a, to: b } => value = secret[a..b],
+        .Nothing => return .None,
+    }
+    f.secret = value.to_vec()
+
+    let random = entropy(value)
+    f.entropy = random.to_f32()
+    if rule.entropy != 0.0 && random <= rule.entropy {
+        if s.logs.wants(.Trace) {
+            s.skip_note(rule, origin, value, "skipping finding: low entropy", [plain_field("entropy", go_f32(f.entropy))])
+        }
+        return .None
+    }
+
+    let line: [u8] = f.line
+    if decoder is .Some(dec) {
+        let now = dec.lines(touching, text)
+        if !now.is_empty() { line = now }
+    }
+    if s.finding_allowed(d.config.allowlists, f, line, origin, rule, "skipping finding: global allowlist") { return .None }
+    if s.finding_allowed(rule.allowlists, f, line, origin, rule, "skipping finding: rule allowlist") { return .None }
+    .Some(f)
+}
+
+priv fn Scanner.skip_note(mut s: Scanner, rule: Rule, origin: Origin, secret: [u8], note: str, more: Vec<(str, Field)>) {
+    if !s.logs.wants(.Trace) { return }
+    let fields = origin_fields(origin, rule.id)
+    fields.push(text_field("finding", secret))
+    for x in more { fields.push(x.clone()) }
+    s.logs.say(.Trace, note, move fields)
+}
+
+priv enum Pick {
+    Whole,
+    Group { from: u64, to: u64 },
+    /// The config names a group that isn't there.
+    Nothing,
+}
+
+/// Which part of a match is the secret.
+priv fn Scanner.pick_group(mut s: Scanner, rule: Rule, tool: u64, secret: [u8]) -> Pick {
+    if s.tools[tool].regex.groups == 0 { return .Whole }
+    let groups = s.tools[tool].groups_in(secret)
+    if groups.len() < 2 { return .Whole }
+    if rule.secret_group > 0 {
+        let at = rule.secret_group.to_u64()
+        if at >= groups.len() { return .Nothing }
+        return if groups[at] is .Some((from, to)) { .Group { from, to } } else { .Group { from: 0, to: 0 } }
+    }
+    for i in 1..groups.len() { if groups[i] is .Some((from, to)) && to > from { return .Group { from, to } } }
+    .Whole
+}
+
+/// Whether an allowlist speaks for a finding. `line` is the line it is on, decoded.
+priv fn Scanner.finding_allowed(
+    mut s: Scanner, lists: Vec<Allowlist>, f: Finding, line: [u8], origin: Origin, rule: Rule, note: str,
+) -> bool {
+    for a in lists {
+        let target: [u8] = match a.target { .Secret => f.secret, .Match => f.matched, .Line => line }
+        let regex = !target.is_empty() && s.matches(a.regexes, target)
+        let enough = regex && !a.all && !s.logs.wants(.Trace)
+        let word: Option<str> = if a.stop_words.is_empty() || enough { .None } else { stop_word(a.stop_words, f.secret, s.logs.wants(.Trace)) }
+        let commit = false
+        let path = false
+        let allowed = regex || word.is_some()
+        if a.all {
+            commit = commit_allowed(a, origin)
+            path = s.names_file(a.paths, origin)
+            allowed = (a.commits.is_empty() || commit) && (a.paths.is_none() || path) && (a.regexes.is_none() || regex)
+                && (a.stop_words.is_empty() || word.is_some())
+        }
+        if !allowed { continue }
+        if s.logs.wants(.Trace) {
+            let more: Vec<(str, Field)> = [text_field("condition", if a.all { "AND" } else { "OR" })]
+            if commit { more.push(text_field("allowed-commit", "")) }
+            if path { more.push(plain_field("allowed-path", "true")) }
+            if regex { more.push(plain_field("allowed-regex", "true")) }
+            if word is .Some(w) { more.push(text_field("allowed-stopword", w)) }
+            s.skip_note(rule, origin, f.secret, note, more)
+        }
+        return true
+    }
+    false
+}
+
+/// One of `words` that is in `secret`, in any case. With `first`, it is the longest of those that end
+/// first, which takes longer to find.
+priv fn stop_word(words: Vec<str>, secret: [u8], first: bool) -> Option<str> {
+    let low = lower_bytes(secret)
+    let present: [bool; 256] = [false; 256]
+    for b in low { present[b.to_u64()] = true }
+    let best: Option<str> = .None
+    let best_end: u64 = 0
+    for word in words {
+        if !word.is_empty() && !present[word.byte(0).to_u64()] { continue }
+        let at = index_of(low, word) ?? continue
+        if !first { return .Some(word.clone()) }
+        let end = at + word.len()
+        if best is .Some(old) && (end > best_end || (end == best_end && word.len() < old.len())) { continue }
+        best = .Some(word.clone())
+        best_end = end
+    }
+    best
+}
+
+@derive(Copy)
+priv struct Place {
+    start_line: i64
+    end_line: i64
+    start_column: i64
+    end_column: i64
+    line_start: u64
+    line_end: u64
+}
+
+/// The lines and columns of a match. Columns count from 1, and after the first line from the line
+/// break before it.
+fn Piece.locate(mut p: Piece, raw: [u8], start: u64, end: u64) -> Place {
+    if p.breaks.is_none() {
+        let list: Vec<u32> = []
+        let at: u64 = 0
+        while true {
+            at = std.bytes.find_byte(raw, at, raw.len(), '\n')
+            if at == raw.len() { break }
+            list.push(at.to_u32())
+            at += 1
+        }
+        if list.is_empty() { list.push(raw.len().to_u32()) }
+        p.breaks = .Some(list)
+    }
+    let place = Place { start_line: 0, end_line: 0, start_column: 0, end_column: 0, line_start: 0, line_end: 0 }
+    let .Some(breaks) = p.breaks else { return place }
+    // The first break after the start, and the first one at or after the end.
+    let a = first_from(breaks, start + 1)
+    let b = first_from(breaks, end)
+    let last = breaks.len()
+    let ends = b < last && break_before(breaks, b) < end
+    if a < last {
+        place = Place {
+            start_line: a.to_i64(), end_line: a.to_i64(), start_column: (start - break_before(breaks, a)).to_i64() + 1, end_column: 0,
+            line_start: break_before(breaks, a), line_end: breaks[a].to_u64(),
+        }
+        if ends {
+            place.end_column = (end - break_before(breaks, b)).to_i64()
+            if b >= a {
+                place.end_line = b.to_i64()
+                place.line_end = breaks[b].to_u64()
+            }
+        }
+        return place
+    }
+    // The match is after the last line break.
+    let base = breaks[last - 1].to_i64()
+    let stop = end
+    while stop < raw.len() && raw[stop] != '\n' && raw[stop] != '\r' { stop += 1 }
+    Place {
+        start_line: last.to_i64(), end_line: last.to_i64(), start_column: start.to_i64() - base + 1, end_column: end.to_i64() - base,
+        line_start: 0, line_end: stop,
+    }
+}
+
+priv fn break_before(breaks: Vec<u32>, i: u64) -> u64 { if i == 0 { 0 } else { breaks[i - 1].to_u64() } }
+
+/// The place of the first value that is at least `at`.
+priv fn first_from(sorted: Vec<u32>, at: u64) -> u64 {
+    let low: u64 = 0
+    let high = sorted.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if sorted[mid].to_u64() < at { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+/// Keep the findings that have everything their rule requires nearby.
+priv fn Detector.add_required(
+    d: Detector, mut s: Scanner, mut piece: Piece, raw: [u8], text: [u8], view_text: [u8], rule: Rule, origin: Origin,
+    decoder: Option<view Decoder>, move mine: Vec<Finding>, mut out: Vec<Finding>,
+) {
+    if mine.is_empty() {
+        s.logs.say(.Debug, "no primary findings to process for required rules", origin_fields(origin, rule.id))
+        return
+    }
+    let others: Vec<Vec<Finding>> = []
+    for need in rule.required {
+        let found: Vec<Finding> = []
+        if d.active_rule(need.rule) is .Some(at) {
+            d.run_rule(mut s, mut piece, raw, text, view_text, d.config.rules[at], [], origin, decoder, true, mut found)
+            if s.logs.wants(.Debug) {
+                let fields = origin_fields(origin, rule.id)
+                fields.push(text_field("rule-id", need.rule))
+                fields.push(plain_field("findings", "${found.len()}"))
+                s.logs.say(.Debug, "collected required rule findings", move fields)
+            }
+        } else {
+            let fields = origin_fields(origin, rule.id)
+            fields.push(text_field("rule-id", need.rule))
+            s.logs.say(.Error, "required rule not found in config", move fields)
+        }
+        others.push(move found)
+    }
+    for f in move mine {
+        let near: Vec<RequiredFinding> = []
+        for i in 0..others.len() {
+            for o in others[i] {
+                if !within(f, o, rule.required[i]) { continue }
+                near.push(RequiredFinding {
+                    rule: o.rule.clone(), start_line: o.start_line, end_line: o.end_line, start_column: o.start_column,
+                    end_column: o.end_column, line: o.line.clone(), matched: o.matched.clone(), secret: o.secret.clone(),
+                })
+            }
+        }
+        let complete = !near.is_empty()
+        for need in rule.required {
+            let has = false
+            for o in near { if o.rule == need.rule { has = true } }
+            if !has { complete = false }
+        }
+        if !complete { continue }
+        if s.logs.wants(.Debug) {
+            let fields = origin_fields(origin, rule.id)
+            fields.push(text_field("primary-rule", rule.id))
+            fields.push(plain_field("primary-line", "${f.start_line}"))
+            fields.push(plain_field("auxiliary-count", "${near.len()}"))
+            s.logs.say(.Debug, "multi-part rule satisfied", move fields)
+        }
+        f.required = move near
+        out.push(move f)
+    }
+}
+
+priv fn Detector.active_rule(d: Detector, id: str) -> Option<u64> {
+    let .Some(at) = d.config.places.lookup(id) else { return .None }
+    if d.active.contains(at) { .Some(at) } else { .None }
+}
+
+priv fn within(f: Finding, o: Finding, need: Required) -> bool {
+    if need.within_lines is .Some(n) && std.i64.abs(f.start_line - o.start_line) > n { return false }
+    if need.within_columns is .Some(n) && std.i64.abs(f.start_column - o.start_column) > n { return false }
+    true
+}
+
+/// Drop what a generic rule found when a specific one found it too, and hide the secrets.
+priv fn prefer_specific(move all: Vec<Finding>, redact: u64, mut logs: Logs) -> Vec<Finding> {
+    let keep: Vec<bool> = []
+    for f in all {
+        let include = true
+        if is_generic(f.rule) {
+            for o in all {
+                if f.start_line == o.start_line && f.commit == o.commit && f.rule != o.rule && index_of(o.secret, f.secret).is_some()
+                    && !is_generic(o.rule)
+                {
+                    if logs.wants(.Trace) {
+                        let mine = std.text.from_utf8_lossy(replace_all(f.matched, f.secret, "REDACTED"))
+                        let better = std.text.from_utf8_lossy(replace_all(o.matched, o.secret, "REDACTED"))
+                        logs.say(.Trace, "skipping ${f.rule} finding ($mine), ${o.rule} rule takes precedence ($better)", [])
+                    }
+                    include = false
+                    break
+                }
+            }
+        }
+        keep.push(include)
+    }
+    let out: Vec<Finding> = []
+    let i: u64 = 0
+    for f in move all {
+        if keep[i] {
+            if redact > 0 { f.redact(redact) }
+            out.push(move f)
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn is_generic(rule: str) -> bool { std.text.lower(rule).contains("generic") }
+
+/// Give a finding its fingerprint, and say whether it is one to report.
+pub fn Detector.accepts(d: Detector, mut f: Finding, mut logs: Logs) -> bool {
+    let global = f.file.clone()
+    global.push_bytes(":${f.rule}:${f.start_line}")
+    f.fingerprint = global.clone()
+    if !f.commit.is_empty() {
+        f.fingerprint = std.bytes.of_str("${f.commit}:")
+        f.fingerprint.push_bytes(global)
+    }
+    if d.ignored.contains(global) {
+        logs.say(.Debug, "skipping finding: global fingerprint", [text_field("finding", f.secret), text_field("fingerprint", global)])
+        return false
+    }
+    if !f.commit.is_empty() && d.ignored.contains(f.fingerprint) {
+        logs.say(.Debug, "skipping finding: fingerprint", [text_field("finding", f.secret), text_field("fingerprint", f.fingerprint)])
+        return false
+    }
+    if d.baseline is .Some(known) && !is_new(f, d.options.redact, known) {
+        logs.say(.Debug, "skipping finding: baseline", [text_field("finding", f.secret), text_field("fingerprint", f.fingerprint)])
+        return false
+    }
+    if d.remote is .Some(r) { f.link = r.link(f) }
+    true
+}
+
+/// Whether none of the known findings is this one.
+pub fn is_new(f: Finding, redact: u64, known: Vec<Finding>) -> bool {
+    for b in known {
+        let same = f.rule == b.rule && f.description == b.description && f.start_line == b.start_line && f.end_line == b.end_line
+            && f.start_column == b.start_column && f.end_column == b.end_column
+            && (redact > 0 || (f.matched == b.matched && f.secret == b.secret)) && f.file == b.file && f.commit == b.commit
+            && f.author == b.author && f.email == b.email && f.date == b.date && f.message == b.message && f.entropy == b.entropy
+        if same { return false }
+    }
+    true
+}
+
+/// Read the lines of a `.gitleaksignore`.
+pub fn Detector.ignore(mut d: Detector, text: [u8], mut logs: Logs) {
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        let line: [u8] = trim_space(text[at..end])
+        at = end + 1
+        if line.is_empty() || line[0] == '#' { continue }
+        let colons: u64 = 0
+        for b in line { if b == ':' { colons += 1 } }
+        let entry = line.to_vec()
+        if colons == 2 || colons == 3 {
+            // Paths in it may be from Windows.
+            let part: u64 = 0
+            for i in 0..entry.len() {
+                if entry[i] == ':' { part += 1 } else if entry[i] == '\\' && part == colons - 2 { entry[i] = '/' }
+            }
+        } else {
+            logs.say(.Warn, "Invalid .gitleaksignore entry", [text_field("fingerprint", line)])
+        }
+        d.ignored.insert(move entry)
+    }
+}

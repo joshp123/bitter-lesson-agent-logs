@@ -1,0 +1,217 @@
+/// The C calls that std has no byte-exact wrapper for.
+namespace gitleaks
+
+pub shareable extern service FileSys {
+    fn readlink(path: std.ffi.CStr, mut out: [u8]) -> i64 fails { std.os.Errno } = "readlink";
+    fn getcwd(mut out: [u8]) -> u64 = "getcwd";
+}
+
+/// What Go calls an error of the operating system.
+pub fn go_errno(code: i32) -> str {
+    let text = (std.os.Errno { code }).message()
+    if text.is_empty() { return text }
+    "${std.text.lower(text[0..1])}${text[1..text.len()]}"
+}
+
+pub fn working_dir() -> Vec<u8> needs { FileSys } {
+    let out: [u8; 4096] = [0u8; 4096]
+    let found = FileSys.getcwd(mut out[0..4096])
+    if found == 0 { return std.bytes.of_str("/") }
+    out[0..std.bytes.find_byte(out[0..4096], 0, 4096, 0)].to_vec()
+}
+
+fn read_link(path: [u8]) -> Vec<u8> needs { FileSys } fails { std.os.Errno } {
+    let out: [u8; 4096] = [0u8; 4096]
+    let n: i64 = provide { std.mem.Arena } {
+        let name = try { std.ffi.CStr.from_bytes(path)? } catch { std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL } }
+        FileSys.readlink(name, mut out[0..4096])?
+    }
+    out[0..n.to_u64()].to_vec()
+}
+
+pub fn is_folder(st: std.sys.CStat) -> bool { std.sys.stat_mode(st) & 0o170000 == 0o040000 }
+fn is_link(st: std.sys.CStat) -> bool { std.sys.stat_mode(st) & 0o170000 == 0o120000 }
+
+/// The shortest path that means the same, like Go's `filepath.Clean`.
+pub fn clean_path(path: [u8]) -> Vec<u8> {
+    let rooted = !path.is_empty() && path[0] == '/'
+    let out: Vec<u8> = if rooted { ['/'] } else { [] }
+    // Where `..` can't go back any further.
+    let floor = out.len()
+    let at: u64 = 0
+    while at < path.len() {
+        if path[at] == '/' {
+            at += 1
+            continue
+        }
+        let end = std.bytes.find_byte(path, at, path.len(), '/')
+        let part: [u8] = path[at..end]
+        at = end
+        if part.len() == 1 && part[0] == '.' { continue }
+        if part.len() == 2 && part[0] == '.' && part[1] == '.' {
+            if out.len() > floor {
+                let cut = out.len()
+                while cut > floor && out[cut - 1] != '/' { cut -= 1 }
+                out.truncate(if cut > floor { cut - 1 } else { floor })
+                continue
+            }
+            if rooted { continue }
+            if !out.is_empty() { out.push('/') }
+            out.push_bytes(part)
+            floor = out.len()
+            continue
+        }
+        if !out.is_empty() && out[out.len() - 1] != '/' { out.push('/') }
+        out.push_bytes(part)
+    }
+    if out.is_empty() { out.push('.') }
+    out
+}
+
+/// `name` in the folder `dir`, like Go's `filepath.Join`.
+pub fn join_path(dir: [u8], name: [u8]) -> Vec<u8> {
+    if dir.is_empty() { return if name.is_empty() { [] } else { clean_path(name) } }
+    let out = dir.to_vec()
+    out.push('/')
+    out.push_bytes(name)
+    clean_path(out)
+}
+
+/// Why a path leads nowhere, as Go tells it.
+pub struct BadPath { pub message: str }
+
+priv fn bad_path(what: str, path: [u8], code: i32) -> BadPath {
+    BadPath { message: "$what ${goregexp.lossy(path)}: ${go_errno(code)}" }
+}
+
+/// `path` with every symlink followed, like Go's `filepath.EvalSymlinks`. A relative path stays
+/// relative.
+fn follow_links(from: [u8]) -> Vec<u8> needs { std.os.Libc, FileSys } fails { BadPath } {
+    let path = from.to_vec()
+    let rooted = !path.is_empty() && path[0] == '/'
+    let dest: Vec<u8> = if rooted { ['/'] } else { [] }
+    let base = dest.len()
+    let links: u64 = 0
+    let end = base
+    while end < path.len() {
+        let start = end
+        while start < path.len() && path[start] == '/' { start += 1 }
+        end = std.bytes.find_byte(path, start, path.len(), '/')
+        if end == start { break }
+        let part = path[start..end].to_vec()
+        if part.len() == 1 && part[0] == '.' { continue }
+        if part.len() == 2 && part[0] == '.' && part[1] == '.' {
+            let cut = last_slash(dest, base)
+            if cut is .Some(r) && !(dest.len() == r + 3 && dest[r + 1] == '.' && dest[r + 2] == '.') { dest.truncate(r) } else {
+                if dest.len() > base { dest.push('/') }
+                dest.push_bytes(part)
+            }
+            continue
+        }
+        if !dest.is_empty() && dest[dest.len() - 1] != '/' { dest.push('/') }
+        dest.push_bytes(part)
+        let st = try { std.os.lstat_bytes(dest)? } catch { std.os.Errno { code } => fail bad_path("lstat", dest, code) }
+        if !is_link(st) {
+            if !is_folder(st) && end < path.len() { fail BadPath { message: "not a directory" } }
+            continue
+        }
+        links += 1
+        if links > 255 { fail BadPath { message: "EvalSymlinks: too many links" } }
+        let link = try { read_link(dest)? } catch { std.os.Errno { code } => fail bad_path("readlink", dest, code) }
+        let rest = path[end..path.len()].to_vec()
+        let absolute = !link.is_empty() && link[0] == '/'
+        path = move link
+        path.push_bytes(rest)
+        if absolute {
+            dest = ['/']
+            base = 1
+            end = 1
+        } else {
+            dest.truncate(last_slash(dest, base) ?? base)
+            end = 0
+        }
+    }
+    clean_path(dest)
+}
+
+priv fn last_slash(path: [u8], from: u64) -> Option<u64> {
+    let at = path.len()
+    while at > from {
+        at -= 1
+        if path[at] == '/' { return .Some(at) }
+    }
+    .None
+}
+
+/// `path` from the root of the file system, like Go's `filepath.Abs`.
+pub fn absolute_path(path: [u8]) -> Vec<u8> needs { FileSys } {
+    if !path.is_empty() && path[0] == '/' { return clean_path(path) }
+    join_path(working_dir(), path)
+}
+
+/// The way from the folder `base` to `to`, both absolute, like Go's `filepath.Rel`.
+pub fn relative_path(base: [u8], to: [u8]) -> Vec<u8> {
+    if base == to { return ['.'] }
+    let from: [u8] = if base.len() == 1 { base[0..0] } else { base }
+    // Up to here both are the same, in whole names.
+    let same: u64 = 0
+    let i: u64 = 0
+    while true {
+        let from_ends = i >= from.len() || from[i] == '/'
+        let to_ends = i >= to.len() || to[i] == '/'
+        if from_ends && to_ends { same = i }
+        if i >= from.len() || i >= to.len() || from[i] != to[i] { break }
+        i += 1
+    }
+    let out: Vec<u8> = []
+    for b in from[same..from.len()] {
+        if b != '/' { continue }
+        if !out.is_empty() { out.push('/') }
+        out.push_str("..")
+    }
+    let rest: [u8] = to[std.num.min(same + 1, to.len())..to.len()]
+    if !out.is_empty() && !rest.is_empty() { out.push('/') }
+    out.push_bytes(rest)
+    out
+}
+
+/// Make a folder and those it is in, like Go's `os.MkdirAll`.
+pub fn make_folders(path: [u8]) needs { std.os.Libc } fails { BadPath } {
+    let known = try { std.os.stat_bytes(path)? } catch {
+        std.os.Errno { .. } => {
+            let end = path.len()
+            while end > 0 && path[end - 1] == '/' { end -= 1 }
+            while end > 0 && path[end - 1] != '/' { end -= 1 }
+            while end > 0 && path[end - 1] == '/' { end -= 1 }
+            if end > 0 { make_folders(path[0..end])? }
+            try { std.os.mkdir_bytes(path, 0o755)? } catch {
+                std.os.Errno { code } => {
+                    let there = try { is_folder(std.os.lstat_bytes(path)?) } catch { std.os.Errno { .. } => false }
+                    if !there { fail bad_path("mkdir", path, code) }
+                },
+            }
+            return
+        },
+    }
+    if !is_folder(known) { fail BadPath { message: "mkdir ${goregexp.lossy(path)}: not a directory" } }
+}
+
+/// Whether there is something at `path` that isn't a folder.
+pub fn is_file(path: [u8]) -> bool needs { std.os.Libc } {
+    try { !is_folder(std.os.stat_bytes(path)?) } catch { std.os.Errno { .. } => false }
+}
+
+/// Whether there is anything at `path`, unless it can't be told.
+pub fn exists(path: [u8]) -> bool needs { std.os.Libc } {
+    try {
+        let _ = std.os.stat_bytes(path)?
+        true
+    } catch { std.os.Errno { code } => code != std.os.ENOENT && code != std.os.ENOTDIR }
+}
+
+pub fn read_file(path: [u8]) -> Vec<u8> needs { std.os.Libc } fails { std.os.Errno } {
+    let out: Vec<u8> = Vec.filled(65536, 0u8)
+    let len = read_whole(path, mut out)?
+    out.truncate(len)
+    out
+}

@@ -1,5 +1,8 @@
 # How it works
 
+> [!NOTE]
+> This page documents the stable **v0.1 Go shipper and projector (`main`)**. For the composable Blood `v0.0.25` archive primitives on `blood-primitives`, see [DESIGN.md](../DESIGN.md) and [docs/blood-primitives.md](blood-primitives.md).
+
 Two programs and a skill. `bitter-lesson-agent-logs-ship` copies raw logs, `bitter-lesson-agent-logs` turns them into text, and the skill tells agents how to search the text.
 
 ## The two folders

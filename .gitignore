@@ -2,3 +2,8 @@ result
 result-*
 proof/
 dist/
+target/
+.blood/
+.blood-db/
+*.o
+*.dSYM/

@@ -1,0 +1,1520 @@
+namespace bitter_logs
+
+// Lossless byte-exact `read` (regular files, untouched .zst, symlinks, empty dirs,
+// and standalone segmented SQLite snapshots verified with PRAGMA integrity_check)
+// and full cryptographic `verify` (including strict HEAD reconciliation).
+
+@derive(Copy, Eq, Show)
+pub struct VerifySummary {
+    pub streams_verified: u64
+    pub manifests_verified: u64
+    pub packs_verified: u64
+    pub files_verified: u64
+    pub sqlite_dbs_verified: u64
+    pub gaps_observed: u64
+}
+
+priv fn validate_rel_path(rel: str) fails { Error } {
+    if rel.is_empty() || rel.starts_with("/") || rel.contains("\0") {
+        fail error(.UnsafeRelativePath, "unsafe relative path: ${rel}")
+    }
+    for p in rel.split("/") {
+        if p.is_empty() || p == "." || p == ".." {
+            fail error(.UnsafeRelativePath, "path traversal segment in: ${rel}")
+        }
+    }
+}
+
+// Checks that every ancestor component under `out_dir` is NOT a symlink (preventing
+// symlink escape) and that the leaf does NOT collide between file and directory
+// (never recursively deleting an existing directory!). Read-only validation before Phase 2.
+priv fn check_safe_target_path(
+    out_dir: str,
+    rel_path: str,
+    target_is_dir: bool,
+    target_is_symlink: bool,
+) -> str needs { std.sys.Fs } fails { Error } {
+    validate_rel_path(rel_path)?
+    let parts = rel_path.split("/")
+    let cur = out_dir.clone()
+    for i in 0u64..parts.len() {
+        let is_last = i + 1u64 == parts.len()
+        cur = "${cur}/${parts[i]}"
+        let exists = std.sys.Fs.exists(cur) catch {
+            std.sys.IoError { path, .. } => fail error(.Io, "exists check failed: ${path}")
+        }
+        if exists {
+            let st = std.sys.Fs.lstat(cur) catch {
+                std.sys.IoError { path, .. } => fail error(.Io, "lstat failed: ${path}")
+            }
+            if !is_last {
+                if st.kind is .Symlink {
+                    fail error(.UnsafeRelativePath, "refusing to traverse symlink ancestor during restore: ${cur}")
+                }
+                if !(st.kind is .Dir) {
+                    fail error(.UnsafeRelativePath, "ancestor path collides with non-directory: ${cur}")
+                }
+            } else {
+                if target_is_dir && !(st.kind is .Dir) {
+                    fail error(.UnsafeRelativePath, "directory restore collides with existing non-directory: ${cur}")
+                }
+                if !target_is_dir && !target_is_symlink && (st.kind is .Dir) {
+                    fail error(.UnsafeRelativePath, "file restore collides with existing directory: ${cur}")
+                }
+                if target_is_symlink && (st.kind is .Dir) {
+                    fail error(.UnsafeRelativePath, "symlink restore collides with existing directory: ${cur}")
+                }
+            }
+        }
+    }
+    cur
+}
+
+priv fn remove_file_if_exists(path: str) needs { std.sys.Fs } {
+    let _removed = (try std.sys.Fs.remove(path)).is_ok()
+}
+
+priv fn remove_tree_best_effort(path: str) needs { std.sys.Fs } {
+    let _removed = (try std.sys.Fs.remove_tree(path)).is_ok()
+}
+
+pub fn load_verified_pack(
+    repo_dir: str,
+    pack_id: str,
+    mut pack_cache: Map<str, Vec<u8>>,
+    mut telemetry: TelemetryRun,
+) needs { Native, std.sys.Fs } fails { Error } {
+    if pack_cache.contains(pack_id) {
+        return
+    }
+    // Keep pack cache bounded (2 packs max, <= ~64 MiB) so multi-GiB restores,
+    // verification, and projections stay strictly O(1) RAM.
+    if pack_cache.len() >= 2u64 {
+        pack_cache.clear()
+    }
+    let pbytes = std.sys.Fs.read(pack_file_path(repo_dir, pack_id)) catch {
+        std.sys.IoError { path, .. } => fail error(.MissingReferencedPack, "missing pack: ${path}")
+    }
+    telemetry.logical_bytes_read += pbytes.len()
+    let parsed = parse_and_verify_pack_envelope(pbytes.view_of())?
+    if parsed.footer.pack_id != pack_id {
+        fail error(.CorruptPack, "pack_id mismatch inside footer")
+    }
+    let raw = decompress_pack_payload(pbytes.view_of(), parsed)?
+    pack_cache.insert(pack_id.clone(), raw)
+}
+
+// Verifies a pack in full once (recording it in `verified_packs` and `summary.packs_verified`)
+// and caches its decompressed payload in `pack_cache` so `verify` never reads or decompresses
+// the same pack twice.
+priv fn verify_pack_into_cache(
+    repo_dir: str,
+    pack_id: str,
+    mut verified_packs: Set<str>,
+    mut pack_cache: Map<str, Vec<u8>>,
+    mut summary: VerifySummary,
+    mut telemetry: TelemetryRun,
+) needs { Native, std.sys.Fs } fails { Error } {
+    if verified_packs.insert(pack_id.clone()) {
+        if pack_cache.len() >= 2u64 {
+            pack_cache.clear()
+        }
+        let pbytes = std.sys.Fs.read(pack_file_path(repo_dir, pack_id)) catch {
+            std.sys.IoError { path, .. } => fail error(.MissingReferencedPack, "missing pack: ${path}")
+        }
+        telemetry.logical_bytes_read += pbytes.len()
+        let (_footer, raw) = verify_pack_full_returning_payload(pbytes.view_of(), pack_id)?
+        summary.packs_verified += 1
+        pack_cache.insert(pack_id.clone(), raw)
+        return
+    }
+    load_verified_pack(repo_dir, pack_id, mut pack_cache, mut telemetry)?
+}
+
+pub fn load_chunk_bytes_from_repo(
+    repo_dir: str,
+    ch: ChunkRef,
+    mut pack_cache: Map<str, Vec<u8>>,
+    mut telemetry: TelemetryRun,
+) -> Vec<u8> needs { Native, std.sys.Fs } fails { Error } {
+    load_verified_pack(repo_dir, ch.pack_id, mut pack_cache, mut telemetry)?
+    let .Some(raw_pack) = pack_cache.get_view(ch.pack_id) else {
+        fail error(.CorruptPack, "pack missing from cache")
+    }
+    if ch.pack_offset + ch.raw_length > raw_pack.len() {
+        fail error(.ChunkMismatch, "chunk bounds exceed pack size")
+    }
+    let slice = raw_pack.view_of()[ch.pack_offset..ch.pack_offset + ch.raw_length]
+    if blake3_hex(slice) != ch.chunk_id {
+        fail error(.ChunkMismatch, "chunk BLAKE3 mismatch")
+    }
+    let out = Vec.with_capacity<u8>(ch.raw_length)
+    for i in 0u64..ch.raw_length {
+        out.push(slice[i])
+    }
+    out
+}
+
+pub fn reconstruct_regular_file(
+    repo_dir: str,
+    entry: FileEntry,
+    mut pack_cache: Map<str, Vec<u8>>,
+    mut telemetry: TelemetryRun,
+) -> Vec<u8> needs { Native, std.sys.Fs } fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(entry.size_bytes)
+    let expected_off: u64 = 0
+    for ch in entry.chunks {
+        if ch.logical_offset != expected_off {
+            fail error(.ChunkMismatch, "non-contiguous logical_offset in ${entry.rel_path}")
+        }
+        load_verified_pack(repo_dir, ch.pack_id, mut pack_cache, mut telemetry)?
+        let .Some(raw_pack) = pack_cache.get_view(ch.pack_id) else {
+            fail error(.CorruptPack, "pack missing from cache")
+        }
+        if ch.pack_offset + ch.raw_length > raw_pack.len() {
+            fail error(.ChunkMismatch, "chunk bounds exceed pack size")
+        }
+        let slice = raw_pack.view_of()[ch.pack_offset..ch.pack_offset + ch.raw_length]
+        if blake3_hex(slice) != ch.chunk_id {
+            fail error(.ChunkMismatch, "chunk BLAKE3 mismatch for ${entry.rel_path}")
+        }
+        out.push_bytes(slice)
+        expected_off += ch.raw_length
+    }
+    let reconstructed = std.bytes.Bytes.into_vec(move out)
+    if reconstructed.len() != entry.size_bytes || blake3_hex(reconstructed.view_of()) != entry.full_blake3 {
+        fail error(.FileDigestMismatch, "full BLAKE3 mismatch on ${entry.rel_path}")
+    }
+    reconstructed
+}
+
+// Streams a regular file directly to `dst_path` via pwrite + sync_close while
+// verifying every chunk BLAKE3 and the full-file BLAKE3 with ZERO full-file RAM allocation.
+pub fn reconstruct_regular_file_to_file(
+    repo_dir: str,
+    entry: FileEntry,
+    dst_path: str,
+    mut pack_cache: Map<str, Vec<u8>>,
+    mut telemetry: TelemetryRun,
+) -> u64 needs { Native, std.sys.Fs } fails { Error } {
+    let fd = out_file_open(dst_path, entry.size_bytes)?
+    let closed = false
+
+    let write_res = try {
+        let full_hash = std.hash.Blake3.new()
+        let expected_off: u64 = 0
+        for ch in entry.chunks {
+            if ch.logical_offset != expected_off {
+                fail error(.ChunkMismatch, "non-contiguous logical_offset in ${entry.rel_path}")
+            }
+            load_verified_pack(repo_dir, ch.pack_id, mut pack_cache, mut telemetry)?
+            let .Some(raw_pack) = pack_cache.get_view(ch.pack_id) else {
+                fail error(.CorruptPack, "pack missing from cache")
+            }
+            if ch.pack_offset + ch.raw_length > raw_pack.len() {
+                fail error(.ChunkMismatch, "chunk bounds exceed pack size")
+            }
+            let slice = raw_pack.view_of()[ch.pack_offset..ch.pack_offset + ch.raw_length]
+            if blake3_hex(slice) != ch.chunk_id {
+                fail error(.ChunkMismatch, "chunk BLAKE3 mismatch for ${entry.rel_path}")
+            }
+            if ch.raw_length > 0u64 {
+                out_file_pwrite(fd, expected_off, slice)?
+            }
+            full_hash.update(slice)
+            expected_off += ch.raw_length
+        }
+        let digest = std.enc.hex_32(full_hash.finish())
+        if expected_off != entry.size_bytes || digest != entry.full_blake3 {
+            fail error(.FileDigestMismatch, "full BLAKE3 mismatch on ${entry.rel_path}")
+        }
+        out_file_sync_close(fd)?
+        closed = true
+    }
+    match write_res {
+        .Ok(_) => entry.size_bytes
+        .Err(err) => {
+            if !closed {
+                let _c = (try out_file_close_nosync(fd)).is_ok()
+            }
+            let _cleaned: bool = (try std.sys.Fs.remove(dst_path)).is_ok()
+            fail err
+        }
+    }
+}
+
+// Streaming cryptographic verification of a regular file with ZERO full-file RAM allocation.
+priv fn verify_regular_file_streaming(
+    repo_dir: str,
+    entry: FileEntry,
+    mut verified_packs: Set<str>,
+    mut pack_cache: Map<str, Vec<u8>>,
+    mut summary: VerifySummary,
+    mut telemetry: TelemetryRun,
+) needs { Native, std.sys.Fs } fails { Error } {
+    let full_hash = std.hash.Blake3.new()
+    let expected_off: u64 = 0
+    for ch in entry.chunks {
+        if ch.logical_offset != expected_off {
+            fail error(.ChunkMismatch, "non-contiguous logical_offset in ${entry.rel_path}")
+        }
+        verify_pack_into_cache(
+            repo_dir,
+            ch.pack_id,
+            mut verified_packs,
+            mut pack_cache,
+            mut summary,
+            mut telemetry,
+        )?
+        let .Some(raw_pack) = pack_cache.get_view(ch.pack_id) else {
+            fail error(.CorruptPack, "pack missing from cache")
+        }
+        if ch.pack_offset + ch.raw_length > raw_pack.len() {
+            fail error(.ChunkMismatch, "chunk bounds exceed pack size")
+        }
+        let slice = raw_pack.view_of()[ch.pack_offset..ch.pack_offset + ch.raw_length]
+        if blake3_hex(slice) != ch.chunk_id {
+            fail error(.ChunkMismatch, "chunk BLAKE3 mismatch for ${entry.rel_path}")
+        }
+        full_hash.update(slice)
+        expected_off += ch.raw_length
+    }
+    let digest = std.enc.hex_32(full_hash.finish())
+    if expected_off != entry.size_bytes || digest != entry.full_blake3 {
+        fail error(.FileDigestMismatch, "full BLAKE3 mismatch on ${entry.rel_path}")
+    }
+}
+
+// Streams a SQLite snapshot directly to `dst_path` via pwrite + F_FULLFSYNC/fsync
+// so even 25+ GiB (6.85M-page) databases restore in bounded RAM (<128 MiB).
+// Supports both segmented (`sqlite_segments`) and legacy flat (`sqlite_pages`) entries.
+pub fn reconstruct_sqlite_snapshot_to_file(
+    repo_dir: str,
+    entry: FileEntry,
+    dst_path: str,
+    mut pack_cache: Map<str, Vec<u8>>,
+    mut telemetry: TelemetryRun,
+) -> u64 needs { Native, std.sys.Fs } fails { Error } {
+    let page_size = entry.sqlite_page_size.to_u64()
+    if page_size < 512u64 || page_size > 65536u64 {
+        fail error(.Sqlite, "invalid sqlite_page_size ${page_size}")
+    }
+    let total_bytes = entry.sqlite_page_count * page_size
+    let fd = out_file_open(dst_path, total_bytes)?
+    let closed = false
+
+    let write_res = try {
+        let snap_hash = std.hash.Blake3.new()
+        if !entry.sqlite_segments.is_empty() {
+            snap_hash.update(std.bytes.of_str("bitter-logs/sqlite-segments/v1\0").view_of())
+            for seg_ref in entry.sqlite_segments {
+                let seg_bytes = load_chunk_bytes_from_repo(repo_dir, seg_ref, mut pack_cache, mut telemetry)?
+                let seg = decode_sqlite_page_segment(seg_bytes.view_of()) catch {
+                    proto.Error { .. } => fail error(.CorruptPack, "corrupt SqlitePageSegment chunk")
+                }
+                let lh = std.hash.Blake3.new()
+                for sp in seg.pages {
+                    if sp.page_no >= entry.sqlite_page_count || sp.raw_length != page_size {
+                        fail error(.Sqlite, "sqlite page ${sp.page_no} out of range")
+                    }
+                    load_verified_pack(repo_dir, sp.pack_id, mut pack_cache, mut telemetry)?
+                    let .Some(raw_pack) = pack_cache.get_view(sp.pack_id) else {
+                        fail error(.CorruptPack, "sqlite pack missing from cache")
+                    }
+                    if sp.pack_offset + sp.raw_length > raw_pack.len() {
+                        fail error(.ChunkMismatch, "sqlite page exceeds pack payload")
+                    }
+                    let slice = raw_pack.view_of()[sp.pack_offset..sp.pack_offset + sp.raw_length]
+                    if blake3_hex(slice) != sp.chunk_id {
+                        fail error(.ChunkMismatch, "sqlite page BLAKE3 mismatch on page ${sp.page_no}")
+                    }
+                    out_file_pwrite(fd, sp.page_no * page_size, slice)?
+                    lh.update(std.bytes.of_str("${sp.page_no}:${sp.chunk_id}\n").view_of())
+                }
+                let seg_dig = std.enc.hex_32(lh.finish())
+                snap_hash.update(std.bytes.of_str("${seg.segment_index}:${seg_dig}\n").view_of())
+            }
+        } else {
+            snap_hash.update(std.bytes.of_str("bitter-logs/sqlite-snapshot/v1\0").view_of())
+            for sp in entry.sqlite_pages {
+                if sp.page_no >= entry.sqlite_page_count || sp.raw_length != page_size {
+                    fail error(.Sqlite, "sqlite page ${sp.page_no} out of range")
+                }
+                load_verified_pack(repo_dir, sp.pack_id, mut pack_cache, mut telemetry)?
+                let .Some(raw_pack) = pack_cache.get_view(sp.pack_id) else {
+                    fail error(.CorruptPack, "sqlite pack missing from cache")
+                }
+                if sp.pack_offset + sp.raw_length > raw_pack.len() {
+                    fail error(.ChunkMismatch, "sqlite page exceeds pack payload")
+                }
+                let slice = raw_pack.view_of()[sp.pack_offset..sp.pack_offset + sp.raw_length]
+                if blake3_hex(slice) != sp.chunk_id {
+                    fail error(.ChunkMismatch, "sqlite page BLAKE3 mismatch on page ${sp.page_no}")
+                }
+                out_file_pwrite(fd, sp.page_no * page_size, slice)?
+                snap_hash.update(std.bytes.of_str("${sp.page_no}:${sp.chunk_id}\n").view_of())
+            }
+        }
+        let digest = std.enc.hex_32(snap_hash.finish())
+        if digest != entry.full_blake3 {
+            fail error(.FileDigestMismatch, "sqlite snapshot logical digest mismatch on ${entry.rel_path}")
+        }
+        out_file_sync_close(fd)?
+        closed = true
+    }
+    match write_res {
+        .Ok(_) => total_bytes
+        .Err(err) => {
+            let _closed_ok: bool = if !closed {
+                out_file_sync_close(fd) catch { Error { .. } => return fail err }
+                true
+            } else {
+                true
+            }
+            let _cleaned: bool = (try std.sys.Fs.remove(dst_path)).is_ok()
+            fail err
+        }
+    }
+}
+
+// Incrementally patches an existing materialized SQLite cache file from `prev_entry`
+// to `new_entry` by comparing segment digests and per-page digests, reading and
+// `pwrite`-ing ONLY changed pages (typically 8-48 KiB on a 1-row update in a 25 GiB DB).
+// Returns exact bytes written to disk.
+pub fn patch_sqlite_snapshot_in_place(
+    repo_dir: str,
+    prev_entry: FileEntry,
+    new_entry: FileEntry,
+    dst_path: str,
+    mut pack_cache: Map<str, Vec<u8>>,
+    mut telemetry: TelemetryRun,
+) -> u64 needs { Native, std.sys.Fs } fails { Error } {
+    let page_size = new_entry.sqlite_page_size.to_u64()
+    if page_size < 512u64 || page_size > 65536u64 {
+        fail error(.Sqlite, "invalid sqlite_page_size ${page_size}")
+    }
+    if prev_entry.sqlite_page_size != new_entry.sqlite_page_size
+        || prev_entry.sqlite_segments.is_empty()
+        || new_entry.sqlite_segments.is_empty()
+    {
+        fail error(.Sqlite, "incompatible SQLite cache layout for incremental patch")
+    }
+    let total_bytes = new_entry.sqlite_page_count * page_size
+    let fd = out_file_open_rw_existing(dst_path, total_bytes)?
+    let closed = false
+    let bytes_written: u64 = 0
+
+    let patch_res = try {
+        let prev_len = prev_entry.sqlite_segments.len()
+        for si in 0u64..new_entry.sqlite_segments.len() {
+            let seg_ref = new_entry.sqlite_segments[si]
+            if si < prev_len && prev_entry.sqlite_segments[si].chunk_id == seg_ref.chunk_id {
+                continue
+            }
+            let seg_bytes = load_chunk_bytes_from_repo(repo_dir, seg_ref, mut pack_cache, mut telemetry)?
+            let seg = decode_sqlite_page_segment(seg_bytes.view_of()) catch {
+                proto.Error { .. } => fail error(.CorruptPack, "corrupt SqlitePageSegment chunk")
+            }
+            let prev_pages: Map<u64, str> = Map.new()
+            if si < prev_len {
+                let pseg_bytes = load_chunk_bytes_from_repo(
+                    repo_dir,
+                    prev_entry.sqlite_segments[si],
+                    mut pack_cache,
+                    mut telemetry,
+                )?
+                let pseg = decode_sqlite_page_segment(pseg_bytes.view_of()) catch {
+                    proto.Error { .. } => fail error(.CorruptPack, "corrupt previous SqlitePageSegment chunk")
+                }
+                for psp in pseg.pages {
+                    prev_pages.insert(psp.page_no, psp.chunk_id.clone())
+                }
+            }
+            for sp in seg.pages {
+                if sp.page_no >= new_entry.sqlite_page_count || sp.raw_length != page_size {
+                    fail error(.Sqlite, "sqlite page ${sp.page_no} out of range")
+                }
+                if sp.page_no < prev_entry.sqlite_page_count {
+                    if prev_pages.lookup(sp.page_no) is .Some(old_cid) {
+                        if old_cid == sp.chunk_id {
+                            continue
+                        }
+                    }
+                }
+                load_verified_pack(repo_dir, sp.pack_id, mut pack_cache, mut telemetry)?
+                let .Some(raw_pack) = pack_cache.get_view(sp.pack_id) else {
+                    fail error(.CorruptPack, "sqlite pack missing from cache")
+                }
+                if sp.pack_offset + sp.raw_length > raw_pack.len() {
+                    fail error(.ChunkMismatch, "sqlite page exceeds pack payload")
+                }
+                let slice = raw_pack.view_of()[sp.pack_offset..sp.pack_offset + sp.raw_length]
+                if blake3_hex(slice) != sp.chunk_id {
+                    fail error(.ChunkMismatch, "sqlite page BLAKE3 mismatch on page ${sp.page_no}")
+                }
+                out_file_pwrite(fd, sp.page_no * page_size, slice)?
+                bytes_written += page_size
+            }
+        }
+        out_file_close_nosync(fd)?
+        closed = true
+    }
+    match patch_res {
+        .Ok(_) => bytes_written
+        .Err(err) => {
+            if !closed {
+                let _c = (try out_file_close_nosync(fd)).is_ok()
+            }
+            fail err
+        }
+    }
+}
+
+priv fn bytes_contains_ascii(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len == 0u64 || haystack.len < needle.len {
+        return false
+    }
+    let limit = haystack.len - needle.len + 1u64
+    let first = needle[0]
+    for i in 0u64..limit {
+        if haystack[i] != first {
+            continue
+        }
+        let ok = for j in 1u64..needle.len {
+            if haystack[i + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+priv fn u32_be_at(buf: [u8], off: u64) -> u64 {
+    (buf[off].to_u64() << 24u64)
+        | (buf[off + 1u64].to_u64() << 16u64)
+        | (buf[off + 2u64].to_u64() << 8u64)
+        | buf[off + 3u64].to_u64()
+}
+
+priv fn load_single_sqlite_page_from_repo(
+    repo_dir: str,
+    entry: FileEntry,
+    target_page_no: u64,
+    mut seg_cache: Map<u64, SqlitePageSegment>,
+    mut pack_cache: Map<str, Vec<u8>>,
+    mut telemetry: TelemetryRun,
+) -> Option<Vec<u8>> needs { Native, std.sys.Fs } fails { Error } {
+    let page_size = entry.sqlite_page_size.to_u64()
+    if !entry.sqlite_segments.is_empty() {
+        let est_idx = target_page_no / SQLITE_SEGMENT_PAGES
+        let try_indices: Vec<u64> = []
+        if est_idx < entry.sqlite_segments.len() {
+            try_indices.push(est_idx)
+        }
+        for si in 0u64..entry.sqlite_segments.len() {
+            if si != est_idx {
+                try_indices.push(si)
+            }
+        }
+        for si in try_indices {
+            let seg = match seg_cache.lookup(si) {
+                .Some(cached) => cached.clone()
+                .None => {
+                    let seg_bytes = load_chunk_bytes_from_repo(
+                        repo_dir,
+                        entry.sqlite_segments[si],
+                        mut pack_cache,
+                        mut telemetry,
+                    )?
+                    let dec = decode_sqlite_page_segment(seg_bytes.view_of()) catch {
+                        proto.Error { .. } => fail error(.CorruptPack, "corrupt SqlitePageSegment chunk")
+                    }
+                    seg_cache.insert(si, dec.clone())
+                    dec
+                }
+            }
+            for sp in seg.pages {
+                if sp.page_no == target_page_no {
+                    if sp.raw_length != page_size {
+                        return .None
+                    }
+                    load_verified_pack(repo_dir, sp.pack_id, mut pack_cache, mut telemetry)?
+                    let .Some(raw_pack) = pack_cache.get_view(sp.pack_id) else {
+                        return .None
+                    }
+                    if sp.pack_offset + sp.raw_length > raw_pack.len() {
+                        return .None
+                    }
+                    let slice = raw_pack.view_of()[sp.pack_offset..sp.pack_offset + sp.raw_length]
+                    if blake3_hex(slice) != sp.chunk_id {
+                        fail error(.ChunkMismatch, "sqlite page BLAKE3 mismatch on page ${sp.page_no}")
+                    }
+                    let out = Vec.with_capacity<u8>(slice.len)
+                    for b in slice {
+                        out.push(b)
+                    }
+                    return .Some(out)
+                }
+            }
+            // Segments are ordered by page_no; once past target_page_no in linear scan, stop early.
+            if si != est_idx && !seg.pages.is_empty() && seg.pages[0].page_no > target_page_no {
+                break
+            }
+        }
+        return .None
+    }
+    for sp in entry.sqlite_pages {
+        if sp.page_no == target_page_no {
+            if sp.raw_length != page_size {
+                return .None
+            }
+            load_verified_pack(repo_dir, sp.pack_id, mut pack_cache, mut telemetry)?
+            let .Some(raw_pack) = pack_cache.get_view(sp.pack_id) else {
+                return .None
+            }
+            if sp.pack_offset + sp.raw_length > raw_pack.len() {
+                return .None
+            }
+            let slice = raw_pack.view_of()[sp.pack_offset..sp.pack_offset + sp.raw_length]
+            if blake3_hex(slice) != sp.chunk_id {
+                fail error(.ChunkMismatch, "sqlite page BLAKE3 mismatch on page ${sp.page_no}")
+            }
+            let out = Vec.with_capacity<u8>(slice.len)
+            for b in slice {
+                out.push(b)
+            }
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+// Zero-disk in-RAM schema pre-filter: walks ONLY the `sqlite_master` B-tree starting
+// from Page 1 (typically 1 to ~15 pages, ZERO bytes written to SSD) to test whether
+// an archived SQLite snapshot contains T3's projection tables. Non-T3 databases (e.g.
+// Codex `thread_history_1.sqlite` or Antigravity `conversations/*.db`) are withheld
+// immediately with 0 bytes written to disk. Returns `true` conservatively on any
+// unusual page format (<1024 B pages, >256 schema pages) so genuine T3 databases are
+// never falsely skipped.
+pub fn sqlite_snapshot_might_be_t3(
+    repo_dir: str,
+    entry: FileEntry,
+    mut pack_cache: Map<str, Vec<u8>>,
+    mut telemetry: TelemetryRun,
+) -> bool needs { Native, std.sys.Fs } fails { Error } {
+    if entry.sqlite_page_size < 1024u32 || entry.sqlite_page_count == 0u64 {
+        return true
+    }
+    if entry.sqlite_segments.is_empty() && entry.sqlite_pages.is_empty() {
+        return true
+    }
+    let needle_threads = std.bytes.of_str("orchestration_v2_projection_threads")
+    let needle_messages = std.bytes.of_str("orchestration_v2_projection_messages")
+    let seg_cache: Map<u64, SqlitePageSegment> = Map.new()
+    let visited: Set<u64> = Set.new()
+    let queue: Vec<u64> = [0u64]
+    let q_idx: u64 = 0
+    let found_threads = false
+    let found_messages = false
+
+    while q_idx < queue.len() {
+        let pno = queue[q_idx]
+        q_idx += 1
+        if !visited.insert(pno) {
+            continue
+        }
+        if visited.len() > 256u64 {
+            return true
+        }
+        let page_opt = load_single_sqlite_page_from_repo(
+            repo_dir,
+            entry,
+            pno,
+            mut seg_cache,
+            mut pack_cache,
+            mut telemetry,
+        )?
+        let .Some(page) = page_opt else {
+            return true
+        }
+        let hdr_off: u64 = if pno == 0u64 { 100u64 } else { 0u64 }
+        if page.len() < hdr_off + 12u64 {
+            return true
+        }
+        let ptype = page[hdr_off]
+        if ptype == 0x0du8 {
+            if !found_threads && bytes_contains_ascii(page.view_of(), needle_threads.view_of()) {
+                found_threads = true
+            }
+            if !found_messages && bytes_contains_ascii(page.view_of(), needle_messages.view_of()) {
+                found_messages = true
+            }
+            if found_threads && found_messages {
+                return true
+            }
+        } else if ptype == 0x05u8 {
+            let cell_count = (page[hdr_off + 3u64].to_u64() << 8u64) | page[hdr_off + 4u64].to_u64()
+            let right_child = u32_be_at(page.view_of(), hdr_off + 8u64)
+            if right_child >= 1u64 && right_child <= entry.sqlite_page_count {
+                queue.push(right_child - 1u64)
+            }
+            for ci in 0u64..cell_count {
+                let ptr_off = hdr_off + 12u64 + (ci * 2u64)
+                if ptr_off + 2u64 > page.len() {
+                    return true
+                }
+                let cell_off = (page[ptr_off].to_u64() << 8u64) | page[ptr_off + 1u64].to_u64()
+                if cell_off + 4u64 > page.len() {
+                    return true
+                }
+                let left_child = u32_be_at(page.view_of(), cell_off)
+                if left_child >= 1u64 && left_child <= entry.sqlite_page_count {
+                    queue.push(left_child - 1u64)
+                }
+            }
+        } else {
+            return true
+        }
+    }
+    found_threads && found_messages
+}
+
+// Streaming cryptographic verification of a SQLite snapshot with zero full-DB RAM allocation.
+priv fn verify_sqlite_snapshot_streaming(
+    repo_dir: str,
+    entry: FileEntry,
+    mut verified_packs: Set<str>,
+    mut pack_cache: Map<str, Vec<u8>>,
+    mut summary: VerifySummary,
+    mut telemetry: TelemetryRun,
+) needs { Native, std.sys.Fs } fails { Error } {
+    let page_size = entry.sqlite_page_size.to_u64()
+    if page_size < 512u64 || page_size > 65536u64 {
+        fail error(.Sqlite, "invalid sqlite_page_size ${page_size}")
+    }
+    let snap_hash = std.hash.Blake3.new()
+    if !entry.sqlite_segments.is_empty() {
+        snap_hash.update(std.bytes.of_str("bitter-logs/sqlite-segments/v1\0").view_of())
+        for seg_ref in entry.sqlite_segments {
+            verify_pack_into_cache(
+                repo_dir,
+                seg_ref.pack_id,
+                mut verified_packs,
+                mut pack_cache,
+                mut summary,
+                mut telemetry,
+            )?
+            let seg_bytes = load_chunk_bytes_from_repo(repo_dir, seg_ref, mut pack_cache, mut telemetry)?
+            let seg = decode_sqlite_page_segment(seg_bytes.view_of()) catch {
+                proto.Error { .. } => fail error(.CorruptPack, "corrupt SqlitePageSegment chunk")
+            }
+            let lh = std.hash.Blake3.new()
+            for sp in seg.pages {
+                if sp.page_no >= entry.sqlite_page_count || sp.raw_length != page_size {
+                    fail error(.Sqlite, "sqlite page ${sp.page_no} out of range")
+                }
+                verify_pack_into_cache(
+                    repo_dir,
+                    sp.pack_id,
+                    mut verified_packs,
+                    mut pack_cache,
+                    mut summary,
+                    mut telemetry,
+                )?
+                let .Some(raw_pack) = pack_cache.get_view(sp.pack_id) else {
+                    fail error(.CorruptPack, "sqlite pack missing from cache")
+                }
+                if sp.pack_offset + sp.raw_length > raw_pack.len() {
+                    fail error(.ChunkMismatch, "sqlite page exceeds pack payload")
+                }
+                let slice = raw_pack.view_of()[sp.pack_offset..sp.pack_offset + sp.raw_length]
+                if blake3_hex(slice) != sp.chunk_id {
+                    fail error(.ChunkMismatch, "sqlite page BLAKE3 mismatch on page ${sp.page_no}")
+                }
+                lh.update(std.bytes.of_str("${sp.page_no}:${sp.chunk_id}\n").view_of())
+            }
+            let seg_dig = std.enc.hex_32(lh.finish())
+            snap_hash.update(std.bytes.of_str("${seg.segment_index}:${seg_dig}\n").view_of())
+        }
+    } else {
+        snap_hash.update(std.bytes.of_str("bitter-logs/sqlite-snapshot/v1\0").view_of())
+        for sp in entry.sqlite_pages {
+            if sp.page_no >= entry.sqlite_page_count || sp.raw_length != page_size {
+                fail error(.Sqlite, "sqlite page ${sp.page_no} out of range")
+            }
+            verify_pack_into_cache(
+                repo_dir,
+                sp.pack_id,
+                mut verified_packs,
+                mut pack_cache,
+                mut summary,
+                mut telemetry,
+            )?
+            let .Some(raw_pack) = pack_cache.get_view(sp.pack_id) else {
+                fail error(.CorruptPack, "sqlite pack missing from cache")
+            }
+            if sp.pack_offset + sp.raw_length > raw_pack.len() {
+                fail error(.ChunkMismatch, "sqlite page exceeds pack payload")
+            }
+            let slice = raw_pack.view_of()[sp.pack_offset..sp.pack_offset + sp.raw_length]
+            if blake3_hex(slice) != sp.chunk_id {
+                fail error(.ChunkMismatch, "sqlite page BLAKE3 mismatch on page ${sp.page_no}")
+            }
+            snap_hash.update(std.bytes.of_str("${sp.page_no}:${sp.chunk_id}\n").view_of())
+        }
+    }
+    let digest = std.enc.hex_32(snap_hash.finish())
+    if digest != entry.full_blake3 {
+        fail error(.FileDigestMismatch, "sqlite snapshot logical digest mismatch on ${entry.rel_path}")
+    }
+}
+
+priv struct GenerationState {
+    target_manifest: ManifestRecord
+    entries: Vec<FileEntry>
+}
+
+priv fn validate_generation_entries_no_symlink_escape(entries: [FileEntry]) fails { Error } {
+    let seen_paths: Set<str> = Set.new()
+    let seen_lower_paths: Set<str> = Set.new()
+    let symlink_paths: Set<str> = Set.new()
+    for e in entries {
+        validate_rel_path(e.rel_path)?
+        if !seen_paths.insert(e.rel_path.clone()) {
+            fail error(.UnsafeRelativePath, "duplicate relative path in generation: ${e.rel_path}")
+        }
+        if !seen_lower_paths.insert(ascii_lowercase(e.rel_path)) {
+            fail error(.UnsafeRelativePath, "case-colliding relative path in generation: ${e.rel_path}")
+        }
+        if e.kind is .Symlink {
+            let _ = symlink_paths.insert(e.rel_path.clone())
+        }
+    }
+    if symlink_paths.is_empty() {
+        return
+    }
+    for e in entries {
+        let parts = e.rel_path.split("/")
+        if parts.len() <= 1u64 {
+            continue
+        }
+        let anc = ""
+        for i in 0u64..(parts.len() - 1u64) {
+            anc = if anc.is_empty() { parts[i].clone() } else { "${anc}/${parts[i]}" }
+            if symlink_paths.contains(anc) {
+                fail error(
+                    .UnsafeRelativePath,
+                    "entry ${e.rel_path} descends through symlink ${anc} in the same generation",
+                )
+            }
+        }
+    }
+}
+
+priv fn select_generation_state(
+    repo_dir: str,
+    stream_id: str,
+    sequence_opt: Option<u64>,
+) -> GenerationState needs { Native, std.sys.Fs } fails { Error } {
+    verify_repo_exists(repo_dir)?
+    let head = read_stream_head(repo_dir, stream_id)?
+    verify_stream_manifest_chain(repo_dir, stream_id, head)?
+    let manifests = list_stream_manifests(repo_dir, stream_id)?
+    if manifests.is_empty() {
+        fail error(.NotFound, "no manifests found for stream ${stream_id}")
+    }
+    let chosen_idx: u64 = match sequence_opt {
+        .None => manifests.len() - 1
+        .Some(want) => {
+            let found: Option<u64> = .None
+            for i in 0u64..manifests.len() {
+                if manifests[i].sequence == want {
+                    found = .Some(i)
+                    break
+                }
+            }
+            let .Some(idx) = found else {
+                fail error(.NotFound, "sequence ${want} not found for stream ${stream_id}")
+            }
+            idx
+        }
+    }
+
+    let prefix: Vec<ManifestRecord> = []
+    for i in 0u64..(chosen_idx + 1u64) {
+        validate_required_features(manifests[i].batch.required_features)?
+        prefix.push(manifests[i].clone())
+    }
+    let mat_map = materialize_entries_from_manifests(prefix.view_of())
+    let sorted_keys: Vec<str> = []
+    mat_map.for_each { k, _v => sorted_keys.push(k.clone()) }
+    sorted_keys.sort()
+
+    let entries: Vec<FileEntry> = []
+    for k in sorted_keys {
+        if mat_map.lookup(k) is .Some(e) {
+            entries.push(e)
+        }
+    }
+    validate_generation_entries_no_symlink_escape(entries.view_of())?
+
+    GenerationState {
+        target_manifest: manifests[chosen_idx].clone(),
+        entries: entries,
+    }
+}
+
+priv struct StagedItem {
+    entry: FileEntry
+    dst_path: str
+    stage_path: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct ExtractPolicy {
+    pub allow_gaps: bool = false
+    pub overwrite: bool = false
+    pub skip_sqlite_check: bool = false
+}
+
+// Two-phase safe restore:
+// Refuses non-empty output directories unless `policy.overwrite == true`.
+// Phase 1 validates all target paths (no symlink traversal, no dir/file collisions)
+// and stages + verifies every regular file and SQLite DB (including PRAGMA integrity_check)
+// inside a private staging directory WITHOUT touching any existing file in `out_dir`.
+// Phase 2 atomically publishes all verified items (cleaning stale SQLite WAL/SHM sidecars
+// so ordinary SQLite never replays an unrelated WAL over the restored generation).
+pub fn read_extract_generation(
+    repo_dir: str,
+    stream_id: str,
+    sequence_opt: Option<u64>,
+    out_dir: str,
+) -> (u64, TelemetryReport) needs { Native, std.sys.Fs, std.sys.Clock } fails { Error } {
+    read_extract_generation_with_policy(repo_dir, stream_id, sequence_opt, out_dir, ExtractPolicy {})?
+}
+
+priv fn path_parent_dir(path: str) -> str {
+    let bytes = std.bytes.of_str(path)
+    let i = bytes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if bytes[i] == 0x2fu8 {
+            if i == 0u64 {
+                return "/"
+            }
+            return path[0..i].clone()
+        }
+    }
+    "."
+}
+
+priv fn check_sqlite_dst_and_sidecars_not_dir(dst_path: str) needs { std.sys.Fs } fails { Error } {
+    let paths: [str; 4] = [
+        dst_path.clone(),
+        "${dst_path}-wal",
+        "${dst_path}-shm",
+        "${dst_path}-journal",
+    ]
+    for p in paths {
+        let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(p)
+        match st_res {
+            .Ok(st) => {
+                if st.kind is .Dir {
+                    fail error(
+                        .Io,
+                        "cannot overwrite directory at SQLite target or sidecar path ${p}; refusing to publish snapshot",
+                    )
+                }
+            }
+            .Err(io_err) => {
+                if !(io_err.kind is .NotFound) {
+                    fail error(
+                        .Io,
+                        "cannot inspect SQLite target or sidecar ${p}; refusing to publish snapshot",
+                    )
+                }
+            }
+        }
+    }
+}
+
+priv fn rollback_stashed_paths(stashed: Vec<(str, str)>) needs { Native } {
+    let idx = stashed.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let pair = stashed[idx]
+        let _rb = (try rename_atomic_path(pair.1, pair.0)).is_ok()
+    }
+}
+
+pub fn read_extract_generation_options(
+    repo_dir: str,
+    stream_id: str,
+    sequence_opt: Option<u64>,
+    out_dir: str,
+    allow_gaps: bool,
+) -> (u64, TelemetryReport) needs { Native, std.sys.Fs, std.sys.Clock } fails { Error } {
+    read_extract_generation_with_policy(
+        repo_dir,
+        stream_id,
+        sequence_opt,
+        out_dir,
+        ExtractPolicy { allow_gaps: allow_gaps, overwrite: false },
+    )?
+}
+
+pub fn read_extract_generation_with_policy(
+    repo_dir: str,
+    stream_id: str,
+    sequence_opt: Option<u64>,
+    out_dir: str,
+    policy: ExtractPolicy,
+) -> (u64, TelemetryReport) needs { Native, std.sys.Fs, std.sys.Clock } fails { Error } {
+    // Reject overlapping archive repository and restore destination so `read --overwrite`
+    // can NEVER overwrite its own repository HEAD, manifests, or packs!
+    let repo_canon = canonicalize_for_overlap(repo_dir)
+    let out_canon = canonicalize_for_overlap(out_dir)
+    if paths_overlap(repo_canon, out_canon) {
+        fail error(
+            .InvalidConfig,
+            "restore destination ${out_canon} overlaps archive repository ${repo_canon}; restore into a separate directory",
+        )
+    }
+    let telemetry = start_telemetry("read-extract")
+    let state = select_generation_state(repo_dir, stream_id, sequence_opt)?
+    let gap_count = state.target_manifest.batch.gaps.len()
+    telemetry.gaps_recorded = gap_count
+    if gap_count > 0u64 && !policy.allow_gaps {
+        fail error(
+            .BrokenManifestChain,
+            "generation ${state.target_manifest.sequence} is incomplete (${gap_count} unresolved gap(s)); pass --allow-gaps to restore partial state",
+        )
+    }
+    if state.entries.is_empty() && gap_count > 0u64 {
+        fail error(
+            .NotFound,
+            "generation ${state.target_manifest.sequence} has ${gap_count} unresolved gap(s) and zero captured entries",
+        )
+    }
+
+    let out_exists = std.sys.Fs.exists(out_dir) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "exists out_dir failed: ${path}")
+    }
+    if out_exists && !policy.overwrite {
+        let st = std.sys.Fs.lstat(out_dir) catch {
+            std.sys.IoError { path, .. } => fail error(.Io, "lstat out_dir failed: ${path}")
+        }
+        if !(st.kind is .Dir) {
+            fail error(.InvalidConfig, "restore destination ${out_dir} exists and is not a directory")
+        }
+        let existing = std.sys.Fs.list(out_dir) catch {
+            std.sys.IoError { path, .. } => fail error(.Io, "list out_dir failed: ${path}")
+        }
+        if !existing.is_empty() {
+            fail error(
+                .InvalidConfig,
+                "restore destination ${out_dir} is not empty; pass --overwrite to replace existing files",
+            )
+        }
+    }
+
+    if !out_exists {
+        make_private_dir(out_dir)?
+    }
+    let stage_tag = std.sys.Clock.now()
+    let stage_hash = blake3_hex(std.bytes.of_str("${stage_tag}").view_of())[0..8]
+    let stage_dir = "${out_dir}/.bl-${stage_hash}"
+    make_private_dir(stage_dir)?
+    defer remove_tree_best_effort(stage_dir)
+
+    // Pure-ASCII case collisions are already caught in O(N) RAM by
+    // `validate_generation_entries_no_symlink_escape`. Only entries with non-ASCII
+    // segments can collide via Unicode case-folding or NFC/NFD normalization, so run
+    // the destination filesystem collision probe ONLY for non-ASCII segments (0 probe
+    // syscalls on ordinary ASCII agent log archives!).
+    let has_non_ascii = for entry in state.entries {
+        let bs = std.bytes.of_str(entry.rel_path)
+        let non_a = for b in bs.view_of() {
+            if b >= 0x80u8 {
+                break true
+            }
+        } else {
+            false
+        }
+        if non_a {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_non_ascii {
+        let probe_root = "${stage_dir}/p"
+        make_private_dir(probe_root)?
+        let probed_dirs: Set<str> = Set.new()
+        for entry in state.entries {
+            let parts = entry.rel_path.split("/")
+            let parent_rel = ""
+            for i in 0u64..parts.len() {
+                let seg = parts[i]
+                let is_leaf = i + 1u64 == parts.len()
+                let is_dir_node = !is_leaf || (entry.kind is .Directory)
+                let dir_key = "${parent_rel}\0${seg}"
+                if is_dir_node && !probed_dirs.insert(dir_key) {
+                    parent_rel = if parent_rel.is_empty() { seg.clone() } else { "${parent_rel}/${seg}" }
+                    continue
+                }
+                let seg_bs = std.bytes.of_str(seg)
+                let seg_non_ascii = for b in seg_bs.view_of() {
+                    if b >= 0x80u8 {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if seg_non_ascii {
+                    let bucket = blake3_hex(std.bytes.of_str(parent_rel).view_of())[0..8]
+                    let bdir = "${probe_root}/${bucket}"
+                    let bex = std.sys.Fs.exists(bdir) catch { std.sys.IoError { .. } => false }
+                    if !bex {
+                        make_private_dir(bdir)?
+                    }
+                    let probe_p = "${bdir}/${seg}"
+                    let out_res = create_excl_empty_file(probe_p)?
+                    if out_res is .AlreadyExists {
+                        fail error(
+                            .UnsafeRelativePath,
+                            "destination filesystem path collision on ${entry.rel_path} (segment ${seg})",
+                        )
+                    }
+                }
+                parent_rel = if parent_rel.is_empty() { seg.clone() } else { "${parent_rel}/${seg}" }
+            }
+        }
+    }
+
+    let pack_cache: Map<str, Vec<u8>> = Map.new()
+    let staged: Vec<StagedItem> = []
+    let stage_idx: u64 = 0
+
+    // Phase 1: Validate every target path and stage + verify all content before mutating `out_dir`.
+    for entry in state.entries {
+        match entry.kind {
+            .Directory => {
+                let dst = check_safe_target_path(out_dir, entry.rel_path, true, false)?
+                staged.push(StagedItem { entry: entry.clone(), dst_path: dst, stage_path: "" })
+            }
+            .Symlink => {
+                let dst = check_safe_target_path(out_dir, entry.rel_path, false, true)?
+                staged.push(StagedItem { entry: entry.clone(), dst_path: dst, stage_path: "" })
+            }
+            .RegularFile => {
+                let dst = check_safe_target_path(out_dir, entry.rel_path, false, false)?
+                let spath = "${stage_dir}/file-${stage_idx}.tmp"
+                stage_idx += 1
+                let written = reconstruct_regular_file_to_file(
+                    repo_dir,
+                    entry,
+                    spath,
+                    mut pack_cache,
+                    mut telemetry,
+                )?
+                if entry.mode != 0u32 {
+                    restore_mode(spath, entry.mode)?
+                }
+                telemetry.logical_bytes_written += written
+                staged.push(StagedItem { entry: entry.clone(), dst_path: dst, stage_path: spath })
+            }
+            .SqliteSnapshot => {
+                let dst = check_safe_target_path(out_dir, entry.rel_path, false, false)?
+                check_sqlite_dst_and_sidecars_not_dir(dst)?
+                let spath = "${stage_dir}/sqlite-${stage_idx}.tmp"
+                stage_idx += 1
+                let written = reconstruct_sqlite_snapshot_to_file(
+                    repo_dir,
+                    entry,
+                    spath,
+                    mut pack_cache,
+                    mut telemetry,
+                )?
+                if !policy.skip_sqlite_check {
+                    sqlite_verify_integrity(spath)?
+                }
+                if entry.mode != 0u32 {
+                    restore_mode(spath, entry.mode)?
+                }
+                telemetry.logical_bytes_written += written
+                staged.push(StagedItem { entry: entry.clone(), dst_path: dst, stage_path: spath })
+            }
+            .Unspecified => {}
+        }
+    }
+
+    // Phase 2: All entries verified on disk! Atomically publish into `out_dir`.
+    // Order: SqliteSnapshots first (so stale destination sidecars are cleared before
+    // archived sibling directories/files like `<db>-shm/` or foreign `<db>-shm` are placed),
+    // then Directories, RegularFiles, and Symlinks.
+    staged.sort_by { a, b =>
+        let ra: u32 = match a.entry.kind {
+            .SqliteSnapshot => 0u32
+            .Directory => 1u32
+            .RegularFile => 2u32
+            .Symlink => 3u32
+            .Unspecified => 4u32
+        }
+        let rb: u32 = match b.entry.kind {
+            .SqliteSnapshot => 0u32
+            .Directory => 1u32
+            .RegularFile => 2u32
+            .Symlink => 3u32
+            .Unspecified => 4u32
+        }
+        if ra < rb { .Less }
+        else if ra > rb { .Greater }
+        else { .Equal }
+    }
+    // Create missing parent directories with 0700 (never widening private trees to 0755),
+    // and apply recorded Directory modes AFTER children are placed.
+    let restored: u64 = 0
+    let dir_modes_to_apply: Vec<(str, u32)> = []
+    for item in staged {
+        let parts = item.entry.rel_path.split("/")
+        if parts.len() > 1u64 {
+            let cur = out_dir.clone()
+            for i in 0u64..(parts.len() - 1u64) {
+                cur = "${cur}/${parts[i]}"
+                let ex = std.sys.Fs.exists(cur) catch { std.sys.IoError { .. } => false }
+                if !ex {
+                    make_private_dir(cur)?
+                }
+            }
+        }
+        match item.entry.kind {
+            .Directory => {
+                let ex = std.sys.Fs.exists(item.dst_path) catch { std.sys.IoError { .. } => false }
+                if !ex {
+                    make_private_dir(item.dst_path)?
+                }
+                if item.entry.mode != 0u32 {
+                    dir_modes_to_apply.push((item.dst_path.clone(), item.entry.mode))
+                }
+                restored += 1
+            }
+            .Symlink => {
+                restore_symlink(item.entry.symlink_target, item.dst_path)?
+                restored += 1
+            }
+            .RegularFile => {
+                let dst_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(item.dst_path)
+                if dst_res is .Ok(st) {
+                    if st.kind is .Symlink {
+                        remove_file_if_exists(item.dst_path)
+                    }
+                }
+                rename_atomic_path(item.stage_path, item.dst_path)?
+                restored += 1
+            }
+            .SqliteSnapshot => {
+                // Two-phase crash-safe SQLite replacement:
+                // 1. Re-verify target + all sidecars via lstat (catches directories and dangling symlinks).
+                // 2. Move `dst_path` FIRST, then `-wal`, `-shm`, `-journal` into `stage_dir`, so `dst_path`
+                //    NEVER coexists without its WAL or with a mismatched WAL even under SIGKILL/power loss.
+                // 3. On ANY failure before final publication, roll back in reverse order (sidecars first,
+                //    `dst_path` last) so the original database + WAL remain 100% intact.
+                // 4. Sync parent directory between stashing old bundle and publishing the new DB, and again
+                //    before `defer remove_tree_best_effort(stage_dir)` drops the old bundle.
+                let bundle_specs: [(str, u32); 4] = [
+                    (item.dst_path.clone(), 0u32),
+                    ("${item.dst_path}-wal", 1u32),
+                    ("${item.dst_path}-shm", 2u32),
+                    ("${item.dst_path}-journal", 3u32),
+                ]
+                let existing_bundle: Vec<str> = []
+                for spec in bundle_specs {
+                    let bp = spec.0
+                    let bkind = spec.1
+                    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(bp)
+                    match st_res {
+                        .Ok(st) => {
+                            if st.kind is .Dir {
+                                fail error(
+                                    .Io,
+                                    "cannot remove directory at SQLite path ${bp}; refusing to publish snapshot",
+                                )
+                            }
+                            if bkind == 0u32 || (st.kind is .Symlink) || is_valid_sqlite_sidecar_file(bp, bkind) {
+                                existing_bundle.push(bp.clone())
+                            }
+                        }
+                        .Err(io_err) => {
+                            if !(io_err.kind is .NotFound) {
+                                fail error(
+                                    .Io,
+                                    "cannot inspect SQLite path ${bp}; refusing to publish snapshot",
+                                )
+                            }
+                        }
+                    }
+                }
+                let stashed_bundle: Vec<(str, str)> = []
+                for bi in 0u64..existing_bundle.len() {
+                    let orig_p = existing_bundle[bi]
+                    let backup_p = "${stage_dir}/old-sqlite-${restored}-${bi}.bak"
+                    let mv_res = try rename_atomic_path(orig_p, backup_p)
+                    if mv_res is .Err(_) {
+                        rollback_stashed_paths(stashed_bundle)
+                        fail error(
+                            .Io,
+                            "cannot move existing SQLite file or sidecar ${orig_p}; rolled back without data loss",
+                        )
+                    }
+                    stashed_bundle.push((orig_p.clone(), backup_p))
+                }
+                let pdir = path_parent_dir(item.dst_path)
+                if !stashed_bundle.is_empty() {
+                    let sync1_res = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(pdir))
+                    if sync1_res is .Err(_) {
+                        rollback_stashed_paths(stashed_bundle)
+                        fail error(.Io, "sync parent dir failed before publishing SQLite snapshot ${item.dst_path}")
+                    }
+                }
+                let pub_res = try rename_atomic_path(item.stage_path, item.dst_path)
+                if pub_res is .Err(err) {
+                    rollback_stashed_paths(stashed_bundle)
+                    fail err
+                }
+                std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(pdir)) catch {
+                    std.sys.IoError { path, .. } => fail error(.Io, "sync parent dir failed after publishing SQLite snapshot ${path}")
+                }
+                restored += 1
+            }
+            .Unspecified => {}
+        }
+    }
+
+    // Apply recorded directory modes after children are published (deepest first).
+    dir_modes_to_apply.sort_by { a, b =>
+        if a.0.len() > b.0.len() { .Less }
+        else if a.0.len() < b.0.len() { .Greater }
+        else { .Equal }
+    }
+    for dm in dir_modes_to_apply {
+        restore_mode(dm.0, dm.1)?
+    }
+
+    telemetry.files_captured = restored
+    (restored, finish_telemetry(telemetry))
+}
+
+pub fn read_file_bytes(
+    repo_dir: str,
+    stream_id: str,
+    sequence_opt: Option<u64>,
+    rel_path: str,
+) -> (Vec<u8>, TelemetryReport) needs { Native, std.sys.Fs, std.sys.Clock } fails { Error } {
+    read_file_bytes_with_policy(repo_dir, stream_id, sequence_opt, rel_path, ExtractPolicy {})?
+}
+
+pub fn read_file_bytes_options(
+    repo_dir: str,
+    stream_id: str,
+    sequence_opt: Option<u64>,
+    rel_path: str,
+    allow_gaps: bool,
+) -> (Vec<u8>, TelemetryReport) needs { Native, std.sys.Fs, std.sys.Clock } fails { Error } {
+    read_file_bytes_with_policy(
+        repo_dir,
+        stream_id,
+        sequence_opt,
+        rel_path,
+        ExtractPolicy { allow_gaps: allow_gaps, overwrite: false, skip_sqlite_check: false },
+    )?
+}
+
+pub fn read_file_bytes_with_policy(
+    repo_dir: str,
+    stream_id: str,
+    sequence_opt: Option<u64>,
+    rel_path: str,
+    policy: ExtractPolicy,
+) -> (Vec<u8>, TelemetryReport) needs { Native, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let telemetry = start_telemetry("read-file")
+    let state = select_generation_state(repo_dir, stream_id, sequence_opt)?
+    let gap_count = state.target_manifest.batch.gaps.len()
+    telemetry.gaps_recorded = gap_count
+    if gap_count > 0u64 && !policy.allow_gaps {
+        fail error(
+            .BrokenManifestChain,
+            "generation ${state.target_manifest.sequence} is incomplete (${gap_count} unresolved gap(s)); pass --allow-gaps to read from partial state",
+        )
+    }
+    let pack_cache: Map<str, Vec<u8>> = Map.new()
+    for entry in state.entries {
+        if entry.rel_path == rel_path {
+            if entry.kind is .RegularFile {
+                let bytes = reconstruct_regular_file(repo_dir, entry, mut pack_cache, mut telemetry)?
+                telemetry.logical_bytes_written = bytes.len()
+                telemetry.files_captured = 1
+                return (bytes, finish_telemetry(telemetry))
+            }
+            if entry.kind is .SqliteSnapshot {
+                // Stage to private repo tmp and verify SQLite PRAGMA integrity_check
+                // BEFORE emitting raw bytes to stdout (unless `--skip-sqlite-check` is passed
+                // for databases requiring app-defined SQL functions/extensions)!
+                let tmp_dir = "${repo_dir}/tmp"
+                make_private_dir(tmp_dir)?
+                let tmp_db = "${tmp_dir}/read-file-${std.sys.Clock.now()}.sqlite"
+                defer {
+                    let _ = (try std.sys.Fs.remove(tmp_db)).is_ok()
+                }
+                let _written = reconstruct_sqlite_snapshot_to_file(
+                    repo_dir,
+                    entry,
+                    tmp_db,
+                    mut pack_cache,
+                    mut telemetry,
+                )?
+                if !policy.skip_sqlite_check {
+                    sqlite_verify_integrity(tmp_db)?
+                }
+                let bytes = std.sys.Fs.read(tmp_db) catch {
+                    std.sys.IoError { path, .. } => fail error(.Io, "read verified sqlite temp failed: ${path}")
+                }
+                telemetry.logical_bytes_written = bytes.len()
+                telemetry.files_captured = 1
+                return (bytes, finish_telemetry(telemetry))
+            }
+        }
+    }
+    fail error(.NotFound, "file ${rel_path} not found in stream ${stream_id}")
+}
+
+pub fn verify_repository(
+    repo_dir: str,
+    stream_filter: str,
+) -> (VerifySummary, TelemetryReport) needs { Native, std.sys.Fs, std.sys.Clock } fails { Error } {
+    verify_repo_exists(repo_dir)?
+    let telemetry = start_telemetry("verify")
+    let all_streams = list_streams(repo_dir)?
+    let streams: Vec<str> = if stream_filter.is_empty() {
+        all_streams
+    } else {
+        let found = for s in all_streams {
+            if s == stream_filter {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            fail error(.NotFound, "stream ${stream_filter} not found in repository ${repo_dir}")
+        }
+        let one: Vec<str> = []
+        one.push(stream_filter.clone())
+        one
+    }
+
+    let summary = VerifySummary {
+        streams_verified: 0,
+        manifests_verified: 0,
+        packs_verified: 0,
+        files_verified: 0,
+        sqlite_dbs_verified: 0,
+        gaps_observed: 0,
+    }
+    let verified_packs: Set<str> = Set.new()
+    let pack_cache: Map<str, Vec<u8>> = Map.new()
+
+    for stream_id in streams {
+        let head = read_stream_head(repo_dir, stream_id)?
+        verify_stream_manifest_chain(repo_dir, stream_id, head)?
+        let manifests = list_stream_manifests(repo_dir, stream_id)?
+        if head.sequence == 0u64 {
+            if !manifests.is_empty() {
+                fail error(.BrokenManifestChain, "manifests present while HEAD is empty for ${stream_id}")
+            }
+        } else if manifests.is_empty() {
+            fail error(.BrokenManifestChain, "HEAD points to seq ${head.sequence} but no manifests exist for ${stream_id}")
+        }
+
+        let prev_digest = ""
+        let expected_seq: u64 = 1
+        let last_ep: u64 = 0
+        let last_seq: u64 = 0
+        let last_digest = ""
+        let running_state: Map<str, FileEntry> = Map.new()
+
+        for m in manifests {
+            validate_required_features(m.batch.required_features)?
+            if m.sequence != expected_seq || m.batch.prev_batch_digest != prev_digest {
+                fail error(.BrokenManifestChain, "manifest chain broken at seq ${m.sequence}")
+            }
+            if !m.batch.is_delta {
+                running_state.clear()
+            } else {
+                for dp in m.batch.deleted_paths {
+                    let _ = running_state.remove(dp)
+                }
+            }
+            for e in m.batch.entries {
+                running_state.insert(e.rel_path.clone(), e.clone())
+            }
+            let cur_entries: Vec<FileEntry> = []
+            running_state.for_each { _k, v => cur_entries.push(v.clone()) }
+            validate_generation_entries_no_symlink_escape(cur_entries.view_of())?
+            for e in m.batch.entries {
+                match e.kind {
+                    .RegularFile => {
+                        verify_regular_file_streaming(
+                            repo_dir,
+                            e,
+                            mut verified_packs,
+                            mut pack_cache,
+                            mut summary,
+                            mut telemetry,
+                        )?
+                    }
+                    .SqliteSnapshot => {
+                        verify_sqlite_snapshot_streaming(
+                            repo_dir,
+                            e,
+                            mut verified_packs,
+                            mut pack_cache,
+                            mut summary,
+                            mut telemetry,
+                        )?
+                        summary.sqlite_dbs_verified += 1
+                    }
+                    .Directory | .Symlink | .Unspecified => {}
+                }
+                summary.files_verified += 1
+            }
+            summary.gaps_observed += m.batch.gaps.len()
+            summary.manifests_verified += 1
+            prev_digest = m.digest.clone()
+            last_ep = m.writer_epoch
+            last_seq = m.sequence
+            last_digest = m.digest.clone()
+            expected_seq += 1
+        }
+
+        // Strict HEAD check: deleting or truncating the latest manifest MUST fail verify!
+        if head.sequence > 0u64 {
+            if last_seq != head.sequence || last_ep != head.writer_epoch || last_digest != head.digest {
+                fail error(
+                    .BrokenManifestChain,
+                    "HEAD (${head.writer_epoch}:${head.sequence}:${head.digest}) does not match latest manifest (${last_ep}:${last_seq}:${last_digest})",
+                )
+            }
+        }
+        summary.streams_verified += 1
+    }
+
+    telemetry.files_captured = summary.files_verified
+    telemetry.gaps_recorded = summary.gaps_observed
+    (summary, finish_telemetry(telemetry))
+}

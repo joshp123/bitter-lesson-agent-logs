@@ -1,0 +1,55 @@
+/// Findings from an earlier report, which are not worth reporting again.
+namespace gitleaks
+
+struct NotAReport {}
+
+/// Read the findings of a JSON report. Nothing when it isn't one.
+pub fn read_report(text: [u8]) -> Option<Vec<Finding>> {
+    try {
+        let root = std.json.Value.parse_bytes(text)?
+        if root.is_null() { return .Some([]) }
+        if !root.is_array() { fail NotAReport {} }
+        let out: Vec<Finding> = []
+        for i in 0..root.len() {
+            let .Some(item) = root.at_view(i) else { break }
+            out.push(read_finding(item)?)
+        }
+        .Some(out)
+    } catch {
+        NotAReport {} => .None,
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Read one finding of a JSON report.
+fn read_finding(item: std.json.Value) -> Finding fails { NotAReport } {
+    if !item.is_object() && !item.is_null() { fail NotAReport {} }
+    Finding {
+        rule: text_of(item, "RuleID")?, description: text_of(item, "Description")?, start_line: number_of(item, "StartLine")?,
+        end_line: number_of(item, "EndLine")?, start_column: number_of(item, "StartColumn")?, end_column: number_of(item, "EndColumn")?,
+        line: [], matched: bytes_of(item, "Match")?, secret: bytes_of(item, "Secret")?, file: bytes_of(item, "File")?,
+        symlink: bytes_of(item, "SymlinkFile")?, commit: text_of(item, "Commit")?, link: bytes_of(item, "Link")?,
+        entropy: entropy_of(item)?, author: bytes_of(item, "Author")?, email: bytes_of(item, "Email")?, date: text_of(item, "Date")?,
+        message: bytes_of(item, "Message")?, tags: [], fingerprint: bytes_of(item, "Fingerprint")?, required: [],
+    }
+}
+
+priv fn text_of(v: std.json.Value, name: str) -> str fails { NotAReport } {
+    let .Some(x) = v.get_view(name) else { return "" }
+    if x.is_null() { return "" }
+    x.as_str() ?? fail NotAReport {}
+}
+
+priv fn bytes_of(v: std.json.Value, name: str) -> Vec<u8> fails { NotAReport } { std.bytes.of_str(text_of(v, name)?) }
+
+priv fn number_of(v: std.json.Value, name: str) -> i64 fails { NotAReport } {
+    let .Some(x) = v.get_view(name) else { return 0 }
+    if x.is_null() { return 0 }
+    x.as_i64() ?? fail NotAReport {}
+}
+
+priv fn entropy_of(v: std.json.Value) -> f32 fails { NotAReport } {
+    let .Some(x) = v.get_view("Entropy") else { return 0.0f32 }
+    if x.is_null() { return 0.0f32 }
+    (x.as_f64() ?? fail NotAReport {}).to_f32()
+}

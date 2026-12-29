@@ -1,0 +1,562 @@
+/// Fills in templates, like Go's `text/template`.
+namespace gitleaks
+
+/// Go gives up at a depth of 100,000. Only a template that never ends gets this deep.
+priv const DEEPEST_TEMPLATE: u64 = 2_000
+
+@derive(Copy, Eq)
+priv enum TplFlow { Next, Break, Continue }
+
+/// What a message can point at.
+@derive(Copy, Eq)
+priv enum TplPlace { Step, Pipe, Command, Term }
+
+priv struct Render {
+    out: Vec<u8>
+    heap: GoHeap
+    vars: Vec<(str, GoValue)>
+    /// The template that is running.
+    name: Vec<u8>
+    depth: u64
+    place: TplPlace
+    at: u64
+}
+
+/// The report, and what went wrong if it isn't complete.
+///
+/// `tz` is the variable `TZ`, which says what the zone of this machine is.
+pub fn Template.render(t: Template, findings: Vec<Finding>, tz: Option<str>) -> (Vec<u8>, Option<str>) needs { std.os.Libc, std.sys.Clock, std.sys.Random } {
+    let heap = GoHeap { lists: [], dicts: [], rows: [], zones: [utc_zone(), local_zone(tz)], started: std.time.wall_ns() }
+    let all: Vec<GoValue> = []
+    for i in 0..findings.len() {
+        let row = finding_row(mut heap, findings[i])
+        heap.rows.push(row)
+        all.push(GoValue.Finding { row: i, loose: false })
+    }
+    let dot = heap.new_list(.Finding, all)
+    let r = Render { out: [], heap, vars: [("$$", dot.clone())], name: b"custom".to_vec(), depth: 0, place: .Step, at: 0 }
+    let problem = try {
+        for part in t.parts { if part.name == b"custom".to_vec() { r.walk(t, dot, part.steps)? } }
+        ""
+    } catch { BadTemplate { message } => message }
+    (r.out.clone(), if problem.is_empty() { .None } else { .Some(problem) })
+}
+
+priv fn finding_row(mut h: GoHeap, f: Finding) -> Vec<GoValue> {
+    let tags = h.new_list(.Text, [text_value(t) for t in f.tags])
+    let required = GoValue.List { kind: .Required, id: NO_ID, from: 0, to: 0 }
+    [
+        text_value(f.rule), text_value(f.description), GoValue.Int(f.start_line), GoValue.Int(f.end_line), GoValue.Int(f.start_column), GoValue.Int(f.end_column),
+        GoValue.Str(f.line.clone()), GoValue.Str(f.matched.clone()), GoValue.Str(f.secret.clone()), GoValue.Str(f.file.clone()), GoValue.Str(f.symlink.clone()),
+        text_value(f.commit), GoValue.Str(f.link.clone()), GoValue.F32(f.entropy), GoValue.Str(f.author.clone()), GoValue.Str(f.email.clone()), text_value(f.date),
+        GoValue.Str(f.message.clone()), tags, GoValue.Str(f.fingerprint.clone()), GoValue.NoFragment, required,
+    ]
+}
+
+priv fn Render.point(mut r: Render, place: TplPlace, at: u64) {
+    r.place = place
+    r.at = at
+}
+
+/// A mistake at the current place, with that place in the message.
+priv fn Render.bad(r: Render, t: Template, what: str) -> BadTemplate {
+    let line: u64 = 1
+    let from: u64 = 0
+    for i in 0..r.at {
+        if t.text[i] == '\n' {
+            line += 1
+            from = i + 1
+        }
+    }
+    let shown: Vec<u8> = []
+    for part in t.parts { for s in part.steps { if shown.is_empty() { s.find(mut shown, r.place, r.at, t.text) } } }
+    BadTemplate { message: "template: custom:$line:${r.at - from}: executing ${quoted(r.name)} at <${goregexp.lossy(shown)}>: $what" }
+}
+
+/// Write the part at `at` to `out`.
+priv fn TplStep.find(s: TplStep, mut out: Vec<u8>, place: TplPlace, at: u64, text: [u8]) {
+    match s {
+        .Action { at: here, pipe } => {
+            if place == .Step && here == at { s.write(mut out, text) }
+            pipe.find(mut out, place, at, text)
+        },
+        .Template { at: here, pipe, .. } => {
+            if place == .Step && here == at { s.write(mut out, text) }
+            if pipe is .Some(p) { p.find(mut out, place, at, text) }
+        },
+        .Branch(b) => {
+            if place == .Step && b.at == at && out.is_empty() { s.write(mut out, text) }
+            b.pipe.find(mut out, place, at, text)
+            for one in b.body { one.find(mut out, place, at, text) }
+            if b.otherwise is .Some(steps) { for one in steps { one.find(mut out, place, at, text) } }
+        },
+        _ => {},
+    }
+}
+
+priv fn TplPipe.find(p: TplPipe, mut out: Vec<u8>, place: TplPlace, at: u64, text: [u8]) {
+    if !out.is_empty() { return }
+    if place == .Pipe && p.at == at { return p.write(mut out, text) }
+    for c in p.commands {
+        if place == .Command && c.at == at && out.is_empty() { c.write(mut out, text) }
+        for a in c.args { a.find(mut out, place, at, text) }
+    }
+}
+
+priv fn TplTerm.find(t: TplTerm, mut out: Vec<u8>, place: TplPlace, at: u64, text: [u8]) {
+    if !out.is_empty() { return }
+    if t is .Pipe(p) { return p.find(mut out, place, at, text) }
+    if place == .Term && t.at() == at { return t.write(mut out, text) }
+    if t is .Chain { of, .. } { of.find(mut out, place, at, text) }
+}
+
+priv fn TplTerm.at(t: TplTerm) -> u64 {
+    match t {
+        .Dot { at } | .Nil { at } | .Bool { at, .. } | .Number { at, .. } | .Text { at, .. } | .Field { at, .. } | .Variable { at, .. } | .Chain { at, .. } | .Call { at, .. } => at,
+        .Pipe(p) => p.at,
+    }
+}
+
+priv fn Render.walk(mut r: Render, t: Template, dot: GoValue, steps: Vec<TplStep>) -> TplFlow needs { std.os.Libc, std.sys.Clock, std.sys.Random } fails { BadTemplate } {
+    for s in steps {
+        match s {
+            .Text { at, to } => r.out.push_bytes(t.text[at..to]),
+            .Action { at, pipe } => {
+                r.point(.Step, at)
+                let v = r.pipe(t, dot, pipe)?
+                if pipe.vars.is_empty() {
+                    r.point(.Step, at)
+                    let shown = if v is .None { b"<no value>".to_vec() } else { go_show(r.heap, v) }
+                    r.out.push_bytes(shown)
+                }
+            },
+            .Break { .. } => { return TplFlow.Break },
+            .Continue { .. } => { return TplFlow.Continue },
+            .Branch(b) => {
+                r.point(.Step, b.at)
+                let known = r.vars.len()
+                let flow = if b.word == .Range { r.range(t, dot, b)? } else {
+                    let v = r.pipe(t, dot, b.pipe)?
+                    if go_true(r.heap, v) { r.walk(t, if b.word == .With { v } else { dot.clone() }, b.body)? } else if b.otherwise is .Some(other) { r.walk(t, dot, other)? } else { TplFlow.Next }
+                }
+                r.vars.truncate(known)
+                if flow != .Next { return flow }
+            },
+            .Template { at, name, pipe } => {
+                r.point(.Step, at)
+                r.template(t, dot, name, pipe)?
+            },
+            .End | .Else { .. } => {},
+        }
+    }
+    TplFlow.Next
+}
+
+/// Whether Go takes `v` as true.
+fn go_true(h: GoHeap, v: GoValue) -> bool {
+    match v {
+        .None | .NoFragment => false,
+        .Bool(on) => on,
+        .Int(n) | .Int64(n) => n != 0,
+        .Byte(b) => b != 0,
+        .Uint64(n) => n != 0,
+        .Span(n) | .Month(n) | .WeekDay(n) => n != 0,
+        .Time(_) | .Version(_) | .Certificate(_) => true,
+        .F32(f) => f != 0.0,
+        .F64(f) => f != 0.0,
+        .Complex { re, im } => re != 0.0 || im != 0.0,
+        .Str(text) => !text.is_empty(),
+        .List { from, to, .. } => to > from,
+        .Dict(id) => id != NO_ID && !h.dicts[id].is_empty(),
+        .Words(words) => !words.is_empty(),
+        .Finding { .. } => true,
+        .Boxed(inner) => go_true(h, inner),
+    }
+}
+
+priv fn Render.range(mut r: Render, t: Template, dot: GoValue, b: TplBranch) -> TplFlow needs { std.os.Libc, std.sys.Clock, std.sys.Random } fails { BadTemplate } {
+    let over = r.pipe(t, dot, b.pipe)?.unboxed()
+    let count: u64 = 0
+    let entries: Vec<(GoValue, GoValue)> = []
+    match over {
+        .None => {},
+        .Int(n) | .Int64(n) | .Span(n) | .Month(n) | .WeekDay(n) => {
+            if b.pipe.vars.len() > 1 { fail r.bad(t, "can't use ${goregexp.lossy(go_show(r.heap, over))} to iterate over more than one variable") }
+            if n > 0 { count = n.to_u64() }
+        },
+        .Byte(n) => {
+            if b.pipe.vars.len() > 1 { fail r.bad(t, "can't use $n to iterate over more than one variable") }
+            count = n.to_u64()
+        },
+        .Uint64(n) => {
+            if b.pipe.vars.len() > 1 { fail r.bad(t, "can't use $n to iterate over more than one variable") }
+            count = n
+        },
+        .List { from, to, .. } => count = to - from,
+        .Dict(id) => {
+            for k in r.heap.keys(id) {
+                let v = r.heap.entry(id, k) ?? GoValue.None
+                entries.push((GoValue.Str(k.clone()), GoValue.Boxed(v)))
+            }
+            count = entries.len()
+        },
+        .Words(words) => {
+            let sorted = words.clone()
+            sorted.sort()
+            for (k, v) in sorted { entries.push((GoValue.Str(k.clone()), GoValue.Str(v.clone()))) }
+            count = entries.len()
+        },
+        _ => fail r.bad(t, "range can't iterate over ${goregexp.lossy(go_show(r.heap, over))}"),
+    }
+    if count == 0 {
+        if b.otherwise is .Some(other) {
+            let flow = r.walk(t, dot, other)?
+            return if flow == .Break { TplFlow.Next } else { flow }
+        }
+        return TplFlow.Next
+    }
+    let mark = r.vars.len()
+    let names = b.pipe.vars.len()
+    for i in 0..count {
+        let index = GoValue.Int(i.to_i64())
+        let item = match over {
+            .Int64(_) => GoValue.Int64(i.to_i64()),
+            .Byte(_) => GoValue.Byte(i.to_u8()),
+            .Uint64(_) => GoValue.Uint64(i),
+            .Span(_) => GoValue.Span(i.to_i64()),
+            .Month(_) => GoValue.Month(i.to_i64()),
+            .WeekDay(_) => GoValue.WeekDay(i.to_i64()),
+            .List { kind, id, from, .. } => {
+                let v = r.heap.lists[id][from + i].clone()
+                if kind == .Any { GoValue.Boxed(v) } else { v }
+            },
+            .Dict(_) | .Words(_) => {
+                index = entries[i].0.clone()
+                entries[i].1.clone()
+            },
+            _ => index.clone(),
+        }
+        if names > 0 {
+            if b.pipe.assign {
+                r.set_var(b.pipe.vars[0], if names > 1 { index.clone() } else { item.clone() })
+                if names > 1 { r.set_var(b.pipe.vars[1], item.clone()) }
+            } else {
+                r.vars[mark - 1].1 = item.clone()
+                if names > 1 { r.vars[mark - 2].1 = index.clone() }
+            }
+        }
+        let flow = r.walk(t, item, b.body)?
+        r.vars.truncate(mark)
+        if flow == .Break { break }
+    }
+    TplFlow.Next
+}
+
+priv fn Render.set_var(mut r: Render, name: str, move v: GoValue) {
+    let i = r.vars.len()
+    while i > 0 {
+        i -= 1
+        if r.vars[i].0 == name {
+            r.vars[i].1 = v
+            return
+        }
+    }
+}
+
+priv fn Render.template(mut r: Render, t: Template, dot: GoValue, name: Vec<u8>, pipe: Option<TplPipe>) needs { std.os.Libc, std.sys.Clock, std.sys.Random } fails { BadTemplate } {
+    let found: Option<u64> = .None
+    for i in 0..t.parts.len() { if t.parts[i].name == name { found = .Some(i) } }
+    let .Some(which) = found else { fail r.bad(t, "template ${quoted(name)} not defined") }
+    if r.depth == DEEPEST_TEMPLATE { fail r.bad(t, "exceeded maximum template depth (100000)") }
+    let inner = GoValue.None
+    if pipe is .Some(p) { inner = r.pipe(t, dot, p)? }
+    let vars = r.vars.clone()
+    let outer = r.name.clone()
+    r.vars = [("$$", inner.clone())]
+    r.name = name.clone()
+    r.depth += 1
+    r.walk(t, inner, t.parts[which].steps)?
+    r.depth -= 1
+    r.vars = vars
+    r.name = outer
+}
+
+priv fn Render.pipe(mut r: Render, t: Template, dot: GoValue, p: TplPipe) -> GoValue needs { std.os.Libc, std.sys.Clock, std.sys.Random } fails { BadTemplate } {
+    r.point(.Pipe, p.at)
+    let value: Option<GoValue> = .None
+    for c in p.commands { value = .Some(r.command(t, dot, c, value)?.unboxed()) }
+    let v = value ?? GoValue.None
+    for name in p.vars { if p.assign { r.set_var(name, v.clone()) } else { r.vars.push((name.clone(), v.clone())) } }
+    v
+}
+
+priv fn Render.not_a_function(r: Render, t: Template, args: Vec<TplTerm>, last: Option<GoValue>) needs { std.os.Libc, std.sys.Clock, std.sys.Random } fails { BadTemplate } {
+    if args.len() > 1 || last.is_some() { fail r.bad(t, "can't give argument to non-function ${goregexp.lossy(args[0].written(t.text))}") }
+}
+
+priv fn Render.command(mut r: Render, t: Template, dot: GoValue, c: TplCommand, last: Option<GoValue>) -> GoValue needs { std.os.Libc, std.sys.Clock, std.sys.Random } fails { BadTemplate } {
+    let first = c.args[0]
+    match first {
+        .Field { at, names } => {
+            r.point(.Term, at)
+            r.fields(t, dot, dot, names, at, c.args, last)?
+        },
+        .Chain { at, of, names } => r.chain(t, dot, of, names, at, c.args, last)?,
+        .Call { at, name } => {
+            r.point(.Term, at)
+            r.call(t, dot, name, .Command, c.at, c.args, last)?
+        },
+        .Pipe(p) => {
+            r.not_a_function(t, c.args, last)?
+            r.pipe(t, dot, p)?
+        },
+        .Variable { at, names } => r.variable(t, dot, names, at, c.args, last)?,
+        _ => {
+            r.point(.Term, first.at())
+            r.not_a_function(t, c.args, last)?
+            match first {
+                .Bool { on, .. } => GoValue.Bool(on),
+                .Dot { .. } => dot.clone(),
+                .Number { number, .. } => r.constant(t, number)?,
+                .Text { value, .. } => GoValue.Str(value.clone()),
+                _ => fail r.bad(t, "nil is not a command"),
+            }
+        },
+    }
+}
+
+/// A number whose type isn't given.
+priv fn Render.constant(r: Render, t: Template, n: TplNumber) -> GoValue needs { std.os.Libc, std.sys.Clock, std.sys.Random } fails { BadTemplate } {
+    if n.complex is .Some((re, im)) { return GoValue.Complex { re, im } }
+    let b = std.bytes.of_str(n.written)
+    let has_p = n.written.contains("p") || n.written.contains("P")
+    let hex_int = b.len() > 2 && b[0] == '0' && (b[1] | 0x20) == 'x' && !has_p
+    let marked = has_p || n.written.contains(".") || n.written.contains("e") || n.written.contains("E")
+    if n.float is .Some(f) && !hex_int && b[0] != '\'' && marked { return GoValue.F64(f) }
+    if n.int is .Some(i) { return GoValue.Int(i) }
+    if n.uint.is_some() { fail r.bad(t, "${n.written} overflows int") }
+    GoValue.None
+}
+
+priv fn Render.chain(mut r: Render, t: Template, dot: GoValue, of: TplTerm, names: Vec<str>, at: u64, args: Vec<TplTerm>, last: Option<GoValue>) -> GoValue needs { std.os.Libc, std.sys.Clock, std.sys.Random } fails { BadTemplate } {
+    r.point(.Term, at)
+    let base = r.arg(t, dot, "any", of)?
+    r.fields(t, dot, base, names, at, args, last)?
+}
+
+priv fn Render.variable(mut r: Render, t: Template, dot: GoValue, names: Vec<str>, at: u64, args: Vec<TplTerm>, last: Option<GoValue>) -> GoValue needs { std.os.Libc, std.sys.Clock, std.sys.Random } fails { BadTemplate } {
+    r.point(.Term, at)
+    let value = GoValue.None
+    for (name, v) in r.vars { if name == names[0] { value = v.clone() } }
+    if names.len() == 1 {
+        if !args.is_empty() { r.not_a_function(t, args, last)? }
+        return value
+    }
+    r.fields(t, dot, value, [names[i].clone() for i in 1..names.len()], at, args, last)?
+}
+
+/// Follow `.A.B.C`. Arguments go to the last one.
+priv fn Render.fields(mut r: Render, t: Template, dot: GoValue, base: GoValue, names: Vec<str>, at: u64, args: Vec<TplTerm>, last: Option<GoValue>) -> GoValue needs { std.os.Libc, std.sys.Clock, std.sys.Random } fails { BadTemplate } {
+    let v = base.clone()
+    for i in 0..names.len() {
+        if v is .None { return GoValue.None }
+        let ends = i + 1 == names.len()
+        let given: u64 = if !ends { 0 } else { (if args.is_empty() { 0 } else { args.len() - 1 }) + (if last.is_some() { 1 } else { 0 }) }
+        let name = names[i]
+        let outer = v.type_name()
+        let inner = v.unboxed()
+        v = match inner {
+            .None => fail r.bad(t, "nil pointer evaluating $outer.$name"),
+            .Finding { row, loose } => {
+                let wants: Option<u64> = if loose { .None } else { match name { "Redact" | "AddRequiredFindings" => .Some(1), "PrintRequiredFindings" => .Some(0), _ => .None } }
+                if wants is .Some(n) {
+                    if given != n { fail r.bad(t, "wrong number of args for $name: want $n got $given") }
+                    fail r.bad(t, "function $name has 0 return values; should be 1 or 2")
+                }
+                let found: Option<u64> = .None
+                for k in 0..FINDING_FIELDS.len() { if FINDING_FIELDS[k] == name { found = .Some(k) } }
+                let .Some(k) = found else { fail r.bad(t, "can't evaluate field $name in type $outer") }
+                if name == "requiredFindings" { fail r.bad(t, "$name is an unexported field of struct type $outer") }
+                if given > 0 { fail r.bad(t, "$name has arguments but cannot be invoked as function") }
+                r.heap.rows[row][k].clone()
+            },
+            .Dict(id) => {
+                if given > 0 { fail r.bad(t, "$name is not a method but has arguments") }
+                match r.heap.entry(id, std.bytes.of_str(name)) { .Some(x) => GoValue.Boxed(x), .None => GoValue.None }
+            },
+            .Words(words) => {
+                if given > 0 { fail r.bad(t, "$name is not a method but has arguments") }
+                let found = GoValue.None
+                for (k, x) in words { if k == std.bytes.of_str(name) { found = GoValue.Str(x.clone()) } }
+                found
+            },
+            .Certificate(c) => {
+                if name != "Cert" && name != "Key" { fail r.bad(t, "can't evaluate field $name in type $outer") }
+                if given > 0 { fail r.bad(t, "$name has arguments but cannot be invoked as function") }
+                GoValue.Str(if name == "Cert" { c.cert.clone() } else { c.key.clone() })
+            },
+            .NoFragment => {
+                let known = match name { "Raw" | "Bytes" | "FilePath" | "SymlinkFile" | "WindowsFilePath" | "CommitSHA" | "StartLine" | "CommitInfo" | "InheritedFromFinding" => true, _ => false }
+                fail r.bad(t, if known { "nil pointer evaluating $outer.$name" } else { "can't evaluate field $name in type $outer" })
+            },
+            _ => {
+                let .Some(kinds) = method_types(inner, name) else { fail r.bad(t, if is_hidden_field(inner, name) { "$name is an unexported field of struct type $outer" } else { "can't evaluate field $name in type $outer" }) }
+                r.method(t, dot, inner, name, kinds, at, if ends { args.clone() } else { [] }, if ends { last.clone() } else { .None })?
+            },
+        }
+    }
+    v
+}
+
+/// Call a function. Mistakes it makes itself are reported at `place`.
+priv fn Render.call(mut r: Render, t: Template, dot: GoValue, name: str, place: TplPlace, place_at: u64, args: Vec<TplTerm>, last: Option<GoValue>) -> GoValue needs { std.os.Libc, std.sys.Clock, std.sys.Random } fails { BadTemplate } {
+    let words = function_types(name).split(" ")
+    let types = [w.clone() for w in words if !w.is_empty()]
+    let rest = ""
+    if !types.is_empty() && types[types.len() - 1].starts_with("...") {
+        rest = types[types.len() - 1][3..].clone()
+        types.truncate(types.len() - 1)
+    }
+    let written = if args.is_empty() { 0u64 } else { args.len() - 1 }
+    let given = written + (if last.is_some() { 1 } else { 0 })
+    if !rest.is_empty() {
+        if given < types.len() { fail r.bad(t, "wrong number of args for $name: want at least ${types.len()} got $written") }
+    } else if given != types.len() { fail r.bad(t, "wrong number of args for $name: want ${types.len()} got $given") }
+    if name == "and" || name == "or" {
+        let v = GoValue.None
+        for i in 0..written {
+            v = r.arg(t, dot, "value", args[i + 1])?
+            if go_true(r.heap, v) == (name == "or") { return v }
+        }
+        if last is .Some(x) { v = x.clone() }
+        return v
+    }
+    let values: Vec<GoValue> = []
+    for i in 0..written {
+        let kind = if i < types.len() { types[i].clone() } else { rest.clone() }
+        values.push(r.arg(t, dot, kind, args[i + 1])?)
+    }
+    if last is .Some(x) {
+        let kind = if written < types.len() { types[written].clone() } else { rest.clone() }
+        values.push(r.check(t, x, kind)?)
+    }
+    if name == "call" {
+        let callee = values[0].unboxed()
+        let shown = if written > 0 { goregexp.lossy(args[1].written(t.text)) } else if callee is .Str(x) { goregexp.lossy(x) } else { "<${callee.type_name()} Value>" }
+        r.point(place, place_at)
+        fail r.bad(t, if callee is .None { "error calling call: call of nil" } else { "error calling call: non-function $shown of type ${callee.type_name()}" })
+    }
+    let result: Result<GoValue, BadTemplate> = try call_function(mut r.heap, name, values)
+    match result {
+        .Ok(v) => v,
+        .Err(e) => {
+            r.point(place, place_at)
+            fail r.bad(t, "error calling $name: ${e.message}")
+        },
+    }
+}
+
+/// Call a method of a time, a duration or a version. `kinds` are the types of its parameters.
+priv fn Render.method(mut r: Render, t: Template, dot: GoValue, of: GoValue, name: str, kinds: str, at: u64, args: Vec<TplTerm>, last: Option<GoValue>) -> GoValue needs { std.os.Libc, std.sys.Clock, std.sys.Random } fails { BadTemplate } {
+    let types = [w.clone() for w in kinds.split(" ") if !w.is_empty()]
+    let written = if args.is_empty() { 0u64 } else { args.len() - 1 }
+    let given = written + (if last.is_some() { 1 } else { 0 })
+    if given != types.len() { fail r.bad(t, "wrong number of args for $name: want ${types.len()} got $given") }
+    if method_flaw(of, name) is .Some(what) { fail r.bad(t, what) }
+    let values: Vec<GoValue> = []
+    for i in 0..written { values.push(r.arg(t, dot, types[i], args[i + 1])?) }
+    if last is .Some(x) { values.push(r.check(t, x, types[written])?) }
+    let result: Result<GoValue, BadTemplate> = try call_method(mut r.heap, of, name, values)
+    match result {
+        .Ok(v) => v,
+        .Err(e) => {
+            r.point(.Term, at)
+            fail r.bad(t, "error calling $name: ${e.message}")
+        },
+    }
+}
+
+/// How messages name the type of a parameter.
+priv fn shown_type(kind: str) -> str {
+    match kind { "any" => "interface {}", "value" => "reflect.Value", "dict" => "map[string]interface {}", "time" => "time.Time", "duration" => "time.Duration", "version" => "*semver.Version", "list" => "[]interface {}", "certificate" => "sprig.certificate", _ => kind.clone() }
+}
+
+/// Whether `v` can be given to a parameter, unpacked if needed.
+priv fn Render.check(r: Render, t: Template, v: GoValue, kind: str) -> GoValue needs { std.os.Libc, std.sys.Clock, std.sys.Random } fails { BadTemplate } {
+    if v is .None {
+        if kind == "any" || kind == "value" { return GoValue.None }
+        if kind == "dict" { return GoValue.Dict(NO_ID) }
+        if kind == "list" { return GoValue.List { kind: .Any, id: NO_ID, from: 0, to: 0 } }
+        fail r.bad(t, "invalid value; expected ${shown_type(kind)}")
+    }
+    if kind == "any" || kind == "value" { return v.clone() }
+    let inner = if v is .Boxed(x) && x is .None { v.clone() } else { v.unboxed() }
+    let fits = match inner {
+        .Str(_) => kind == "string",
+        .Int(_) => kind == "int",
+        .Int64(_) => kind == "int64",
+        .Bool(_) => kind == "bool",
+        .F64(_) => kind == "float64",
+        .Dict(_) => kind == "dict",
+        .Time(_) => kind == "time",
+        .Span(_) => kind == "duration",
+        .Version(version) => kind == "version" && version.pointed,
+        .List { kind: of, .. } => kind == "list" && of == .Any,
+        .Certificate(_) => kind == "certificate",
+        _ => false,
+    }
+    if !fits { fail r.bad(t, "wrong type for value; expected ${shown_type(kind)}; got ${inner.type_name()}") }
+    inner
+}
+
+/// The value of one argument, for a parameter of the type `kind`.
+priv fn Render.arg(mut r: Render, t: Template, dot: GoValue, kind: str, term: TplTerm) -> GoValue needs { std.os.Libc, std.sys.Clock, std.sys.Random } fails { BadTemplate } {
+    let at = term.at()
+    if term is .Pipe(p) { r.point(.Pipe, at) } else { r.point(.Term, at) }
+    let v = match term {
+        .Dot { .. } => dot.clone(),
+        .Nil { .. } => {
+            if kind == "dict" { return GoValue.Dict(NO_ID) }
+            if kind == "list" { return GoValue.List { kind: .Any, id: NO_ID, from: 0, to: 0 } }
+            if kind != "any" && kind != "value" { fail r.bad(t, "cannot assign nil to ${shown_type(kind)}") }
+            return GoValue.None
+        },
+        .Field { names, .. } => r.fields(t, dot, dot, names, at, [], .None)?,
+        .Variable { names, .. } => r.variable(t, dot, names, at, [], .None)?,
+        .Pipe(p) => r.pipe(t, dot, p)?,
+        .Call { name, .. } => r.call(t, dot, name, .Term, at, [], .None)?,
+        .Chain { of, names, .. } => r.chain(t, dot, of, names, at, [], .None)?,
+        .Bool { on, .. } => {
+            if kind == "any" || kind == "value" || kind == "bool" { return GoValue.Bool(on) }
+            GoValue.None
+        },
+        .Text { value, .. } => {
+            if kind == "any" || kind == "value" || kind == "string" { return GoValue.Str(value.clone()) }
+            GoValue.None
+        },
+        .Number { number, .. } => {
+            if kind == "any" || kind == "value" { return r.constant(t, number)? }
+            if kind == "int" && number.int is .Some(n) { return GoValue.Int(n) }
+            if kind == "int64" && number.int is .Some(n) { return GoValue.Int64(n) }
+            if kind == "uint32" && number.int is .Some(n) && n >= 0 { return GoValue.Int64(n & 0xffff_ffff) }
+            if kind == "duration" && number.int is .Some(n) { return GoValue.Span(n) }
+            if kind == "float64" && number.float is .Some(f) { return GoValue.F64(f) }
+            GoValue.None
+        },
+    }
+    match term {
+        .Bool { .. } | .Text { .. } | .Number { .. } => {
+            let shown = goregexp.lossy(term.written(t.text))
+            fail r.bad(t, match kind {
+                "bool" => "expected bool; found $shown",
+                "string" => "expected string; found $shown",
+                "int" | "int64" | "duration" => "expected integer; found $shown",
+                "uint32" => "expected unsigned integer; found $shown",
+                "float64" => "expected float; found $shown",
+                _ => "can't handle $shown for arg of type ${shown_type(kind)}",
+            })
+        },
+        _ => {},
+    }
+    r.check(t, v, kind)?
+}

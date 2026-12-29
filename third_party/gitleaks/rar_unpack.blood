@@ -1,0 +1,764 @@
+/// Unpacks the files of RAR archives like `nwaples/rardecode`, for versions 2.0, 2.9, 5.0 and 7.0.
+namespace gitleaks
+
+/// No word unpacks to more than this.
+priv const MARGIN: u64 = 8192
+priv const LEAST_RAR_WINDOW: u64 = 0x40000
+priv const MOST_FILTERS: u64 = 8192
+
+/// The window is a ring. Only the part that was written to so far is in memory, the rest is zero.
+struct RarWindow {
+    ring: Vec<u8> = []
+    size: u64 = 0
+    /// The next byte to read and to write.
+    r: u64 = 0
+    w: u64 = 0
+    /// Up to here there is room for any word.
+    easy: u64 = 0
+    /// How much of the file was handed out, for the filters that need it.
+    total: u64 = 0
+    queue: Vec<RarFilter> = []
+    /// What a filter gave.
+    filtered: Vec<u8> = []
+}
+
+/// Get ready for a file. `fresh` when it doesn't need the files before it.
+priv fn RarWindow.start(mut w: RarWindow, size: u64, fresh: bool) {
+    w.total = 0
+    if fresh {
+        w.queue.clear()
+        w.ring.clear()
+        w.w = 0
+    }
+    let size = std.num.max(size, LEAST_RAR_WINDOW)
+    if size > w.size {
+        if !fresh && w.size > 0 {
+            w.ring.resize_u8(w.size, 0)
+            let ring = w.ring[w.w..w.size].to_vec()
+            ring.push_bytes(w.ring[0..w.w])
+            w.ring = move ring
+            w.w = w.size
+        }
+        w.size = size
+    }
+    w.easy = 0
+    w.r = w.w
+}
+
+/// Whether there is room.
+@inline(always)
+priv fn RarWindow.is_open(mut w: RarWindow) -> bool { w.w < w.easy || w.make_room() }
+
+priv fn RarWindow.make_room(mut w: RarWindow) -> bool {
+    if w.w == w.size { return false }
+    if w.ring.len() < w.size && w.w + MARGIN >= w.ring.len() { w.ring.resize_u8(std.num.min(w.size, std.num.max(2 * w.ring.len(), w.w + 8 * MARGIN)), 0) }
+    w.easy = if w.ring.len() == w.size { w.size } else { w.ring.len() - MARGIN }
+    true
+}
+
+@inline(always)
+priv fn RarWindow.put(mut w: RarWindow, b: u8) {
+    w.ring[w.w] = b
+    w.w += 1
+}
+
+/// Repeat `len` bytes from `offset` back. What doesn't fit before the end of the window is lost.
+priv fn RarWindow.repeat(mut w: RarWindow, len: u64, offset: u64) {
+    let len = len % w.size
+    let from = if offset <= w.w { w.w - offset } else { (w.size - (offset - w.w) % w.size) % w.size }
+    if from > w.w {
+        let n = std.num.min(len, w.size - from)
+        // Up there everything is still zero before the first time around.
+        if from + n <= w.ring.len() { w.ring.copy_within(w.w, from, n) } else {
+            for i in 0..n { w.ring[w.w + i] = if from + i < w.ring.len() { w.ring[from + i] } else { 0 } }
+        }
+        w.w += n
+        len -= n
+        from = 0
+    }
+    let n = std.num.min(len, w.size - w.w)
+    if from + len <= w.w {
+        w.ring.copy_within(w.w, from, n)
+    } else { for i in 0..n { w.ring[w.w + i] = w.ring[from + i] } }
+    w.w += n
+}
+
+/// Add a filter that starts `offset` bytes after what was unpacked so far.
+@overflow(wrap)
+priv fn RarWindow.add_filter(mut w: RarWindow, move f: RarFilter) fails { RarStop } {
+    if w.queue.len() >= MOST_FILTERS { fail rar_error("too many filters") }
+    f.offset += (w.w - w.r).to_i64()
+    for before in w.queue {
+        if f.offset < before.offset { fail rar_error("invalid filter") }
+        f.offset -= before.offset
+    }
+    let size = w.size.to_i64()
+    f.offset %= size
+    if f.offset < 0 { f.offset += size }
+    f.len %= w.size
+    w.queue.push(move f)
+}
+
+/// A part of what is unpacked: from the window, or what a filter gave.
+@derive(Copy)
+struct RarPiece {
+    filtered: bool = false
+    from: u64 = 0
+    to: u64 = 0
+}
+
+/// Unpacks the files of an archive. Those of a solid one build on each other.
+struct RarUnpacker {
+    /// What the first file was packed with, 0 before it.
+    version: u64 = 0
+    bits: RarBits = RarBits.over(0)
+    started: bool = false
+    window: RarWindow = RarWindow {}
+    /// Why it stopped. This is told once everything before it is handed out.
+    stopped: Option<RarStop> = .None
+    /// The lengths of the codes, which the next ones may build on.
+    lengths: Vec<u8> = []
+    /// Codes for bytes and words, for offsets, for the last bits of those, and for lengths.
+    main: RarCode = RarCode {}
+    offset: RarCode = RarCode {}
+    low: RarCode = RarCode {}
+    length: RarCode = RarCode {}
+    offsets: [u64; 4] = [0; 4]
+    len: u64 = 0
+    /// Whether the header of the current block was read.
+    headed: bool = false
+    /// Whether nothing comes after the current block.
+    is_last: bool = false
+    // Version 2.9.
+    last_low: u64 = 0
+    lows: u64 = 0
+    is_text: bool = false
+    has_text: bool = false
+    text: RarPpm = RarPpm {}
+    escape: u8 = 2
+    /// The filters that were told so far, and which of them came last.
+    filters: Vec<RarFilterKind> = []
+    filter_lens: Vec<u64> = []
+    filter: u64 = 0
+    programs: Vec<RarProgram> = []
+    // Version 2.0.
+    left: i64 = 0
+    is_audio: bool = false
+    sounds: Vec<RarSound> = []
+    channels: u64 = 0
+    channel: u64 = 0
+    change: i64 = 0
+}
+
+/// Start with a file. `fresh` when it doesn't need the ones before it.
+fn RarUnpacker.start(mut u: RarUnpacker, move feed: RarFeed, version: u64, window: u64, fresh: bool, size: i64) fails { RarStop } {
+    u.stopped = .None
+    u.window.start(window, fresh)
+    u.bits.feed = move feed
+    if u.version == 0 { u.version = version }
+    // The original keeps the decoder of the first file, which goes by the older name.
+    if u.started && (if u.version == 70 { 50 } else { u.version }) != version { fail rar_error("multiple decoders in a single archive not supported") }
+    u.started = true
+    u.start_decoder(version, fresh, size)
+}
+
+priv fn RarUnpacker.start_decoder(mut u: RarUnpacker, version: u64, fresh: bool, size: i64) {
+    u.bits.at = 0
+    u.bits.given = 0
+    u.is_last = false
+    if version >= 50 {
+        // Bits that are left from the last file stay.
+        u.bits.limited = true
+        u.version = version
+        if fresh { u.offsets = [0; 4] }
+        if fresh { u.len = 0 }
+        return
+    }
+    u.bits.v = 0
+    u.bits.n = 0
+    u.left = size
+    if !fresh { return }
+    u.headed = false
+    u.lengths = []
+    if version == 20 {
+        u.is_audio = false
+        u.channels = 1
+        u.channel = 0
+        u.change = 0
+        u.sounds = [RarSound {} for _ in 0..4]
+        return
+    }
+    u.offsets = [0; 4]
+    u.len = 0
+    u.escape = 2
+    u.forget_filters()
+    u.programs = []
+}
+
+priv fn RarUnpacker.forget_filters(mut u: RarUnpacker) {
+    u.filter = 0
+    u.filter_lens = []
+    u.filters = []
+}
+
+/// The next part of the file. An empty one when the original doesn't get any further either.
+fn RarUnpacker.next(mut u: RarUnpacker, b: [u8]) -> RarPiece fails { RarStop } {
+    if u.window.w == u.window.r { u.fill(b)? }
+    let r = u.window.r
+    if u.window.queue.is_empty() {
+        u.window.r = u.window.w
+        u.window.total += u.window.w - r
+        return RarPiece { from: r, to: u.window.w }
+    }
+    let offset = u.window.queue[0].offset
+    if offset < 0 { fail rar_error("invalid filter") }
+    if offset > 0 {
+        let n = std.num.min(offset.to_u64(), u.window.w - r)
+        u.window.r += n
+        u.window.queue[0].offset -= n.to_i64()
+        u.window.total += n
+        return RarPiece { from: r, to: r + n }
+    }
+    u.run_filters(b)?
+    let n = u.window.filtered.len()
+    u.window.total += n
+    RarPiece { filtered: true, from: 0, to: n }
+}
+
+fn RarUnpacker.view(u: view RarUnpacker, p: RarPiece) -> [u8] from { u } {
+    if p.filtered { u.window.filtered[p.from..p.to] } else { u.window.ring[p.from..p.to] }
+}
+
+priv fn RarUnpacker.fill(mut u: RarUnpacker, b: [u8]) fails { RarStop } {
+    if u.stopped is .None {
+        if u.window.w == u.window.size {
+            u.window.r = 0
+            u.window.w = 0
+        }
+        u.stopped = if u.version >= 50 { u.fill_50(b) } else if u.version == 29 { u.fill_29(b) } else { u.fill_20(b) }
+        if u.window.w != u.window.r { return }
+    }
+    if std.mem.replace(mut u.stopped, .None) is .Some(why) { fail why }
+}
+
+priv fn RarUnpacker.run_filters(mut u: RarUnpacker, b: [u8]) fails { RarStop } {
+    let len = u.window.queue[0].len
+    let data: Vec<u8> = []
+    while true {
+        let (r, n) = (u.window.r, std.num.min(len - data.len(), u.window.w - u.window.r))
+        data.push_bytes(u.window.ring[r..r + n])
+        u.window.r += n
+        if data.len() == len { break }
+        u.fill(b)?
+        if u.window.w == u.window.r { fail rar_error("no progress") }
+    }
+    while true {
+        let f = u.window.queue.remove(0) ?? fail rar_error("invalid filter")
+        let total = u.window.total
+        data = match f.kind {
+            .Program { index } => u.programs[index].run(f, move data, total)?,
+            _ => f.apply(move data, total),
+        }
+        if u.window.queue.is_empty() { break }
+        if u.window.queue[0].offset != 0 {
+            u.window.queue[0].offset -= len.to_i64()
+            break
+        }
+        if u.window.queue[0].len != data.len() { fail rar_error("invalid filter") }
+    }
+    u.window.filtered = move data
+}
+
+/// Put an offset in front of those before it.
+@inline(always)
+priv fn RarUnpacker.push_offset(mut u: RarUnpacker, offset: u64) { u.offsets = [offset, u.offsets[0], u.offsets[1], u.offsets[2]] }
+
+/// Move one of the last offsets to the front.
+priv fn RarUnpacker.pick_offset(mut u: RarUnpacker, i: u64) {
+    let offset = u.offsets[i]
+    let k = i
+    while k > 0 {
+        u.offsets[k] = u.offsets[k - 1]
+        k -= 1
+    }
+    u.offsets[0] = offset
+}
+
+priv const RAR_LENGTHS: [u64; 28] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224]
+priv const LENGTH_BITS: [u64; 28] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5]
+priv const OFFSETS: [u64; 60] = [
+    0, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384, 24576, 32768, 49152, 65536, 98304, 131072,
+    196608, 262144, 327680, 393216, 458752, 524288, 589824, 655360, 720896, 786432, 851968, 917504, 983040, 1048576, 1310720, 1572864, 1835008, 2097152, 2359296, 2621440, 2883584,
+    3145728, 3407872, 3670016, 3932160,
+]
+priv const OFFSET_BITS: [u64; 60] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 18, 18, 18, 18,
+    18, 18, 18, 18, 18, 18, 18, 18,
+]
+priv const SHORT_OFFSETS: [u64; 8] = [0, 4, 8, 16, 32, 64, 128, 192]
+priv const SHORT_OFFSET_BITS: [u64; 8] = [2, 2, 3, 4, 5, 6, 6, 6]
+
+/// A length by its number. Longer offsets have longer ones.
+@inline(always)
+priv fn RarUnpacker.read_len(mut u: RarUnpacker, b: [u8], i: u64) -> u64 fails { RarStop } {
+    if LENGTH_BITS[i] == 0 { RAR_LENGTHS[i] } else { RAR_LENGTHS[i] + u.bits.bits(b, LENGTH_BITS[i])? }
+}
+
+priv fn RarUnpacker.short_offset(mut u: RarUnpacker, b: [u8], i: u64) fails { RarStop } {
+    u.push_offset(u.offsets[0])
+    let extra = u.bits.bits(b, SHORT_OFFSET_BITS[i])?
+    u.offsets[0] = SHORT_OFFSETS[i] + 1 + extra
+    u.len = 2
+}
+
+// Version 2.9.
+
+priv const MAIN_29: u64 = 299
+priv const OFFSET_29: u64 = 60
+priv const LOW_29: u64 = 17
+priv const LENGTH_29: u64 = 28
+
+priv fn RarUnpacker.fill_29(mut u: RarUnpacker, b: [u8]) -> Option<RarStop> {
+    if u.is_last { return .Some(.Eof) }
+    while u.window.is_open() {
+        try {
+            if !u.headed { u.block_29(b)? }
+            let data = if u.is_text { u.text_29(b)? } else { u.words_29(b)? }
+            if !data.is_empty() { u.filter_29(data)? }
+        } catch {
+            RarStop.Block => { u.headed = false },
+            RarStop.File => {
+                u.is_last = true
+                return .Some(.Eof)
+            },
+            RarStop.BlockAndFile => {
+                u.is_last = true
+                u.headed = false
+                return .Some(.Eof)
+            },
+            RarStop.Eof => return .Some(rar_error(RAR_SHORT)),
+            RarStop.Bad { reason } => return .Some(RarStop.Bad { reason }),
+        }
+    }
+    .None
+}
+
+priv fn RarUnpacker.block_29(mut u: RarUnpacker, b: [u8]) fails { RarStop } {
+    u.headed = true
+    u.bits.n -= u.bits.n % 8
+    if u.bits.bits(b, 1)? == 1 {
+        u.is_text = true
+        if !u.has_text { u.text = RarPpm.new() }
+        u.has_text = true
+        let order = u.bits.bits(b, 7)?
+        u.bits.unshift()
+        let reset = order & 0x20 != 0
+        let megabytes = if reset { u.bits.byte(b)?.to_i32() + 1 } else { 0 }
+        if order & 0x40 != 0 { u.escape = u.bits.byte(b)? }
+        let most = (order & 0x1f).to_i64() + 1
+        if most > 16 { most = 16 + (most - 16) * 3 }
+        return u.text.start(mut u.bits, b, reset, most, megabytes)?
+    }
+    u.is_text = false
+    u.last_low = 0
+    u.lows = 0
+    let add = u.bits.bits(b, 1)? == 1
+    if u.lengths.is_empty() { u.lengths = Vec.filled(MAIN_29 + OFFSET_29 + LOW_29 + LENGTH_29, 0u8) }
+    u.bits.lengths(b, mut u.lengths, u.lengths.len(), add)?
+    let (a, c, d) = (MAIN_29, MAIN_29 + OFFSET_29, MAIN_29 + OFFSET_29 + LOW_29)
+    u.main = RarCode.new(u.lengths[0..a])
+    u.offset = RarCode.new(u.lengths[a..c])
+    u.low = RarCode.new(u.lengths[c..d])
+    u.length = RarCode.new(u.lengths[d..u.lengths.len()])
+}
+
+/// Fill the window with words, up to a filter. Returns the bytes that describe it.
+priv fn RarUnpacker.words_29(mut u: RarUnpacker, b: [u8]) -> Vec<u8> fails { RarStop } {
+    while u.window.is_open() {
+        let word = u.main.read(mut u.bits, b)?
+        if word < 256 {
+            u.window.put(word.to_u8())
+            continue
+        }
+        if word >= 271 { u.far_29(b, word - 271)? } else if word >= 263 { u.short_offset(b, word - 263)? } else if word >= 259 {
+            u.pick_offset(word - 259)
+            let i = u.length.read(mut u.bits, b)?
+            u.len = RAR_LENGTHS[i] + 2
+            if LENGTH_BITS[i] > 0 { u.len += u.bits.bits(b, LENGTH_BITS[i])? }
+        } else if word == 256 {
+            if u.bits.bits(b, 1)? == 1 { fail RarStop.Block }
+            fail if u.bits.bits(b, 1)? == 1 { RarStop.BlockAndFile } else { RarStop.File }
+        } else if word == 257 {
+            let flags = u.bits.bits(b, 8)?
+            let n = (flags & 7) + 1
+            if n == 7 { n = u.bits.bits(b, 8)? + 7 } else if n == 8 { n = u.bits.bits(b, 16)? }
+            let out: Vec<u8> = [flags.to_u8()]
+            for c in u.bits.many(b, n)? { out.push(c) }
+            return out
+        }
+        u.window.repeat(u.len, u.offsets[0])
+    }
+    []
+}
+
+priv fn RarUnpacker.far_29(mut u: RarUnpacker, b: [u8], i: u64) fails { RarStop } {
+    u.len = RAR_LENGTHS[i] + 3
+    if LENGTH_BITS[i] > 0 { u.len += u.bits.bits(b, LENGTH_BITS[i])? }
+    let k = u.offset.read(mut u.bits, b)?
+    let offset = OFFSETS[k] + 1
+    let n = OFFSET_BITS[k]
+    if n >= 4 {
+        if n > 4 { offset += u.bits.bits(b, n - 4)? << 4 }
+        if u.lows > 0 {
+            u.lows -= 1
+            offset += u.last_low
+        } else {
+            let low = u.low.read(mut u.bits, b)?
+            if low == 16 { u.lows = 15 } else { u.last_low = low }
+            offset += u.last_low
+        }
+    } else if n > 0 { offset += u.bits.bits(b, n)? }
+    if offset >= 0x2000 { u.len += 1 }
+    if offset >= 0x40000 { u.len += 1 }
+    u.push_offset(offset)
+}
+
+/// The same for a block of text.
+priv fn RarUnpacker.text_29(mut u: RarUnpacker, b: [u8]) -> Vec<u8> fails { RarStop } {
+    while u.window.is_open() {
+        let c = u.text.byte(mut u.bits, b)?
+        if c != u.escape {
+            u.window.put(c)
+            continue
+        }
+        match u.text.byte(mut u.bits, b)? {
+            0 => fail RarStop.Block,
+            2 => fail RarStop.BlockAndFile,
+            3 => {
+                let flags = u.text.byte(mut u.bits, b)?
+                let n = (flags & 7).to_u64() + 1
+                if n == 7 { n += u.text.byte(mut u.bits, b)?.to_u64() } else if n == 8 {
+                    n = u.text.byte(mut u.bits, b)?.to_u64() << 8
+                    n |= u.text.byte(mut u.bits, b)?.to_u64()
+                }
+                let out: Vec<u8> = [flags]
+                for _ in 0..n { out.push(u.text.byte(mut u.bits, b)?) }
+                return out
+            },
+            4 => {
+                let offset: u64 = 0
+                for _ in 0..3 { offset = offset << 8 | u.text.byte(mut u.bits, b)?.to_u64() }
+                let len = u.text.byte(mut u.bits, b)?.to_u64()
+                u.window.repeat(len + 32, offset + 2)
+            },
+            5 => {
+                let len = u.text.byte(mut u.bits, b)?.to_u64()
+                u.window.repeat(len + 4, 1)
+            },
+            _ => u.window.put(u.escape),
+        }
+    }
+    []
+}
+
+/// Read what a filter is and where it starts.
+@overflow(wrap)
+priv fn RarUnpacker.filter_29(mut u: RarUnpacker, data: [u8]) fails { RarStop } {
+    let flags = data[0]
+    let rest: [u8] = data[1..data.len()]
+    let r = RarBits.over(rest.len())
+    if flags & 0x80 != 0 {
+        let n = r.number(rest)?.to_u64()
+        if n == 0 { u.forget_filters() } else {
+            n -= 1
+            if n > 1024 || n > u.filters.len() { fail rar_error("invalid filter") }
+        }
+        u.filter = n
+    }
+    let offset = r.number(rest)?
+    if flags & 0x40 != 0 { offset += 258 }
+    let i = u.filter
+    if i == u.filter_lens.len() { u.filter_lens.push(0) }
+    if flags & 0x20 != 0 { u.filter_lens[i] = r.number(rest)?.to_u64() }
+    let f = RarFilter { kind: .Arm, offset: offset.to_i64(), len: u.filter_lens[i] }
+    if flags & 0x10 != 0 {
+        let told = r.bits(rest, 7)?
+        for k in 0u64..7 { if told >> k & 1 == 1 { f.registers.push((k, r.number(rest)?)) } }
+    }
+    if i == u.filters.len() {
+        let n = r.number(rest)?.to_u64()
+        if n > 0x10000 || n == 0 { fail rar_error("invalid filter") }
+        let code = r.many(rest, n)?
+        let sum: u8 = 0
+        for c in code { sum ^= c }
+        // The first byte is the sum of the others.
+        if sum != 0 { fail rar_error("invalid filter") }
+        let kind = known_filter(code)
+        if kind is .None {
+            u.programs.push(RarProgram.read(code)?)
+            kind = .Some(.Program { index: u.programs.len() - 1 })
+        }
+        if kind is .Some(k) { u.filters.push(k) }
+        u.filter_lens.push(f.len)
+    }
+    if flags & 8 != 0 {
+        let n = r.number(rest)?.to_u64()
+        if n > 0x1fc0 { fail rar_error("invalid filter") }
+        f.global = r.many(rest, n)?
+    }
+    f.kind = u.filters[i]
+    u.window.add_filter(move f)?
+}
+
+// Versions 5.0 and 7.0.
+
+priv const MAIN_50: u64 = 306
+priv const LOW_50: u64 = 16
+priv const LENGTH_50: u64 = 44
+
+priv fn RarUnpacker.fill_50(mut u: RarUnpacker, b: [u8]) -> Option<RarStop> {
+    while u.window.is_open() {
+        let word = try { u.main.read(mut u.bits, b)? } catch {
+            RarStop.Eof => {
+                // This is how a block ends.
+                if u.is_last { return .Some(.Eof) }
+                try { u.block_50(b)? } catch {
+                    RarStop.Eof => return .Some(rar_error(RAR_SHORT)),
+                    e => return .Some(e),
+                }
+                continue
+            },
+            e => return .Some(e),
+        }
+        if word < 256 {
+            u.window.put(word.to_u8())
+            continue
+        }
+        try {
+            if word >= 262 { u.far_50(b, word - 262)? } else if word >= 258 {
+                u.pick_offset(word - 258)
+                let i = u.length.read(mut u.bits, b)?
+                u.len = u.len_50(b, i)?
+            } else if word == 256 {
+                u.filter_50(b)?
+                continue
+            }
+            u.window.repeat(u.len, u.offsets[0])
+        } catch {
+            RarStop.Eof => return .Some(rar_error(RAR_SHORT)),
+            e => return .Some(e),
+        }
+    }
+    .None
+}
+
+priv fn RarUnpacker.block_50(mut u: RarUnpacker, b: [u8]) fails { RarStop } {
+    let flags = u.bits.byte(b)?
+    let count = (flags >> 3 & 3).to_u64() + 1
+    if count == 4 { fail rar_error("corrupt decode header") }
+    let told = u.bits.byte(b)?
+    let sum = 0x5a ^ flags
+    let len: i64 = 0
+    for i in 0..count {
+        let c = u.bits.byte(b)?
+        sum ^= c
+        len |= c.to_i64() << (i * 8).to_i64()
+    }
+    if sum != told { fail rar_error("corrupt decode header") }
+    u.bits.limit((flags & 7).to_i64() + 1 + (len - 1) * 8)
+    u.is_last = flags & 0x40 != 0
+    if flags & 0x80 == 0 { return }
+    let a = MAIN_50 + if u.version == 70 { 80 } else { 64 }
+    u.lengths = Vec.filled(a + LOW_50 + LENGTH_50, 0u8)
+    u.bits.lengths(b, mut u.lengths, u.lengths.len(), false)?
+    u.main = RarCode.new(u.lengths[0..MAIN_50])
+    u.offset = RarCode.new(u.lengths[MAIN_50..a])
+    u.low = RarCode.new(u.lengths[a..a + LOW_50])
+    u.length = RarCode.new(u.lengths[a + LOW_50..u.lengths.len()])
+}
+
+@inline(always)
+priv fn RarUnpacker.len_50(mut u: RarUnpacker, b: [u8], i: u64) -> u64 fails { RarStop } {
+    if i < 8 { return i + 2 }
+    let n = i / 4 - 1
+    if n == 0 { return (4 | i & 3) + 2 }
+    ((4 | i & 3) << n | u.bits.bits(b, n)?) + 2
+}
+
+priv fn RarUnpacker.far_50(mut u: RarUnpacker, b: [u8], i: u64) fails { RarStop } {
+    let len = u.len_50(b, i)?
+    let slot = u.offset.read(mut u.bits, b)?
+    let offset = slot + 1
+    if slot >= 4 {
+        let n = slot / 2 - 1
+        offset = ((2 | slot & 1) << n) + 1
+        if n >= 4 {
+            if n > 4 { offset += u.bits.bits(b, n - 4)? << 4 }
+            offset += u.low.read(mut u.bits, b)?
+        } else { offset += u.bits.bits(b, n)? }
+    }
+    if offset > 0x100 { len += 1 }
+    if offset > 0x2000 { len += 1 }
+    if offset > 0x40000 { len += 1 }
+    u.push_offset(offset)
+    u.len = len
+}
+
+priv fn RarUnpacker.filter_50(mut u: RarUnpacker, b: [u8]) fails { RarStop } {
+    let offset = u.bits.number_50(b)?
+    let len = u.bits.number_50(b)?
+    let kind: RarFilterKind = match u.bits.bits(b, 3)? {
+        0 => .Delta { channels: u.bits.bits(b, 5)? + 1 },
+        1 => .Jumps { other: 0xe8, short: true },
+        2 => .Jumps { other: 0xe9, short: true },
+        3 => .Arm,
+        _ => fail rar_error("unknown V5 filter"),
+    }
+    u.window.add_filter(RarFilter { kind, offset: offset.to_i64(), len })?
+}
+
+/// A number the way the filters of RAR 5 have them.
+priv fn RarBits.number_50(mut r: RarBits, b: [u8]) -> u64 fails { RarStop } {
+    let count = r.bits(b, 2)? + 1
+    let v: u64 = 0
+    for i in 0..count { v |= r.bits(b, 8)? << i * 8 }
+    v
+}
+
+// Version 2.0.
+
+priv const MAIN_20: u64 = 298
+priv const OFFSET_20: u64 = 48
+priv const LENGTH_20: u64 = 28
+priv const SOUND_20: u64 = 257
+
+priv fn RarUnpacker.fill_20(mut u: RarUnpacker, b: [u8]) -> Option<RarStop> {
+    while u.left > 0 && u.window.is_open() {
+        let at_header = !u.headed
+        try {
+            if at_header { u.block_20(b)? }
+            at_header = false
+            if u.is_audio { u.sounds_20(b)? } else { u.words_20(b)? }
+        } catch {
+            RarStop.Block => { u.headed = false },
+            // Only here the original gives the end of the data as the end of the file.
+            RarStop.Eof => return .Some(if at_header { .Eof } else { rar_error(RAR_SHORT) }),
+            e => return .Some(e),
+        }
+    }
+    if u.left == 0 { .Some(.Eof) } else { .None }
+}
+
+priv fn RarUnpacker.block_20(mut u: RarUnpacker, b: [u8]) fails { RarStop } {
+    let audio = u.bits.bits(b, 1)? == 1
+    u.is_audio = audio
+    if u.bits.bits(b, 1)? == 0 || u.lengths.is_empty() { u.lengths = Vec.filled(4 * SOUND_20, 0u8) }
+    // The original goes on without a complete header when it is asked again.
+    u.headed = true
+    if audio {
+        u.channels = u.bits.bits(b, 2)? + 1
+        if u.channel >= u.channels { u.channel = 0 }
+        u.bits.lengths_20(b, mut u.lengths, SOUND_20 * u.channels)?
+        for i in 0..u.channels { u.sounds[i].code = RarCode.new(u.lengths[SOUND_20 * i..SOUND_20 * (i + 1)]) }
+        return
+    }
+    let (a, c) = (MAIN_20, MAIN_20 + OFFSET_20)
+    u.bits.lengths_20(b, mut u.lengths, c + LENGTH_20)?
+    u.main = RarCode.new(u.lengths[0..a])
+    u.offset = RarCode.new(u.lengths[a..c])
+    u.length = RarCode.new(u.lengths[c..c + LENGTH_20])
+}
+
+priv fn RarUnpacker.words_20(mut u: RarUnpacker, b: [u8]) fails { RarStop } {
+    while u.left > 0 && u.window.is_open() {
+        let word = u.main.read(mut u.bits, b)?
+        if word < 256 {
+            u.window.put(word.to_u8())
+            u.left -= 1
+            continue
+        }
+        if word > 269 {
+            u.len = u.read_len(b, word - 270)? + 3
+            let k = u.offset.read(mut u.bits, b)?
+            let offset = OFFSETS[k] + 1
+            if OFFSET_BITS[k] > 0 { offset += u.bits.bits(b, OFFSET_BITS[k])? }
+            if offset >= 0x2000 { u.len += 1 }
+            if offset >= 0x40000 { u.len += 1 }
+            u.push_offset(offset)
+        } else if word == 269 { fail RarStop.Block } else if word == 256 { u.push_offset(u.offsets[0]) } else if word < 261 {
+            let offset = u.offsets[word - 257]
+            u.push_offset(offset)
+            let i = u.length.read(mut u.bits, b)?
+            u.len = u.read_len(b, i)? + 2
+            if offset >= 0x101 { u.len += 1 }
+            if offset >= 0x2000 { u.len += 1 }
+            if offset >= 0x40000 { u.len += 1 }
+        } else { u.short_offset(b, word - 261)? }
+        u.window.repeat(u.len, u.offsets[0])
+        u.left -= u.len.to_i64()
+    }
+}
+
+/// How one channel of a sound goes on.
+priv struct RarSound {
+    code: RarCode = RarCode {}
+    weights: [i64; 5] = [0; 5]
+    last: [i64; 4] = [0; 4]
+    change: i64 = 0
+    errors: [i64; 11] = [0; 11]
+    count: u64 = 0
+    byte: i64 = 0
+}
+
+priv fn RarUnpacker.sounds_20(mut u: RarUnpacker, b: [u8]) fails { RarStop } {
+    while u.left > 0 && u.window.is_open() {
+        let word = u.sounds[u.channel].code.read(mut u.bits, b)?
+        if word == 256 { fail RarStop.Block }
+        let c = u.sound(word.to_i64())
+        u.window.put(c)
+        u.left -= 1
+        u.channel += 1
+        if u.channel >= u.channels { u.channel = 0 }
+    }
+}
+
+@overflow(wrap)
+priv fn RarUnpacker.sound(mut u: RarUnpacker, off: i64) -> u8 {
+    let change = u.change
+    let i = u.channel
+    let v = u.sounds[i]
+    let last = v.last
+    let last = [v.change, v.change - last[0], last[1], last[2]]
+    let w = v.weights
+    let guess = 8 * v.byte + w[0] * last[0] + w[1] * last[1] + w[2] * last[2] + w[3] * last[3] + w[4] * change
+    let byte = (guess >> 3 & 255) - off
+    let d = off << 3
+    let errors = v.errors
+    errors[0] += distance(d, 0)
+    let with = [last[0], last[1], last[2], last[3], change]
+    for k in 0u64..5 {
+        errors[2 * k + 1] += distance(d, with[k])
+        errors[2 * k + 2] += distance(d, -with[k])
+    }
+    let count = v.count + 1
+    if count % 32 == 0 {
+        let least: u64 = 0
+        for k in 1u64..11 { if errors[k] < errors[least] { least = k } }
+        errors = [0; 11]
+        if least > 0 {
+            let k = (least - 1) / 2
+            if least % 2 == 1 { if w[k] >= -16 { w[k] -= 1 } } else if w[k] < 16 { w[k] += 1 }
+        }
+    }
+    u.change = byte - v.byte
+    u.sounds[i].last = last
+    u.sounds[i].weights = w
+    u.sounds[i].errors = errors
+    u.sounds[i].count = count
+    u.sounds[i].change = u.change
+    u.sounds[i].byte = byte
+    (byte & 255).to_u8()
+}
+
+@overflow(wrap)
+fn distance(a: i64, b: i64) -> i64 { if a < b { b - a } else { a - b } }

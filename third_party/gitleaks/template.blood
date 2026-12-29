@@ -1,0 +1,1123 @@
+/// Reads templates for reports, like Go's `text/template/parse`.
+namespace gitleaks
+
+/// Why a template can't be read or used.
+pub struct BadTemplate { pub message: str }
+
+/// A template that was read, with the templates it defines.
+pub struct Template {
+    text: Vec<u8>
+    parts: Vec<TplPart>
+}
+
+/// One named template. The whole file is called `custom`.
+struct TplPart {
+    name: Vec<u8>
+    steps: Vec<TplStep>
+}
+
+enum TplStep {
+    Text { at: u64, to: u64 },
+    Action { at: u64, pipe: TplPipe },
+    Break { at: u64 },
+    Continue { at: u64 },
+    Branch(TplBranch),
+    Template { at: u64, name: Vec<u8>, pipe: Option<TplPipe> },
+    End,
+    Else { at: u64 },
+}
+
+@derive(Copy, Eq)
+enum TplWord { If, Range, With }
+
+struct TplBranch {
+    word: TplWord
+    at: u64
+    pipe: TplPipe
+    body: Vec<TplStep>
+    otherwise: Option<Vec<TplStep>>
+}
+
+struct TplPipe {
+    at: u64
+    vars: Vec<str>
+    /// Whether the variables exist already.
+    assign: bool
+    commands: Vec<TplCommand>
+}
+
+struct TplCommand { at: u64, args: Vec<TplTerm> }
+
+enum TplTerm {
+    Dot { at: u64 },
+    Nil { at: u64 },
+    Bool { at: u64, on: bool },
+    Number { at: u64, number: TplNumber },
+    Text { at: u64, written: Vec<u8>, value: Vec<u8> },
+    Field { at: u64, names: Vec<str> },
+    Variable { at: u64, names: Vec<str> },
+    Chain { at: u64, of: TplTerm, names: Vec<str> },
+    Call { at: u64, name: str },
+    Pipe(TplPipe),
+}
+
+/// A number can be used as every type that can hold it.
+struct TplNumber {
+    written: str
+    int: Option<i64>
+    uint: Option<u64>
+    float: Option<f64>
+    complex: Option<(f64, f64)>
+}
+
+@derive(Copy, Eq)
+priv enum TplKind {
+    Flaw, Bool, Char, Letter, Complex, Assign, Declare, Eof, Field, Name, Open, OpenParen, Number, Bar, RawText, Close, CloseParen, Space, Quoted, Text, Variable,
+    // From here on they are keywords.
+    Block, Break, Continue, Dot, Define, Else, End, If, Nil, Range, Template, With,
+}
+
+@derive(Copy)
+priv struct TplToken {
+    kind: TplKind
+    from: u64
+    to: u64
+    line: u64
+}
+
+priv const NO_CHAR: u32 = 0xffffffff
+
+priv struct TplLexer {
+    at: u64
+    /// Where the current token starts.
+    from: u64
+    /// Where the text ends. A mistake ends it at once.
+    end: u64
+    at_end: bool
+    width: u64
+    depth: i64
+    line: u64
+    first_line: u64
+    inside: bool
+    /// What is wrong, once a token is a `Flaw`.
+    problem: str
+    parts: Vec<TplPart>
+}
+
+priv fn TplLexer.next(mut l: TplLexer, text: [u8]) -> u32 {
+    if l.at >= l.end {
+        l.at_end = true
+        return NO_CHAR
+    }
+    let len = goregexp.valid_len(text, l.at)
+    let c: u32 = if len == 0 { 0xfffd } else { rune_at(text, l.at, len) }
+    l.width = std.num.max(len, 1)
+    l.at += l.width
+    if c == '\n' { l.line += 1 }
+    c
+}
+
+/// Undo the last `next`.
+priv fn TplLexer.back(mut l: TplLexer, text: [u8]) {
+    if l.at_end || l.at == 0 { return }
+    l.at -= l.width
+    if text[l.at] == '\n' { l.line -= 1 }
+}
+
+priv fn TplLexer.peek(mut l: TplLexer, text: [u8]) -> u32 {
+    let c = l.next(text)
+    l.back(text)
+    c
+}
+
+priv fn TplLexer.token(mut l: TplLexer, kind: TplKind) -> TplToken {
+    let t = TplToken { kind, from: l.from, to: l.at, line: l.first_line }
+    l.from = l.at
+    l.first_line = l.line
+    t
+}
+
+priv fn TplLexer.count_lines(mut l: TplLexer, text: [u8]) {
+    for i in l.from..l.at { if text[i] == '\n' { l.line += 1 } }
+}
+
+priv fn TplLexer.skip(mut l: TplLexer, text: [u8]) {
+    l.count_lines(text)
+    l.from = l.at
+    l.first_line = l.line
+}
+
+priv fn TplLexer.accept(mut l: TplLexer, text: [u8], valid: str) -> bool {
+    let c = l.next(text)
+    if c < 128 && std.bytes.of_str(valid).contains(c.to_u8()) { return true }
+    l.back(text)
+    false
+}
+
+priv fn TplLexer.accept_run(mut l: TplLexer, text: [u8], valid: str) {
+    while l.accept(text, valid) {}
+}
+
+priv fn TplLexer.flaw(mut l: TplLexer, move problem: str) -> TplToken {
+    let t = TplToken { kind: .Flaw, from: l.from, to: l.from, line: l.first_line }
+    l.problem = problem
+    l.from = 0
+    l.at = 0
+    l.end = 0
+    t
+}
+
+priv fn TplLexer.has(l: TplLexer, text: [u8], at: u64, what: str) -> bool {
+    at + what.len() <= l.end && text[at..at + what.len()] == std.bytes.of_str(what)
+}
+
+/// Whether `}}` comes next, and whether it trims the text after it.
+priv fn TplLexer.closing(l: TplLexer, text: [u8]) -> (bool, bool) {
+    if l.at < l.end && tpl_space(text[l.at].to_u32()) && l.has(text, l.at + 1, "-}}") { return (true, true) }
+    (l.has(text, l.at, "}}"), false)
+}
+
+priv fn TplLexer.skip_spaces(mut l: TplLexer, text: [u8]) {
+    while l.at < l.end && tpl_space(text[l.at].to_u32()) { l.at += 1 }
+}
+
+priv fn tpl_space(c: u32) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+
+fn in_group(c: u32, name: str) -> bool {
+    let ranges = regex.ucd.general_ranges(name)
+    for i in 0..ranges.len() { if ranges.get(i).lo <= c.to_u64() && c.to_u64() < ranges.get(i).hi { return true } }
+    false
+}
+
+/// Whether Go takes this as part of a name.
+fn in_word(c: u32) -> bool {
+    if c < 128 { return is_word(c.to_u8()) || c == '_' }
+    c != NO_CHAR && (in_group(c, "L") || in_group(c, "Nd"))
+}
+
+/// A character like Go's `%#U`.
+priv fn shown_rune(c: u32) -> str {
+    let digits: u64 = if c > 0xfffff { 6 } else if c > 0xffff { 5 } else { 4 }
+    let hex = std.bytes.Bytes.new()
+    push_hex(mut hex, c, digits)
+    let code = std.text.upper(std.text.from_utf8_lossy(hex.view_of()))
+    let visible = if c < 128 { c >= 32 && c < 127 } else { printable(c) }
+    if !visible { return "U+$code" }
+    let one: Vec<u8> = []
+    push_rune(mut one, c)
+    "U+$code '${goregexp.lossy(one)}'"
+}
+
+priv fn TplLexer.read(mut l: TplLexer, text: [u8]) -> TplToken {
+    if l.inside { return l.read_inside(text) }
+    while true {
+        let open = l.at
+        while open < l.end && !l.has(text, open, "{{") { open += 1 }
+        if open == l.end {
+            l.at = l.end
+            if l.at == l.from { return l.token(.Eof) }
+            l.count_lines(text)
+            return l.token(.Text)
+        }
+        let trims = open + 3 < l.end && text[open + 2] == '-' && tpl_space(text[open + 3].to_u32())
+        if open > l.at {
+            l.at = open
+            if trims { while l.at > l.from && tpl_space(text[l.at - 1].to_u32()) { l.at -= 1 } }
+            l.count_lines(text)
+            let before = l.token(.Text)
+            l.at = open
+            l.skip(text)
+            if before.to > before.from { return before }
+        }
+        l.at += 2
+        let marker: u64 = if trims { 2 } else { 0 }
+        if !l.has(text, l.at + marker, "/*") {
+            let t = l.token(.Open)
+            l.inside = true
+            l.at += marker
+            l.skip(text)
+            l.depth = 0
+            return t
+        }
+        l.at += marker
+        l.skip(text)
+        l.at += 2
+        let close = l.at
+        while close < l.end && !l.has(text, close, "*/") { close += 1 }
+        if close == l.end { return l.flaw("unclosed comment") }
+        l.at = close + 2
+        let (ends, trims_after) = l.closing(text)
+        if !ends { return l.flaw("comment ends before closing delimiter") }
+        l.count_lines(text)
+        l.from = l.at
+        l.first_line = l.line
+        l.at += if trims_after { 4 } else { 2 }
+        if trims_after { l.skip_spaces(text) }
+        l.skip(text)
+    }
+    l.token(.Eof)
+}
+
+priv fn TplLexer.read_close(mut l: TplLexer, text: [u8]) -> TplToken {
+    let (_, trims) = l.closing(text)
+    if trims {
+        l.at += 2
+        l.skip(text)
+    }
+    l.at += 2
+    let t = l.token(.Close)
+    if trims {
+        l.skip_spaces(text)
+        l.skip(text)
+    }
+    l.inside = false
+    t
+}
+
+priv fn TplLexer.read_inside(mut l: TplLexer, text: [u8]) -> TplToken {
+    let (closes, _) = l.closing(text)
+    if closes {
+        if l.depth == 0 { return l.read_close(text) }
+        return l.flaw("unclosed left paren")
+    }
+    let c = l.next(text)
+    if c == NO_CHAR { return l.flaw("unclosed action") }
+    if tpl_space(c) {
+        l.back(text)
+        return l.read_space(text)
+    }
+    if c == '.' && l.at < l.end && !(text[l.at] >= '0' && text[l.at] <= '9') { return l.read_field(text, .Field) }
+    if c == '.' || c == '+' || c == '-' || (c >= '0' && c <= '9') {
+        l.back(text)
+        return l.read_number(text)
+    }
+    if in_word(c) {
+        l.back(text)
+        return l.read_name(text)
+    }
+    if c == '=' { return l.token(.Assign) }
+    if c == ':' {
+        if l.next(text) != '=' { return l.flaw("expected :=") }
+        return l.token(.Declare)
+    }
+    if c == '|' { return l.token(.Bar) }
+    if c == '"' { return l.read_quoted_text(text, '"', .Quoted, "unterminated quoted string") }
+    if c == '\'' { return l.read_quoted_text(text, '\'', .Letter, "unterminated character constant") }
+    if c == '`' {
+        while true {
+            let r = l.next(text)
+            if r == NO_CHAR { return l.flaw("unterminated raw quoted string") }
+            if r == '`' { break }
+        }
+        return l.token(.RawText)
+    }
+    if c == '$' {
+        if l.at_word_end(text) { return l.token(.Variable) }
+        return l.read_field(text, .Variable)
+    }
+    if c == '(' {
+        l.depth += 1
+        return l.token(.OpenParen)
+    }
+    if c == ')' {
+        l.depth -= 1
+        if l.depth < 0 { return l.flaw("unexpected right paren") }
+        return l.token(.CloseParen)
+    }
+    if c >= 32 && c < 127 { return l.token(.Char) }
+    l.flaw("unrecognized character in action: ${shown_rune(c)}")
+}
+
+priv fn TplLexer.read_space(mut l: TplLexer, text: [u8]) -> TplToken {
+    let spaces: u64 = 0
+    while tpl_space(l.peek(text)) {
+        l.next(text)
+        spaces += 1
+    }
+    // The last space can belong to ` -}}`.
+    if l.has(text, l.at, "-}}") {
+        l.at -= 1
+        if text[l.at] == '\n' { l.line -= 1 }
+        if spaces == 1 { return l.read_close(text) }
+    }
+    l.token(.Space)
+}
+
+priv fn TplLexer.at_word_end(mut l: TplLexer, text: [u8]) -> bool {
+    let c = l.peek(text)
+    if tpl_space(c) || c == NO_CHAR { return true }
+    if c == '.' || c == ',' || c == '|' || c == ':' || c == ')' || c == '(' { return true }
+    l.has(text, l.at, "}}")
+}
+
+priv fn TplLexer.read_name(mut l: TplLexer, text: [u8]) -> TplToken {
+    let c = l.next(text)
+    while in_word(c) { c = l.next(text) }
+    l.back(text)
+    if !l.at_word_end(text) { return l.flaw("bad character ${shown_rune(c)}") }
+    let word = goregexp.lossy(text[l.from..l.at])
+    l.token(match word {
+        "block" => .Block,
+        "break" => .Break,
+        "continue" => .Continue,
+        "define" => .Define,
+        "else" => .Else,
+        "end" => .End,
+        "if" => .If,
+        "range" => .Range,
+        "nil" => .Nil,
+        "template" => .Template,
+        "with" => .With,
+        "true" | "false" => .Bool,
+        _ => .Name,
+    })
+}
+
+priv fn TplLexer.read_field(mut l: TplLexer, text: [u8], kind: TplKind) -> TplToken {
+    if l.at_word_end(text) { return l.token(if kind == .Variable { .Variable } else { .Dot }) }
+    let c = l.next(text)
+    while in_word(c) { c = l.next(text) }
+    l.back(text)
+    if !l.at_word_end(text) { return l.flaw("bad character ${shown_rune(c)}") }
+    l.token(kind)
+}
+
+priv fn TplLexer.read_quoted_text(mut l: TplLexer, text: [u8], quote: u32, kind: TplKind, problem: str) -> TplToken {
+    while true {
+        let c = l.next(text)
+        if c == quote { break }
+        if c == '\\' { c = l.next(text) }
+        if c == NO_CHAR || c == '\n' { return l.flaw(problem.clone()) }
+    }
+    l.token(kind)
+}
+
+priv fn TplLexer.read_number(mut l: TplLexer, text: [u8]) -> TplToken {
+    let good = l.scan_number(text)
+    let complex = false
+    if good {
+        let sign = l.peek(text)
+        if sign == '+' || sign == '-' {
+            complex = true
+            good = l.scan_number(text) && text[l.at - 1] == 'i'
+        }
+    }
+    if !good { return l.flaw("bad number syntax: ${quoted(text[l.from..l.at])}") }
+    l.token(if complex { .Complex } else { .Number })
+}
+
+priv fn TplLexer.scan_number(mut l: TplLexer, text: [u8]) -> bool {
+    l.accept(text, "+-")
+    let digits = "0123456789_"
+    if l.accept(text, "0") {
+        if l.accept(text, "xX") { digits = "0123456789abcdefABCDEF_" } else if l.accept(text, "oO") { digits = "01234567_" } else if l.accept(text, "bB") { digits = "01_" }
+    }
+    l.accept_run(text, digits)
+    if l.accept(text, ".") { l.accept_run(text, digits) }
+    if (digits.len() == 11 && l.accept(text, "eE")) || (digits.len() == 23 && l.accept(text, "pP")) {
+        l.accept(text, "+-")
+        l.accept_run(text, "0123456789_")
+    }
+    l.accept(text, "i")
+    if in_word(l.peek(text)) {
+        l.next(text)
+        return false
+    }
+    true
+}
+
+/// Reads one named template. A template inside another one has its own.
+priv struct TplReader {
+    name: Vec<u8>
+    /// The last token, and up to two that were put back before it.
+    tokens: [TplToken; 3]
+    waiting: u64
+    vars: Vec<str>
+    ranges: u64
+    action_line: u64
+}
+
+priv fn TplReader.new(name: [u8]) -> TplReader {
+    let none = TplToken { kind: .Eof, from: 0, to: 0, line: 0 }
+    TplReader { name: name.to_vec(), tokens: [none, none, none], waiting: 0, vars: ["$$"], ranges: 0, action_line: 0 }
+}
+
+priv fn TplReader.next(mut r: TplReader, mut l: TplLexer, text: [u8]) -> TplToken {
+    if r.waiting > 0 { r.waiting -= 1 } else { r.tokens[0] = l.read(text) }
+    r.tokens[r.waiting]
+}
+
+priv fn TplReader.peek(mut r: TplReader, mut l: TplLexer, text: [u8]) -> TplToken {
+    if r.waiting > 0 { return r.tokens[r.waiting - 1] }
+    r.waiting = 1
+    r.tokens[0] = l.read(text)
+    r.tokens[0]
+}
+
+priv fn TplReader.next_word(mut r: TplReader, mut l: TplLexer, text: [u8]) -> TplToken {
+    let t = r.next(mut l, text)
+    while t.kind == .Space { t = r.next(mut l, text) }
+    t
+}
+
+priv fn TplReader.peek_word(mut r: TplReader, mut l: TplLexer, text: [u8]) -> TplToken {
+    let t = r.next_word(mut l, text)
+    r.waiting += 1
+    t
+}
+
+priv fn TplReader.bad(r: TplReader, what: str) -> BadTemplate { BadTemplate { message: "template: custom:${r.tokens[0].line}: $what" } }
+
+priv fn TplReader.unexpected(r: TplReader, l: TplLexer, text: [u8], t: TplToken, context: str) -> BadTemplate {
+    if t.kind != .Flaw { return r.bad("unexpected ${shown_token(text, t)} in $context") }
+    let more = ""
+    if r.action_line != 0 && r.action_line != t.line {
+        more = if l.problem.ends_with(" action") { " started at custom:${r.action_line}" } else { " in action started at custom:${r.action_line}" }
+    }
+    r.bad("${l.problem}$more")
+}
+
+priv fn shown_token(text: [u8], t: TplToken) -> str {
+    let value = text[t.from..t.to]
+    match t.kind {
+        .Eof => "EOF",
+        .Block | .Break | .Continue | .Dot | .Define | .Else | .End | .If | .Nil | .Range | .Template | .With => "<${goregexp.lossy(value)}>",
+        _ => {
+            if value.len() <= 10 { return quoted(value) }
+            let end: u64 = 0
+            for _ in 0..10 { if end < value.len() { end += std.num.max(goregexp.valid_len(value, end), 1) } }
+            "${quoted(value[0..end])}..."
+        },
+    }
+}
+
+priv fn TplReader.expect(mut r: TplReader, mut l: TplLexer, text: [u8], kind: TplKind, context: str) -> TplToken fails { BadTemplate } {
+    let t = r.next_word(mut l, text)
+    if t.kind != kind { fail r.unexpected(l, text, t, context) }
+    t
+}
+
+/// Read a template. The message of a mistake is the one Go gives.
+pub fn Template.read(move text: Vec<u8>) -> Template fails { BadTemplate } {
+    let l = TplLexer { at: 0, from: 0, end: text.len(), at_end: false, width: 0, depth: 0, line: 1, first_line: 1, inside: false, problem: "", parts: [] }
+    let r = TplReader.new(b"custom")
+    let steps: Vec<TplStep> = []
+    while r.peek(mut l, text).kind != .Eof {
+        if r.peek(mut l, text).kind == .Open {
+            let open = r.next(mut l, text)
+            if r.next_word(mut l, text).kind == .Define {
+                read_definition(mut l, text)?
+                continue
+            }
+            r.tokens[1] = open
+            r.waiting = 2
+        }
+        let step = r.step(mut l, text)?
+        match step {
+            .End => fail r.bad("unexpected {{end}}"),
+            .Else { .. } => fail r.bad("unexpected {{else}}"),
+            _ => steps.push(step),
+        }
+    }
+    r.add(mut l, text, steps)?
+    let TplLexer { parts, .. } = l
+    Template { text, parts }
+}
+
+priv fn read_definition(mut l: TplLexer, text: [u8]) fails { BadTemplate } {
+    let r = TplReader.new(b"definition")
+    let t = r.next_word(mut l, text)
+    if t.kind != .Quoted && t.kind != .RawText { fail r.unexpected(l, text, t, "define clause") }
+    r.name = r.unquoted(text[t.from..t.to])?
+    r.expect(mut l, text, .Close, "define clause")?
+    let (steps, end) = r.list(mut l, text)?
+    if end is .Else { .. } { fail r.bad("unexpected {{else}} in define clause") }
+    r.add(mut l, text, steps)?
+}
+
+priv fn TplReader.unquoted(r: TplReader, written: [u8]) -> Vec<u8> fails { BadTemplate } {
+    let .Some(value) = unquote(written) else { fail r.bad("invalid syntax") }
+    value
+}
+
+/// Keep a template. Only one with a name can say something.
+priv fn TplReader.add(r: TplReader, mut l: TplLexer, text: [u8], move steps: Vec<TplStep>) fails { BadTemplate } {
+    for i in 0..l.parts.len() {
+        if l.parts[i].name != r.name { continue }
+        if says_nothing(text, l.parts[i].steps) {
+            l.parts[i].steps = steps
+        } else if !says_nothing(text, steps) {
+            fail r.bad("template: multiple definition of template ${quoted(r.name)}")
+        }
+        return
+    }
+    l.parts.push(TplPart { name: r.name.clone(), steps })
+}
+
+priv fn says_nothing(text: [u8], steps: Vec<TplStep>) -> bool {
+    for s in steps {
+        if s is .Text { at, to } && trim_space(text[at..to]).is_empty() { continue }
+        return false
+    }
+    true
+}
+
+/// Everything until `{{end}}` or `{{else}}`, and which of them it was.
+priv fn TplReader.list(mut r: TplReader, mut l: TplLexer, text: [u8]) -> (Vec<TplStep>, TplStep) fails { BadTemplate } {
+    let steps: Vec<TplStep> = []
+    while r.peek_word(mut l, text).kind != .Eof {
+        let step = r.step(mut l, text)?
+        match step {
+            .End | .Else { .. } => return (steps, step),
+            _ => steps.push(step),
+        }
+    }
+    fail r.bad("unexpected EOF")
+}
+
+priv fn TplReader.step(mut r: TplReader, mut l: TplLexer, text: [u8]) -> TplStep fails { BadTemplate } {
+    let t = r.next_word(mut l, text)
+    if t.kind == .Text { return TplStep.Text { at: t.from, to: t.to } }
+    if t.kind != .Open { fail r.unexpected(l, text, t, "input") }
+    r.action_line = t.line
+    let step = r.action(mut l, text)?
+    r.action_line = 0
+    step
+}
+
+priv fn TplReader.action(mut r: TplReader, mut l: TplLexer, text: [u8]) -> TplStep fails { BadTemplate } {
+    let t = r.next_word(mut l, text)
+    match t.kind {
+        .Block => {
+            let named = r.next_word(mut l, text)
+            let name = r.template_name(l, text, named, "block clause")?
+            let pipe = r.pipe(mut l, text, "block clause", .Close)?
+            let inner = TplReader.new(name)
+            let (steps, end) = inner.list(mut l, text)?
+            if end is .Else { .. } { fail r.bad("unexpected {{else}} in block clause") }
+            inner.add(mut l, text, steps)?
+            return TplStep.Template { at: named.from, name, pipe: .Some(pipe) }
+        },
+        .Break | .Continue => {
+            let word = if t.kind == .Break { "break" } else { "continue" }
+            let after = r.next_word(mut l, text)
+            if after.kind != .Close { fail r.unexpected(l, text, after, "{{$word}}") }
+            if r.ranges == 0 { fail r.bad("{{$word}} outside {{range}}") }
+            return if t.kind == .Break { TplStep.Break { at: t.from } } else { TplStep.Continue { at: t.from } }
+        },
+        .Else => {
+            let after = r.peek_word(mut l, text)
+            if after.kind == .If || after.kind == .With { return TplStep.Else { at: after.from } }
+            return TplStep.Else { at: r.expect(mut l, text, .Close, "else")?.from }
+        },
+        .End => {
+            r.expect(mut l, text, .Close, "end")?
+            return TplStep.End
+        },
+        .If => { return TplStep.Branch(r.branch(mut l, text, .If)?) },
+        .Range => { return TplStep.Branch(r.branch(mut l, text, .Range)?) },
+        .With => { return TplStep.Branch(r.branch(mut l, text, .With)?) },
+        .Template => {
+            let named = r.next_word(mut l, text)
+            let name = r.template_name(l, text, named, "template clause")?
+            if r.next_word(mut l, text).kind == .Close { return TplStep.Template { at: named.from, name, pipe: .None } }
+            r.waiting += 1
+            let pipe = r.pipe(mut l, text, "template clause", .Close)?
+            return TplStep.Template { at: named.from, name, pipe: .Some(pipe) }
+        },
+        _ => {},
+    }
+    r.waiting += 1
+    let first = r.peek(mut l, text)
+    TplStep.Action { at: first.from, pipe: r.pipe(mut l, text, "command", .Close)? }
+}
+
+priv fn TplReader.template_name(r: TplReader, l: TplLexer, text: [u8], t: TplToken, context: str) -> Vec<u8> fails { BadTemplate } {
+    if t.kind != .Quoted && t.kind != .RawText { fail r.unexpected(l, text, t, context) }
+    r.unquoted(text[t.from..t.to])?
+}
+
+priv fn TplReader.branch(mut r: TplReader, mut l: TplLexer, text: [u8], word: TplWord) -> TplBranch fails { BadTemplate } {
+    let known = r.vars.len()
+    let name = match word { .If => "if", .Range => "range", .With => "with" }
+    let pipe = r.pipe(mut l, text, name, .Close)?
+    if word == .Range { r.ranges += 1 }
+    let (body, end) = r.list(mut l, text)?
+    if word == .Range { r.ranges -= 1 }
+    let otherwise: Option<Vec<TplStep>> = .None
+    if end is .Else { .. } {
+        let after = r.peek(mut l, text).kind
+        if (word == .If && after == .If) || (word == .With && after == .With) {
+            r.next(mut l, text)
+            otherwise = .Some([TplStep.Branch(r.branch(mut l, text, word)?)])
+        } else {
+            let (steps, last) = r.list(mut l, text)?
+            if last is .Else { .. } { fail r.bad("expected end; found {{else}}") }
+            otherwise = .Some(steps)
+        }
+    }
+    r.vars.truncate(known)
+    TplBranch { word, at: pipe.at, pipe, body, otherwise }
+}
+
+priv fn TplReader.pipe(mut r: TplReader, mut l: TplLexer, text: [u8], context: str, end: TplKind) -> TplPipe fails { BadTemplate } {
+    let pipe = TplPipe { at: r.peek_word(mut l, text).from, vars: [], assign: false, commands: [] }
+    while true {
+        let v = r.peek_word(mut l, text)
+        if v.kind != .Variable { break }
+        r.next(mut l, text)
+        let after = r.peek(mut l, text)
+        let next = r.peek_word(mut l, text)
+        let name = goregexp.lossy(text[v.from..v.to])
+        if next.kind == .Assign || next.kind == .Declare {
+            pipe.assign = next.kind == .Assign
+            r.next_word(mut l, text)
+            pipe.vars.push(name.clone())
+            r.vars.push(name)
+            break
+        }
+        if next.kind == .Char && text[next.from] == ',' {
+            r.next_word(mut l, text)
+            pipe.vars.push(name.clone())
+            r.vars.push(name)
+            if context == "range" && pipe.vars.len() < 2 {
+                let more = r.peek_word(mut l, text).kind
+                if more == .Variable || more == .Close || more == .CloseParen { continue }
+                fail r.bad("range can only initialize variables")
+            }
+            fail r.bad("too many declarations in $context")
+        }
+        if after.kind == .Space {
+            r.tokens[1] = after
+            r.tokens[2] = v
+            r.waiting = 3
+        } else {
+            r.tokens[1] = v
+            r.waiting = 2
+        }
+        break
+    }
+    while true {
+        let t = r.next_word(mut l, text)
+        if t.kind == end { break }
+        match t.kind {
+            .Bool | .Letter | .Complex | .Dot | .Field | .Name | .Number | .Nil | .RawText | .Quoted | .Variable | .OpenParen => {
+                r.waiting += 1
+                let command = r.command(mut l, text)?
+                pipe.commands.push(command)
+            },
+            _ => fail r.unexpected(l, text, t, context),
+        }
+    }
+    if pipe.commands.is_empty() { fail r.bad("missing value for $context") }
+    for i in 1..pipe.commands.len() {
+        match pipe.commands[i].args[0] {
+            .Bool { .. } | .Dot { .. } | .Nil { .. } | .Number { .. } | .Text { .. } => fail r.bad("non executable command in pipeline stage ${i + 1}"),
+            _ => {},
+        }
+    }
+    pipe
+}
+
+priv fn TplReader.command(mut r: TplReader, mut l: TplLexer, text: [u8]) -> TplCommand fails { BadTemplate } {
+    let at = r.peek_word(mut l, text).from
+    let args: Vec<TplTerm> = []
+    while true {
+        r.peek_word(mut l, text)
+        if r.operand(mut l, text)? is .Some(term) { args.push(term) }
+        let t = r.next(mut l, text)
+        if t.kind == .Space { continue }
+        if t.kind == .Close || t.kind == .CloseParen { r.waiting += 1 } else if t.kind != .Bar { fail r.unexpected(l, text, t, "operand") }
+        break
+    }
+    if args.is_empty() { fail r.bad("empty command") }
+    TplCommand { at, args }
+}
+
+priv fn TplReader.operand(mut r: TplReader, mut l: TplLexer, text: [u8]) -> Option<TplTerm> fails { BadTemplate } {
+    let .Some(term) = r.term(mut l, text)? else { return .None }
+    let first = r.peek(mut l, text)
+    if first.kind != .Field { return .Some(term) }
+    let more: Vec<str> = []
+    while r.peek(mut l, text).kind == .Field {
+        let t = r.next(mut l, text)
+        more.push(goregexp.lossy(text[t.from + 1..t.to]))
+    }
+    let at = first.from
+    match term {
+        .Field { names, .. } => .Some(TplTerm.Field { at, names: joined(names, more) }),
+        .Variable { names, .. } => .Some(TplTerm.Variable { at, names: joined(names, more) }),
+        .Bool { .. } | .Text { .. } | .Number { .. } | .Nil { .. } | .Dot { .. } => fail r.bad("unexpected . after term ${quoted(term.written(text))}"),
+        _ => .Some(TplTerm.Chain { at, of: term, names: more }),
+    }
+}
+
+priv fn joined(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let all = a.clone()
+    for one in b { all.push(one.clone()) }
+    all
+}
+
+priv fn TplReader.term(mut r: TplReader, mut l: TplLexer, text: [u8]) -> Option<TplTerm> fails { BadTemplate } {
+    let t = r.next_word(mut l, text)
+    let at = t.from
+    let value = text[t.from..t.to]
+    let term = match t.kind {
+        .Name => {
+            let name = goregexp.lossy(value)
+            if !is_template_function(name) { fail r.bad("function ${quoted(value)} not defined") }
+            TplTerm.Call { at, name }
+        },
+        .Dot => TplTerm.Dot { at },
+        .Nil => TplTerm.Nil { at },
+        .Variable => {
+            let name = goregexp.lossy(value)
+            if !r.vars.contains(name) { fail r.bad("undefined variable ${quoted(value)}") }
+            TplTerm.Variable { at, names: [name] }
+        },
+        .Field => TplTerm.Field { at, names: [goregexp.lossy(text[t.from + 1..t.to])] },
+        .Bool => TplTerm.Bool { at, on: value == b"true" },
+        .Letter | .Complex | .Number => TplTerm.Number { at, number: r.number(value, t.kind)? },
+        .OpenParen => TplTerm.Pipe(r.pipe(mut l, text, "parenthesized pipeline", .CloseParen)?),
+        .Quoted | .RawText => TplTerm.Text { at, written: value.to_vec(), value: r.unquoted(value)? },
+        _ => {
+            r.waiting += 1
+            return .None
+        },
+    }
+    .Some(term)
+}
+
+priv fn TplReader.number(r: TplReader, value: [u8], kind: TplKind) -> TplNumber fails { BadTemplate } {
+    let written = goregexp.lossy(value)
+    if kind == .Letter {
+        let .Some((c, _, end)) = unquote_char(value, 1, '\'') else { fail r.bad("invalid syntax") }
+        if end + 1 != value.len() { fail r.bad("malformed character constant: $written") }
+        return TplNumber { written, int: .Some(c.to_i64()), uint: .Some(c.to_u64()), float: .Some(c.to_f64()), complex: .None }
+    }
+    if value[value.len() - 1] == 'i' {
+        // The sign before the second part isn't the one of an exponent.
+        let split: u64 = 0
+        if kind == .Complex {
+            for i in 1..value.len() {
+                let hex = value.len() > 2 && (value[1] | 0x20) == 'x'
+                let before = value[i - 1] | 0x20
+                if (value[i] == '+' || value[i] == '-') && before != 'p' && (hex || before != 'e') { split = i }
+            }
+        }
+        let real = if split == 0 { Option<f64>.Some(0.0) } else { go_parse_float(value[0..split]) }
+        if real is .Some(re) && go_parse_float(value[split..value.len() - 1]) is .Some(im) {
+            let n = TplNumber { written, int: .None, uint: .None, float: .None, complex: .Some((re, im)) }
+            if im == 0.0 {
+                n.float = .Some(re)
+                n.int = whole_int(re)
+                n.uint = whole_uint(re)
+            }
+            return n
+        }
+        if kind == .Complex { fail r.bad("syntax error scanning complex number") }
+    }
+    let n = TplNumber { written, int: .None, uint: go_parse_uint(value), float: .None, complex: .None }
+    let int = parse_int(n.written)
+    if int.flaw == .None {
+        n.int = .Some(int.value)
+        n.float = .Some(int.value.to_f64())
+        if int.value == 0 { n.uint = .Some(0) }
+    } else if n.uint is .Some(u) {
+        n.float = .Some(u.to_f64())
+    } else if go_parse_float(value) is .Some(f) {
+        let marked = false
+        for b in value { if std.bytes.of_str(".eEpP").contains(b) { marked = true } }
+        if !marked { fail r.bad("integer overflow: ${quoted(value)}") }
+        n.float = .Some(f)
+        n.int = whole_int(f)
+        n.uint = whole_uint(f)
+    } else {
+        fail r.bad("illegal number syntax: ${quoted(value)}")
+    }
+    n
+}
+
+/// `f` as a whole number, if it is one. The ends are the ones that ARM processors give.
+priv fn whole_int(f: f64) -> Option<i64> {
+    if f == 9223372036854775808.0 { return .Some(std.i64.MAX) }
+    if !(f >= -9223372036854775808.0 && f < 9223372036854775808.0) { return .None }
+    let i = f.to_i64()
+    if i.to_f64() == f { .Some(i) } else { .None }
+}
+
+priv fn whole_uint(f: f64) -> Option<u64> {
+    if f == 18446744073709551616.0 { return .Some(std.u64.MAX) }
+    if !(f >= 0.0 && f < 18446744073709551616.0) { return .None }
+    let u = f.to_u64()
+    if u.to_f64() == f { .Some(u) } else { .None }
+}
+
+/// Go's `strconv.ParseUint` with base 0.
+fn go_parse_uint(text: [u8]) -> Option<u64> {
+    if text.is_empty() || text[0] == '-' || text[0] == '+' { return .None }
+    let n = parse_int(std.text.from_utf8_lossy(text))
+    if n.flaw == .None { return .Some(n.value.to_u64()) }
+    if n.flaw == .Syntax { return .None }
+    let digits = [b for b in text if b != '_']
+    let base: u64 = 10
+    let at: u64 = 0
+    if digits[0] == '0' {
+        let mark = digits[1] | 0x20
+        base = if mark == 'x' { 16 } else if mark == 'b' { 2 } else { 8 }
+        at = if mark == 'x' || mark == 'b' || mark == 'o' { 2 } else { 1 }
+    }
+    let value: u64 = 0
+    for i in at..digits.len() {
+        let c = digits[i]
+        let d: u64 = if c <= '9' { (c - '0').to_u64() } else { ((c | 0x20) - 'a').to_u64() + 10 }
+        if value > (std.u64.MAX - d) / base { return .None }
+        value = value * base + d
+    }
+    .Some(value)
+}
+
+/// Go's `strconv.ParseFloat`. Nothing when it isn't a number or too big.
+fn go_parse_float(text: [u8]) -> Option<f64> {
+    let at: u64 = if !text.is_empty() && (text[0] == '+' || text[0] == '-') { 1 } else { 0 }
+    let hex = at + 1 < text.len() && text[at] == '0' && (text[at + 1] | 0x20) == 'x'
+    // Every `_` must be between digits, or right after `0x`.
+    let digits: Vec<u8> = []
+    let from = if hex { at + 2 } else { at }
+    let before_digit = hex
+    for i in from..text.len() {
+        let b = text[i]
+        if b == '_' {
+            if !before_digit || i + 1 == text.len() || !(is_word(text[i + 1])) { return .None }
+            before_digit = false
+            continue
+        }
+        before_digit = (b >= '0' && b <= '9') || (hex && (b | 0x20) >= 'a' && (b | 0x20) <= 'f')
+        digits.push(b)
+    }
+    let negative = at == 1 && text[0] == '-'
+    let size = if hex { hex_float(digits)? } else {
+        if digits.is_empty() || !((digits[0] >= '0' && digits[0] <= '9') || digits[0] == '.') { return .None }
+        let read: Option<f64> = try std.num.parse_f64(tidy_float(digits)?)
+        read?
+    }
+    if size.is_infinite() { return .None }
+    .Some(if negative { 0.0 - size } else { size })
+}
+
+/// Go also takes `1.` and `.5`.
+priv fn tidy_float(digits: Vec<u8>) -> Option<str> {
+    let out: Vec<u8> = []
+    let any = false
+    for i in 0..digits.len() {
+        let b = digits[i]
+        let is_digit = b >= '0' && b <= '9'
+        if b == '.' && (i == 0 || out.is_empty()) { out.push('0') }
+        if b | 0x20 == 'e' && !any { return .None }
+        if is_digit { any = true }
+        out.push(b)
+        if b == '.' && (i + 1 == digits.len() || !(digits[i + 1] >= '0' && digits[i + 1] <= '9')) { out.push('0') }
+    }
+    if any { .Some(goregexp.lossy(out)) } else { .None }
+}
+
+/// A number like `1.8p3`. Go wants the exponent.
+priv fn hex_float(digits: Vec<u8>) -> Option<f64> {
+    let value: f64 = 0.0
+    let exponent: i64 = 0
+    let point = false
+    let any = false
+    let at: u64 = 0
+    while at < digits.len() && (digits[at] | 0x20) != 'p' {
+        let b = digits[at]
+        at += 1
+        if b == '.' {
+            if point { return .None }
+            point = true
+            continue
+        }
+        let d: u8 = if b >= '0' && b <= '9' { b - '0' } else if (b | 0x20) >= 'a' && (b | 0x20) <= 'f' { (b | 0x20) - 'a' + 10 } else { return .None }
+        any = true
+        value = value * 16.0 + d.to_f64()
+        if point { exponent -= 4 }
+    }
+    if !any || at == digits.len() { return .None }
+    let power = parse_int("0${std.text.from_utf8_lossy(digits[at + 1..digits.len()])}")
+    let sign = at + 1 < digits.len() && (digits[at + 1] == '-' || digits[at + 1] == '+')
+    let from = if sign { at + 2 } else { at + 1 }
+    if from >= digits.len() { return .None }
+    let size: i64 = 0
+    for i in from..digits.len() {
+        if digits[i] < '0' || digits[i] > '9' { return .None }
+        if size < 100_000 { size = size * 10 + (digits[i] - '0').to_i64() }
+    }
+    exponent += if sign && digits[at + 1] == '-' { 0 - size } else { size }
+    while exponent > 0 && value != 0.0 && !value.is_infinite() {
+        value *= 2.0
+        exponent -= 1
+    }
+    while exponent < 0 && value != 0.0 {
+        value /= 2.0
+        exponent += 1
+    }
+    .Some(value)
+}
+
+/// Go's `strconv.Unquote` for text in double or back quotes.
+fn unquote(written: [u8]) -> Option<Vec<u8>> {
+    let end = written.len() - 1
+    if written[0] == '`' { return .Some([b for b in written[1..end] if b != '\r']) }
+    let out: Vec<u8> = []
+    let at: u64 = 1
+    while at < end {
+        let (c, is_byte, next) = unquote_char(written[0..end], at, '"')?
+        if is_byte { out.push(c.to_u8()) } else { push_rune(mut out, c) }
+        at = next
+    }
+    .Some(out)
+}
+
+/// The character at `at`, whether it is a single byte, and where the next one starts.
+priv fn unquote_char(text: [u8], at: u64, quote: u8) -> Option<(u32, bool, u64)> {
+    let b = text[at]
+    if b == quote { return .None }
+    if b >= 128 {
+        let len = goregexp.valid_len(text, at)
+        return .Some(if len == 0 { (0xfffd, false, at + 1) } else { (rune_at(text, at, len), false, at + len) })
+    }
+    if b != '\\' { return .Some((b.to_u32(), true, at + 1)) }
+    if at + 1 >= text.len() { return .None }
+    let e = text[at + 1]
+    let next = at + 2
+    let plain: u8 = match e {
+        'a' => 7,
+        'b' => 8,
+        'f' => 12,
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'v' => 11,
+        '\\' => '\\',
+        '\'' | '"' => {
+            if e != quote { return .None }
+            e
+        },
+        _ => 0,
+    }
+    if plain != 0 { return .Some((plain.to_u32(), true, next)) }
+    if e >= '0' && e <= '7' {
+        if next + 2 > text.len() { return .None }
+        let v = (e - '0').to_u32()
+        for i in next..next + 2 {
+            if text[i] < '0' || text[i] > '7' { return .None }
+            v = v * 8 + (text[i] - '0').to_u32()
+        }
+        return if v > 255 { .None } else { .Some((v, true, next + 2)) }
+    }
+    let digits: u64 = match e { 'x' => 2, 'u' => 4, 'U' => 8, _ => { return .None } }
+    if next + digits > text.len() { return .None }
+    let v: u64 = 0
+    for i in next..next + digits {
+        let c = text[i]
+        let d: u8 = if c >= '0' && c <= '9' { c - '0' } else if (c | 0x20) >= 'a' && (c | 0x20) <= 'f' { (c | 0x20) - 'a' + 10 } else { return .None }
+        v = v * 16 + d.to_u64()
+    }
+    if e == 'x' { return .Some((v.to_u32(), true, next + 2)) }
+    if v > 0x10ffff || (v >= 0xd800 && v < 0xe000) { return .None }
+    .Some((v.to_u32(), false, next + digits))
+}
+
+/// How Go writes a part of a template in messages.
+fn TplTerm.written(t: TplTerm, text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    t.write(mut out, text)
+    out
+}
+
+fn TplTerm.write(t: TplTerm, mut out: Vec<u8>, text: [u8]) {
+    match t {
+        .Dot { .. } => out.push('.'),
+        .Nil { .. } => out.push_bytes(b"nil"),
+        .Bool { on, .. } => if on { out.push_bytes(b"true") } else { out.push_bytes(b"false") },
+        .Number { number, .. } => out.push_bytes(std.bytes.of_str(number.written)),
+        .Text { written, .. } => out.push_bytes(written),
+        .Field { names, .. } => for n in names {
+            out.push('.')
+            out.push_bytes(std.bytes.of_str(n))
+        },
+        .Variable { names, .. } => out.push_bytes(std.bytes.of_str(std.text.join(names, "."))),
+        .Chain { of, names, .. } => {
+            of.write_arg(mut out, text)
+            for n in names {
+                out.push('.')
+                out.push_bytes(std.bytes.of_str(n))
+            }
+        },
+        .Call { name, .. } => out.push_bytes(std.bytes.of_str(name)),
+        .Pipe(p) => p.write(mut out, text),
+    }
+}
+
+/// The same, with parentheses around a pipeline.
+priv fn TplTerm.write_arg(t: TplTerm, mut out: Vec<u8>, text: [u8]) {
+    if t is .Pipe(p) {
+        out.push('(')
+        p.write(mut out, text)
+        out.push(')')
+    } else {
+        t.write(mut out, text)
+    }
+}
+
+fn TplPipe.write(p: TplPipe, mut out: Vec<u8>, text: [u8]) {
+    if !p.vars.is_empty() {
+        out.push_bytes(std.bytes.of_str(std.text.join(p.vars, ", ")))
+        out.push_bytes(std.bytes.of_str(if p.assign { " = " } else { " := " }))
+    }
+    for i in 0..p.commands.len() {
+        if i > 0 { out.push_bytes(b" | ") }
+        p.commands[i].write(mut out, text)
+    }
+}
+
+fn TplCommand.write(c: TplCommand, mut out: Vec<u8>, text: [u8]) {
+    for i in 0..c.args.len() {
+        if i > 0 { out.push(' ') }
+        c.args[i].write_arg(mut out, text)
+    }
+}
+
+fn TplStep.write(s: TplStep, mut out: Vec<u8>, text: [u8]) {
+    match s {
+        .Text { at, to } => out.push_bytes(text[at..to]),
+        .Action { pipe, .. } => {
+            out.push_bytes(b"{{")
+            pipe.write(mut out, text)
+            out.push_bytes(b"}}")
+        },
+        .Break { .. } => out.push_bytes(b"{{break}}"),
+        .Continue { .. } => out.push_bytes(b"{{continue}}"),
+        .End => out.push_bytes(b"{{end}}"),
+        .Else { .. } => out.push_bytes(b"{{else}}"),
+        .Template { name, pipe, .. } => {
+            out.push_bytes(b"{{template ")
+            out.push_bytes(std.bytes.of_str(quoted(name)))
+            if pipe is .Some(p) {
+                out.push(' ')
+                p.write(mut out, text)
+            }
+            out.push_bytes(b"}}")
+        },
+        .Branch(b) => {
+            out.push_bytes(match b.word { .If => b"{{if ".to_vec(), .Range => b"{{range ".to_vec(), .With => b"{{with ".to_vec() })
+            b.pipe.write(mut out, text)
+            out.push_bytes(b"}}")
+            for one in b.body { one.write(mut out, text) }
+            if b.otherwise is .Some(steps) {
+                out.push_bytes(b"{{else}}")
+                for one in steps { one.write(mut out, text) }
+            }
+            out.push_bytes(b"{{end}}")
+        },
+    }
+}

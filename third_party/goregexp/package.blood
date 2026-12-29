@@ -1,0 +1,8 @@
+/// `goregexp`: regular expressions that match exactly what Go's `regexp` matches, in linear time.
+Package {
+    name: "goregexp"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "regex", source: .Blood }
+    ]
+}

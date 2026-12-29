@@ -1,0 +1,40 @@
+/// What the scanner wants to tell while it works.
+namespace gitleaks
+
+@derive(Copy, Eq, Ord)
+pub enum Level { Trace, Debug, Info, Warn, Error, Fatal }
+
+pub enum Field {
+    Text { text: str },
+    /// A number or a bool, already written out.
+    Plain { text: str },
+}
+
+pub struct Log {
+    pub level: Level
+    pub message: str
+    pub fields: Vec<(str, Field)>
+}
+
+/// Collects messages of at least one level. Work on several threads fills one each, so the messages
+/// come out in the order of the work.
+pub struct Logs {
+    pub level: Level
+    pub list: Vec<Log>
+}
+
+pub fn Logs.new(level: Level) -> Logs { Logs { level, list: [] } }
+
+pub fn Logs.wants(l: Logs, level: Level) -> bool { level >= l.level }
+
+pub fn Logs.say(mut l: Logs, level: Level, message: str, move fields: Vec<(str, Field)>) {
+    if l.wants(level) { l.list.push(Log { level, message: message.clone(), fields: move fields }) }
+}
+
+pub fn Logs.append(mut l: Logs, move more: Logs) {
+    let Logs { list, .. } = move more
+    for log in move list { l.list.push(move log) }
+}
+
+fn text_field(name: str, text: [u8]) -> (str, Field) { (name.clone(), Field.Text { text: goregexp.lossy(text) }) }
+fn plain_field(name: str, text: str) -> (str, Field) { (name.clone(), Field.Plain { text: text.clone() }) }

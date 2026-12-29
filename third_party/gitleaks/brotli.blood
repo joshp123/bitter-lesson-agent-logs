@@ -1,0 +1,476 @@
+/// Unpacks brotli. What a broken stream still gives, and what is said about it, is the same as with
+/// `andybalholm/brotli`. As the format has no header, that is what most text files end up as.
+namespace gitleaks
+
+/// How much is read at once.
+const BROTLI_INPUT: u64 = 32_768
+
+priv struct Brotli {
+    input: [u8]
+    /// How many bits are used, and how many of them the reads so far gave.
+    at: u64
+    edge: u64
+    /// Where the reads end, and which one is next.
+    edges: Vec<u64>
+    next: u64
+    fault: str
+    out: Vec<u8>
+    cuts: Vec<u64>
+    /// Up to here the output was handed out. The rest is lost when something is wrong.
+    given: u64
+    /// How much of the block is left. Goes below 0 when it holds more than it says.
+    left: i64
+    window: u64
+    /// The size of the original's buffer, and where in the output it starts.
+    ring: u64
+    turn: u64
+    last: [u64; 4]
+}
+
+/// What a block is made of: literals, commands and distances.
+priv struct Role {
+    count: u64
+    types: Codes
+    lengths: Codes
+    left: u64
+    now: u64
+    before: u64
+}
+
+/// `edges` tells where the reads of the input end.
+fn unbrotli(input: [u8], move edges: Vec<u64>, fault: str) -> Stream {
+    let b = Brotli { input, at: 0, edge: 0, edges, next: 0, fault: fault.clone(), out: [], cuts: [], given: 0, left: 0, window: 0, ring: 0, turn: 0, last: [4, 11, 15, 16] }
+    let wrong = try {
+        b.run(input)?
+        b.give()?
+        // Something after the end is only seen at once when it was read already.
+        if b.at < b.edge { "brotli: excessive input" } else {
+            b.cuts.push(b.out.len())
+            if b.next < b.edges.len() { "brotli: excessive input" } else { fault.clone() }
+        }
+    } catch { Broken { reason } => reason }
+    b.out.truncate(b.given)
+    let late = b.cuts.is_empty() || b.cuts[b.cuts.len() - 1] < b.given
+    let Brotli { out, cuts: places, .. } = move b
+    Stream { text: out, cuts: places, end: End { late: late && !wrong.is_empty(), fault: wrong } }
+}
+
+priv fn unbrotli_error(name: str) -> Broken { Broken { reason: "brotli: $name" } }
+
+priv fn Brotli.give(mut b: Brotli) fails { Broken } {
+    if b.left < 0 && b.ring > 0 { fail unbrotli_error("BLOCK_LENGTH_1") }
+    b.given = b.out.len()
+}
+
+/// Go on with the next read. The one before gives all that it was good for.
+priv fn Brotli.more(mut b: Brotli) fails { Broken } {
+    if b.edge > 0 || b.next == b.edges.len() {
+        b.give()?
+        b.cuts.push(b.given)
+    }
+    if b.next == b.edges.len() { fail Broken { reason: cut_short(b.fault) } }
+    b.edge = 8 * b.edges[b.next]
+    b.next += 1
+}
+
+priv fn Brotli.peek(b: Brotli) -> u64 {
+    let from = b.at / 8
+    if from + 8 <= b.input.len() { return std.bytes.load_u64_le(b.input, from) >> (b.at & 7) }
+    let v: u64 = 0
+    for i in from..b.input.len() { v |= b.input[i].to_u64() << (8 * (i - from)) }
+    v >> (b.at & 7)
+}
+
+priv fn Brotli.take(mut b: Brotli, n: u64) -> u64 fails { Broken } {
+    let v = b.peek() & (1 << n) - 1
+    b.at += n
+    while b.at > b.edge { b.more()? }
+    v
+}
+
+priv fn Brotli.symbol(mut b: Brotli, c: Codes) -> u64 fails { Broken } {
+    let word = c.table[b.peek() & c.mask]
+    b.at += (word & 15).to_u64()
+    while b.at > b.edge { b.more()? }
+    (word >> 4).to_u64()
+}
+
+/// Skip to the next byte. Tells whether there was nothing in between.
+priv fn Brotli.align(mut b: Brotli) -> bool {
+    let rest = (8 - (b.at & 7)) & 7
+    let v = b.peek() & (1 << rest) - 1
+    b.at += rest
+    v == 0
+}
+
+/// A full buffer is handed out.
+priv fn Brotli.wrap(mut b: Brotli) fails { Broken } {
+    while b.out.len() - b.turn >= b.ring {
+        if b.left < 0 { fail unbrotli_error("BLOCK_LENGTH_1") }
+        b.given = b.turn + b.ring
+        if b.ring < b.window { break }
+        b.turn += b.ring
+    }
+}
+
+priv fn Brotli.run(mut b: Brotli, input: [u8]) fails { Broken } {
+    let bits: u64 = 16
+    if b.take(1)? == 1 {
+        let n = b.take(3)?
+        if n != 0 { bits = 17 + n } else {
+            n = b.take(3)?
+            if n == 1 { fail unbrotli_error("WINDOW_BITS") }
+            bits = if n == 0 { 17 } else { 8 + n }
+        }
+    }
+    b.window = 1 << bits
+    while true {
+        let is_last = b.take(1)? == 1
+        let plain = false
+        b.left = 0
+        if !is_last || b.take(1)? == 0 {
+            let n = b.take(2)? + 4
+            if n == 7 {
+                if b.take(1)? == 1 { fail unbrotli_error("RESERVED") }
+                n = b.take(2)?
+                let size: u64 = 0
+                for i in 0..n {
+                    let v = b.take(8)?
+                    if i + 1 == n && n > 1 && v == 0 { fail unbrotli_error("EXUBERANT_META_NIBBLE") }
+                    size |= v << (8 * i)
+                }
+                if !b.align() { fail unbrotli_error("PADDING_1") }
+                if n > 0 { for _ in 0..size + 1 { let _ = b.take(8)? } }
+            } else {
+                let size: u64 = 0
+                for i in 0..n {
+                    let v = b.take(4)?
+                    if i + 1 == n && n > 4 && v == 0 { fail unbrotli_error("EXUBERANT_NIBBLE") }
+                    size |= v << (4 * i)
+                }
+                plain = !is_last && b.take(1)? == 1
+                if plain && !b.align() { fail unbrotli_error("PADDING_1") }
+                b.left = size.to_i64() + 1
+                let ring = b.window
+                if b.ring != b.window {
+                    let least = std.num.max(std.num.max(b.ring, 1024), b.out.len() + size + 1)
+                    while ring / 2 >= least { ring /= 2 }
+                }
+                if plain { b.raw(input, ring)? } else { b.block(ring)? }
+            }
+        }
+        if b.left < 0 { fail unbrotli_error("BLOCK_LENGTH_2") }
+        if is_last { break }
+    }
+    if !b.align() { fail unbrotli_error("PADDING_2") }
+}
+
+/// Copy a block that isn't packed.
+priv fn Brotli.raw(mut b: Brotli, input: [u8], ring: u64) fails { Broken } {
+    b.ring = ring
+    while b.left > 0 {
+        if b.at == b.edge {
+            b.more()?
+            continue
+        }
+        let from = b.at / 8
+        let n = std.num.min(std.num.min(b.left.to_u64(), b.edge / 8 - from), b.ring - (b.out.len() - b.turn))
+        b.out.push_bytes(input[from..from + n])
+        b.at += 8 * n
+        b.left -= n.to_i64()
+        if b.ring == b.window { b.wrap()? }
+    }
+}
+
+/// A number up to 256.
+priv fn Brotli.count(mut b: Brotli) -> u64 fails { Broken } {
+    if b.take(1)? == 0 { return 1 }
+    let n = b.take(3)?
+    (1 << n) + b.take(n)? + 1
+}
+
+/// Read a Huffman code for this many symbols.
+priv fn Brotli.code(mut b: Brotli, size: u64) -> Codes fails { Broken } {
+    let c = no_codes()
+    let lengths: Vec<u8> = Vec.filled(size, 0u8)
+    let skip = b.take(2)?
+    if skip == 1 {
+        let count = b.take(2)? + 1
+        let width: u64 = 0
+        while size - 1 >> width != 0 { width += 1 }
+        let symbols: [u64; 4] = [0; 4]
+        for i in 0..count {
+            symbols[i] = b.take(width)?
+            if symbols[i] >= size { fail unbrotli_error("SIMPLE_HUFFMAN_ALPHABET") }
+        }
+        for i in 0..count { for j in i + 1..count { if symbols[i] == symbols[j] { fail unbrotli_error("SIMPLE_HUFFMAN_SAME") } } }
+        if count == 1 {
+            c.table[0] = (symbols[0] << 4).to_u16()
+            return c
+        }
+        let sizes: [u8; 4] = [1, 1, 0, 0]
+        if count == 3 { sizes = [1, 2, 2, 0] } else if count == 4 { sizes = if b.take(1)? == 0 { [2, 2, 2, 2] } else { [1, 2, 3, 3] } }
+        for i in 0..count { lengths[symbols[i]] = sizes[i] }
+        let _ = fill_codes(mut c, lengths)
+        return c
+    }
+
+    // The lengths are packed with a code themselves.
+    let order: [u8; 18] = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    let sizes: [u8; 18] = [0; 18]
+    let space: i64 = 32
+    let count: u64 = 0
+    for i in skip..18 {
+        let bits = b.peek() & 15
+        let (n, v): (u64, u8) = if bits & 3 == 0 { (2, 0) } else if bits & 3 == 1 { (2, 4) } else if bits & 3 == 2 { (2, 3) } else if bits & 7 == 3 { (3, 2) } else if bits == 7 { (4, 1) } else { (4, 5) }
+        let _ = b.take(n)?
+        if v == 0 { continue }
+        sizes[order[i].to_u64()] = v
+        count += 1
+        space -= 32 >> v.to_i64()
+        if space <= 0 { break }
+    }
+    if count != 1 && space != 0 { fail unbrotli_error("CL_SPACE") }
+    if count == 1 {
+        for i in 0u64..18u64 { if sizes[i] != 0 { c.table[0] = (i << 4).to_u16() } }
+    } else { let _ = fill_codes(mut c, sizes) }
+
+    let at: u64 = 0
+    let before: u8 = 8
+    let repeat: u64 = 0
+    let repeated: u8 = 0
+    space = 32_768
+    while at < size && space != 0 {
+        let word = b.symbol(c)?
+        if word < 16 {
+            repeat = 0
+            if word != 0 {
+                before = word.to_u8()
+                lengths[at] = before
+                space -= 32_768 >> word.to_i64()
+            }
+            at += 1
+            continue
+        }
+        let extra = word - 14
+        let more = b.take(extra)?
+        let len: u8 = if word == 16 { before } else { 0 }
+        if len != repeated {
+            repeat = 0
+            repeated = len
+        }
+        let old = repeat
+        if repeat > 0 { repeat = repeat - 2 << extra }
+        repeat += more + 3
+        let n = repeat - old
+        if at + n > size {
+            space = 1
+            break
+        }
+        if len != 0 {
+            for i in at..at + n { lengths[i] = len }
+            space -= (n << (15 - len.to_u64())).to_i64()
+        }
+        at += n
+    }
+    if space != 0 { fail unbrotli_error("HUFFMAN_SPACE") }
+    let _ = fill_codes(mut c, lengths)
+    c
+}
+
+priv fn Brotli.length(mut b: Brotli, c: Codes) -> u64 fails { Broken } {
+    let starts: [u64; 26] = [1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113, 145, 177, 209, 241, 305, 369, 497, 753, 1265, 2289, 4337, 8433, 16_625]
+    let extra: [u8; 26] = [2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 24]
+    let i = b.symbol(c)?
+    starts[i] + b.take(extra[i].to_u64())?
+}
+
+/// Read which code to use for what. Returns how many codes there are as well.
+priv fn Brotli.map(mut b: Brotli, size: u64) -> (Vec<u8>, u64) fails { Broken } {
+    let count = b.count()?
+    let map: Vec<u8> = Vec.filled(size, 0u8)
+    if count == 1 { return (map, count) }
+    let runs: u64 = 0
+    if b.take(1)? == 1 { runs = b.take(4)? + 1 }
+    let c = b.code(count + runs)?
+    let at: u64 = 0
+    while at < size {
+        let word = b.symbol(c)?
+        if word == 0 || word > runs {
+            map[at] = (if word == 0 { 0 } else { word - runs }).to_u8()
+            at += 1
+            continue
+        }
+        let n = (1 << word) + b.take(word)?
+        if at + n > size { fail unbrotli_error("CONTEXT_MAP_REPEAT") }
+        at += n
+    }
+    if b.take(1)? == 1 {
+        let recent: [u8; 256] = [0; 256]
+        for i in 0u64..256u64 { recent[i] = i.to_u8() }
+        for i in 0..size {
+            let from = map[i].to_u64()
+            let v = recent[from]
+            map[i] = v
+            while from > 0 {
+                recent[from] = recent[from - 1]
+                from -= 1
+            }
+            recent[0] = v
+        }
+    }
+    (map, count)
+}
+
+priv fn Brotli.kind(mut b: Brotli) -> Role fails { Broken } {
+    let k = Role { count: b.count()?, types: no_codes(), lengths: no_codes(), left: std.u64.MAX, now: 0, before: 1 }
+    if k.count > 1 {
+        k.types = b.code(k.count + 2)?
+        k.lengths = b.code(26)?
+        k.left = b.length(k.lengths)?
+    }
+    k
+}
+
+/// Use one of a kind, and before that change its type if it is time.
+priv fn Brotli.use_one(mut b: Brotli, mut k: Role) fails { Broken } {
+    if k.left == 0 {
+        let word = b.symbol(k.types)?
+        k.left = b.length(k.lengths)?
+        let to = if word == 0 { k.before } else if word == 1 { k.now + 1 } else { word - 2 }
+        if to >= k.count { to -= k.count }
+        k.before = k.now
+        k.now = to
+    }
+    k.left -= 1
+}
+
+/// Unpack a block.
+priv fn Brotli.block(mut b: Brotli, ring: u64) fails { Broken } {
+    let insert_starts: [u16; 24] = [0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22_594]
+    let insert_extra: [u8; 24] = [0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24]
+    let copy_starts: [u16; 24] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118]
+    let copy_extra: [u8; 24] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24]
+    // Where the codes for both start, for each 64 commands.
+    let inserts: [u8; 11] = [0, 0, 0, 0, 8, 8, 0, 16, 8, 16, 16]
+    let copies: [u8; 11] = [0, 8, 0, 8, 0, 8, 16, 0, 16, 8, 16]
+
+    let literals = b.kind()?
+    let commands = b.kind()?
+    let distances = b.kind()?
+    let postfix = b.take(2)?
+    let direct = b.take(4)? << postfix
+    let modes: Vec<u8> = []
+    for _ in 0..literals.count { modes.push(b.take(2)?.to_u8()) }
+    let (literal_map, literal_count) = b.map(64 * literals.count)?
+    let (distance_map, distance_count) = b.map(4 * distances.count)?
+    let literal_codes: Vec<Codes> = []
+    let command_codes: Vec<Codes> = []
+    let distance_codes: Vec<Codes> = []
+    for _ in 0..literal_count { literal_codes.push(b.code(256)?) }
+    for _ in 0..commands.count { command_codes.push(b.code(704)?) }
+    for _ in 0..distance_count { distance_codes.push(b.code(16 + direct + (48 << postfix))?) }
+    b.ring = ring
+
+    while true {
+        b.use_one(mut commands)?
+        let command = b.symbol(command_codes[commands.now])?
+        let i = inserts[command >> 6].to_u64() + (command >> 3 & 7)
+        let insert = insert_starts[i].to_u64() + b.take(insert_extra[i].to_u64())?
+        let j = copies[command >> 6].to_u64() + (command & 7)
+        let len = copy_starts[j].to_u64() + b.take(copy_extra[j].to_u64())?
+        if insert > 0 {
+            b.left -= insert.to_i64()
+            for _ in 0..insert {
+                b.use_one(mut literals)?
+                let n = b.out.len()
+                let one: u8 = if n > 0 { b.out[n - 1] } else { 0 }
+                let two: u8 = if n > 1 { b.out[n - 2] } else { 0 }
+                let context = match modes[literals.now] {
+                    0 => (one & 63).to_u64(),
+                    1 => (one >> 2).to_u64(),
+                    2 => (CONTEXT_1[one.to_u64()] | CONTEXT_2[two.to_u64()]).to_u64(),
+                    _ => (CONTEXT_3[one.to_u64()] << 3 | CONTEXT_3[two.to_u64()]).to_u64(),
+                }
+                b.out.push(b.symbol(literal_codes[literal_map[64 * literals.now + context].to_u64()])?.to_u8())
+                if n + 1 - b.turn == b.ring { b.wrap()? }
+            }
+            if b.left <= 0 { return }
+        }
+
+        let word: u64 = 0
+        if command >= 128 {
+            b.use_one(mut distances)?
+            word = b.symbol(distance_codes[distance_map[4 * distances.now + std.num.min(len - 2, 3)].to_u64()])?
+        }
+        let back = b.last[0]
+        if word >= 16 + direct {
+            let v = word - 16 - direct
+            let low = v & (1 << postfix) - 1
+            v >>= postfix
+            let bits = (v >> 1) + 1
+            back = direct + ((2 + (v & 1) << bits) - 4 + b.take(bits)? << postfix) + low + 1
+        } else if word >= 16 { back = word - 15 } else if word >= 4 {
+            let from = b.last[if word < 10 { 0u64 } else { 1u64 }]
+            let by = (if word < 10 { word - 4 } else { word - 10 }) / 2 + 1
+            back = if word & 1 == 1 { from + by } else if from > by { from - by } else { 0x7fff_ffff }
+        } else { back = b.last[word] }
+
+        let most = std.num.min(b.out.len(), b.window - 16)
+        if back > most {
+            if back > 0x7fff_fffc { fail unbrotli_error("DISTANCE") }
+            if len < 4 || len > 24 { fail unbrotli_error("DICTIONARY") }
+            let n = brotli_word(len, back - most - 1, mut b.out)
+            if n == std.u64.MAX { fail unbrotli_error("TRANSFORM") }
+            b.left -= n.to_i64()
+        } else {
+            if word != 0 { b.last = [back, b.last[0], b.last[1], b.last[2]] }
+            b.left -= len.to_i64()
+            copy_back(mut b.out, back, len)
+        }
+        b.wrap()?
+        if b.left <= 0 { return }
+    }
+}
+
+/// Add a word from the dictionary, changed in one of 121 ways. Returns its length, or the highest
+/// number when there is no such way.
+priv fn brotli_word(len: u64, index: u64, mut out: Vec<u8>) -> u64 {
+    let bits: [u8; 25] = [0, 0, 0, 0, 10, 10, 11, 11, 10, 10, 10, 10, 10, 9, 9, 8, 7, 7, 8, 7, 7, 6, 6, 5, 5]
+    let from: u64 = 0
+    for i in 4..len { from += i << bits[i].to_u64() }
+    let shift = bits[len].to_u64()
+    from += (index & (1 << shift) - 1) * len
+    let way = index >> shift
+    if way >= 121 { return std.u64.MAX }
+    let start = out.len()
+    let affix: u64 = 0
+    for i in 0..way { affix += (AFFIX_SIZES[i] >> 4).to_u64() + (AFFIX_SIZES[i] & 15).to_u64() }
+    let prefix = (AFFIX_SIZES[way] >> 4).to_u64()
+    let suffix = (AFFIX_SIZES[way] & 15).to_u64()
+    out.push_bytes(AFFIXES[affix..affix + prefix])
+    let kind = WAYS[way].to_u64()
+    let to = from + len
+    // These leave out the first bytes, the ones after them the last.
+    if kind >= 12 { to = std.num.max(from, to - std.num.min(kind - 11, to)) } else if kind >= 3 { from = std.num.min(from + kind - 2, to) }
+    let word = out.len()
+    out.push_bytes(WORDS[from..to])
+    if kind == 1 || kind == 2 {
+        while word < out.len() {
+            let b = out[word]
+            if b < 0xc0 {
+                if b >= 'a' && b <= 'z' { out[word] = b ^ 32 }
+                word += 1
+            } else if b < 0xe0 {
+                if word + 1 < out.len() { out[word + 1] = out[word + 1] ^ 32 }
+                word += 2
+            } else {
+                if word + 2 < out.len() { out[word + 2] = out[word + 2] ^ 5 }
+                word += 3
+            }
+            if kind == 1 { break }
+        }
+    }
+    out.push_bytes(AFFIXES[affix + prefix..affix + prefix + suffix])
+    out.len() - start
+}

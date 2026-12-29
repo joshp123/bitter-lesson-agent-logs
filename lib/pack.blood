@@ -1,0 +1,229 @@
+namespace bitter_logs
+
+// Write-once immutable packfile format ("BLPACK01").
+// Footer + BLAKE3 full-pack trailer are finished BEFORE F_FULLFSYNC/fsync (.Stable),
+// followed by atomic no-clobber link publish and parent directory fsync.
+
+pub const PACK_HEADER_LEN: u64 = 16
+pub const PACK_TRAILER_LEN: u64 = 40
+pub const PACK_FORMAT_VERSION: u16 = 1u16
+pub const PACK_CODEC_ZSTD: u16 = 1u16
+pub const PACK_MAX_DECOMPRESSED_BYTES: u64 = 536_870_912 // 512 MiB cap
+
+pub struct ParsedPack {
+    pub footer: PackFooter
+    pub window_log: u32
+    pub zstd_level: u32
+    pub payload_offset: u64
+    pub payload_len: u64
+}
+
+pub struct PackBuilder {
+    pub raw_buf: std.bytes.Bytes
+    pub chunks: Vec<PackChunkIndex>
+    pub started_ns: u64
+}
+
+priv fn read_u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1].to_u16() << 8u16)
+}
+
+priv fn read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1].to_u32() << 8u32)
+        | (b[off + 2].to_u32() << 16u32)
+        | (b[off + 3].to_u32() << 24u32)
+}
+
+pub fn pack_builder_new(now_ns: u64) -> PackBuilder {
+    PackBuilder {
+        raw_buf: std.bytes.Bytes.new(),
+        chunks: [],
+        started_ns: now_ns,
+    }
+}
+
+pub fn pack_builder_add_chunk(
+    mut pb: PackBuilder,
+    chunk_id: str,
+    chunk_bytes: [u8],
+) -> u64 {
+    let off = pb.raw_buf.len()
+    pb.raw_buf.push_bytes(chunk_bytes)
+    pb.chunks.push(PackChunkIndex {
+        chunk_id: chunk_id.clone(),
+        offset: off,
+        length: chunk_bytes.len,
+    })
+    off
+}
+
+pub fn pack_builder_should_seal(
+    pb: PackBuilder,
+    policy: PackPolicy,
+    now_ns: u64,
+) -> bool {
+    if pb.chunks.is_empty() {
+        return false
+    }
+    if pb.raw_buf.len() >= policy.target_pack_bytes {
+        return true
+    }
+    let age_ns = if now_ns >= pb.started_ns { now_ns - pb.started_ns } else { 0u64 }
+    let max_age_ns = policy.max_pack_age_seconds * 1_000_000_000u64
+    max_age_ns > 0 && age_ns >= max_age_ns
+}
+
+pub fn pack_shard_dir(repo_dir: str, pack_id: str) -> str {
+    let shard = if pack_id.len() >= 2 { pack_id[0..2].clone() } else { "00" }
+    "${repo_dir}/packs/${shard}"
+}
+
+pub fn pack_file_path(repo_dir: str, pack_id: str) -> str {
+    let dir = pack_shard_dir(repo_dir, pack_id)
+    "${dir}/${pack_id}.pack"
+}
+
+pub fn seal_pack_bytes(
+    pb: PackBuilder,
+    policy: PackPolicy,
+    sealed_at_unix_ns: i64,
+) -> (str, Vec<u8>, PackFooter) needs { Native } fails { Error } {
+    let raw = pb.raw_buf.view_of()
+    let compressed = zstd_compress_bytes(raw, policy.zstd_level, policy.zstd_window_log)?
+    let h = std.hash.Blake3.new()
+    h.update(std.bytes.of_str("bitter-logs/pack-id/v1\0").view_of())
+    h.update(compressed.view_of())
+    for c in pb.chunks {
+        h.update(std.bytes.of_str(c.chunk_id).view_of())
+    }
+    let pack_id = std.enc.hex_32(h.finish())
+
+    let footer = PackFooter {
+        format_version: FORMAT_VERSION_CURRENT,
+        required_features: KNOWN_REQUIRED_FEATURES,
+        pack_id: pack_id.clone(),
+        zstd_level: policy.zstd_level,
+        zstd_window_log: policy.zstd_window_log,
+        uncompressed_bytes: raw.len,
+        compressed_bytes: compressed.len(),
+        sealed_at_unix_ns: sealed_at_unix_ns,
+        chunks: pb.chunks.clone(),
+    }
+    let footer_bytes = encode_pack_footer(footer)
+
+    let total_len = PACK_HEADER_LEN + compressed.len() + footer_bytes.len() + PACK_TRAILER_LEN
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    out.push_str("BLPACK01")
+    out.push_u16_le(PACK_FORMAT_VERSION)
+    out.push_u16_le(PACK_CODEC_ZSTD)
+    out.push_byte(policy.zstd_window_log.to_u8())
+    out.push_byte(policy.zstd_level.to_u8())
+    out.push_u16_le(0u16)
+    out.push_bytes(compressed.view_of())
+    out.push_bytes(footer_bytes.view_of())
+    out.push_u32_le(footer_bytes.len().to_u32())
+    out.push_u32_le(compressed.len().to_u32())
+    let body_digest = std.hash.blake3(out.view_of())
+    for i in 0u64..32u64 {
+        out.push_byte(body_digest[i])
+    }
+    (pack_id, std.bytes.Bytes.into_vec(move out), footer)
+}
+
+pub fn parse_and_verify_pack_envelope(pack_bytes: [u8]) -> ParsedPack fails { Error } {
+    if pack_bytes.len < PACK_HEADER_LEN + PACK_TRAILER_LEN {
+        fail error(.CorruptPack, "pack file truncated")
+    }
+    let magic = pack_bytes[0..8]
+    let want_magic = std.bytes.of_str("BLPACK01")
+    for i in 0u64..8u64 {
+        if magic[i] != want_magic[i] {
+            fail error(.CorruptPack, "bad pack magic")
+        }
+    }
+    if read_u16_le(pack_bytes, 8) != PACK_FORMAT_VERSION {
+        fail error(.CorruptPack, "unsupported pack format version")
+    }
+    if read_u16_le(pack_bytes, 10) != PACK_CODEC_ZSTD {
+        fail error(.CorruptPack, "unsupported pack codec")
+    }
+    let window_log = pack_bytes[12].to_u32()
+    let zstd_level = pack_bytes[13].to_u32()
+    if window_log < 10u32 || window_log > 27u32 {
+        fail error(.CorruptPack, "invalid zstd window_log")
+    }
+
+    let end_body = pack_bytes.len - 32
+    let computed = std.hash.blake3(pack_bytes[0..end_body])
+    for i in 0u64..32u64 {
+        if pack_bytes[end_body + i] != computed[i] {
+            fail error(.BadChecksum, "pack full-file BLAKE3 mismatch")
+        }
+    }
+
+    let trailer_start = pack_bytes.len - PACK_TRAILER_LEN
+    let footer_len = read_u32_le(pack_bytes, trailer_start).to_u64()
+    let payload_len = read_u32_le(pack_bytes, trailer_start + 4).to_u64()
+    if PACK_HEADER_LEN + payload_len + footer_len + PACK_TRAILER_LEN != pack_bytes.len {
+        fail error(.CorruptPack, "pack trailer length mismatch")
+    }
+
+    let footer_start = PACK_HEADER_LEN + payload_len
+    let footer = decode_pack_footer(pack_bytes[footer_start..footer_start + footer_len]) catch {
+        proto.Error { .. } => fail error(.CorruptPack, "failed to decode PackFooter protobuf")
+    }
+    validate_required_features(footer.required_features)?
+    if footer.compressed_bytes != payload_len {
+        fail error(.CorruptPack, "footer compressed_bytes disagrees with trailer")
+    }
+
+    ParsedPack {
+        footer: footer,
+        window_log: window_log,
+        zstd_level: zstd_level,
+        payload_offset: PACK_HEADER_LEN,
+        payload_len: payload_len,
+    }
+}
+
+pub fn decompress_pack_payload(
+    pack_bytes: [u8],
+    parsed: ParsedPack,
+) -> Vec<u8> needs { Native } fails { Error } {
+    let payload = pack_bytes[parsed.payload_offset..parsed.payload_offset + parsed.payload_len]
+    let raw = zstd_decompress_bytes(payload, parsed.window_log, PACK_MAX_DECOMPRESSED_BYTES)?
+    if raw.len() != parsed.footer.uncompressed_bytes {
+        fail error(.Decompress, "decompressed pack length disagrees with footer")
+    }
+    raw
+}
+
+pub fn verify_pack_full_returning_payload(
+    pack_bytes: [u8],
+    expected_pack_id: str,
+) -> (PackFooter, Vec<u8>) needs { Native } fails { Error } {
+    let parsed = parse_and_verify_pack_envelope(pack_bytes)?
+    if !expected_pack_id.is_empty() && parsed.footer.pack_id != expected_pack_id {
+        fail error(.CorruptPack, "pack_id mismatch inside footer")
+    }
+    let raw = decompress_pack_payload(pack_bytes, parsed)?
+    for c in parsed.footer.chunks {
+        if c.offset + c.length > raw.len() {
+            fail error(.ChunkMismatch, "chunk bounds exceed pack payload")
+        }
+        let slice = raw.view_of()[c.offset..c.offset + c.length]
+        if blake3_hex(slice) != c.chunk_id {
+            fail error(.ChunkMismatch, "chunk BLAKE3 mismatch inside pack")
+        }
+    }
+    (parsed.footer, raw)
+}
+
+pub fn verify_pack_full(
+    pack_bytes: [u8],
+    expected_pack_id: str,
+) -> PackFooter needs { Native } fails { Error } {
+    let (footer, _raw) = verify_pack_full_returning_payload(pack_bytes, expected_pack_id)?
+    footer
+}

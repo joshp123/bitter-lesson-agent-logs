@@ -1,0 +1,355 @@
+/// The reports: JSON, CSV, JUnit and SARIF.
+namespace gitleaks
+
+/// The version that SARIF reports have always had.
+priv const SARIF_VERSION: str = "v8.0.0"
+
+/// Writes JSON like Go's encoder with an indent.
+priv struct Json {
+    out: std.bytes.Bytes
+    indent: u8
+    depth: u64
+    /// Whether the innermost object or list has something in it.
+    used: bool
+}
+
+priv fn Json.new(indent: u8) -> Json { Json { out: std.bytes.Bytes.new(), indent, depth: 0, used: false } }
+
+priv fn Json.line(mut j: Json) {
+    j.out.push_byte('\n')
+    for _ in 0..j.depth { j.out.push_byte(j.indent) }
+}
+
+priv fn Json.item(mut j: Json) {
+    if j.used { j.out.push_byte(',') }
+    j.line()
+    j.used = true
+}
+
+priv fn Json.open(mut j: Json, b: u8) {
+    j.out.push_byte(b)
+    j.depth += 1
+    j.used = false
+}
+
+priv fn Json.close(mut j: Json, b: u8) {
+    j.depth -= 1
+    if j.used { j.line() }
+    j.out.push_byte(b)
+    j.used = true
+}
+
+priv fn Json.key(mut j: Json, name: str) {
+    j.item()
+    push_json(mut j.out, name)
+    j.out.push_str(": ")
+}
+
+priv fn Json.text(mut j: Json, name: str, value: [u8]) {
+    j.key(name)
+    push_json(mut j.out, value)
+}
+
+priv fn Json.number(mut j: Json, name: str, value: i64) {
+    j.key(name)
+    j.out.push_str("$value")
+}
+
+priv fn Json.texts(mut j: Json, name: str, list: Vec<str>) {
+    j.key(name)
+    j.open('[')
+    for x in list {
+        j.item()
+        push_json(mut j.out, x)
+    }
+    j.close(']')
+}
+
+/// Add `text` as a JSON string. Go also escapes what is special in HTML.
+pub fn push_json(mut out: std.bytes.Bytes, text: [u8]) {
+    out.push_byte('"')
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text[at]
+        if b >= 32 && b < 128 && b != '"' && b != '\\' && b != '<' && b != '>' && b != '&' {
+            at += 1
+            continue
+        }
+        let len = if b < 128 { 1 } else { goregexp.valid_len(text, at) }
+        if len > 1 && !(b == 0xe2 && text[at + 1] == 0x80 && (text[at + 2] == 0xa8 || text[at + 2] == 0xa9)) {
+            at += len
+            continue
+        }
+        out.push_bytes(text[from..at])
+        match b {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            8 => out.push_str("\\b"),
+            12 => out.push_str("\\f"),
+            _ => {
+                out.push_str("\\u")
+                push_hex(mut out, if len == 0 { 0xfffd } else if len == 1 { b.to_u32() } else { rune_at(text, at, len) }, 4)
+            },
+        }
+        at += std.num.max(len, 1)
+        from = at
+    }
+    out.push_bytes(text[from..text.len()])
+    out.push_byte('"')
+}
+
+priv fn Json.finding(mut j: Json, f: Finding) {
+    j.open('{')
+    j.text("RuleID", f.rule)
+    j.text("Description", f.description)
+    j.number("StartLine", f.start_line)
+    j.number("EndLine", f.end_line)
+    j.number("StartColumn", f.start_column)
+    j.number("EndColumn", f.end_column)
+    j.text("Match", f.matched)
+    j.text("Secret", f.secret)
+    j.text("File", f.file)
+    j.text("SymlinkFile", f.symlink)
+    j.text("Commit", f.commit)
+    if !f.link.is_empty() { j.text("Link", f.link) }
+    j.key("Entropy")
+    j.out.push_str(go_f32(f.entropy))
+    j.text("Author", f.author)
+    j.text("Email", f.email)
+    j.text("Date", f.date)
+    j.text("Message", f.message)
+    j.texts("Tags", f.tags)
+    j.text("Fingerprint", f.fingerprint)
+    j.close('}')
+}
+
+pub fn json_report(findings: Vec<Finding>) -> std.bytes.Bytes {
+    let j = Json.new(' ')
+    j.open('[')
+    for f in findings {
+        j.item()
+        j.finding(f)
+        j.used = true
+    }
+    j.close(']')
+    j.out.push_byte('\n')
+    let Json { out, .. } = move j
+    out
+}
+
+pub fn csv_report(findings: Vec<Finding>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if findings.is_empty() { return out }
+    let linked = !findings[0].link.is_empty()
+    out.push_str("RuleID,Commit,File,SymlinkFile,Secret,Match,StartLine,EndLine,StartColumn,EndColumn,Author,Message,Date,Email,Fingerprint,Tags")
+    if linked { out.push_str(",Link") }
+    out.push_byte('\n')
+    for f in findings {
+        push_csv(mut out, f.rule)
+        out.push_byte(',')
+        push_csv(mut out, f.commit)
+        out.push_byte(',')
+        push_csv(mut out, f.file)
+        out.push_byte(',')
+        push_csv(mut out, f.symlink)
+        out.push_byte(',')
+        push_csv(mut out, f.secret)
+        out.push_byte(',')
+        push_csv(mut out, f.matched)
+        out.push_str(",${f.start_line},${f.end_line},${f.start_column},${f.end_column},")
+        push_csv(mut out, f.author)
+        out.push_byte(',')
+        push_csv(mut out, f.message)
+        out.push_byte(',')
+        push_csv(mut out, f.date)
+        out.push_byte(',')
+        push_csv(mut out, f.email)
+        out.push_byte(',')
+        push_csv(mut out, f.fingerprint)
+        out.push_byte(',')
+        push_csv(mut out, std.text.join(f.tags, " "))
+        if linked {
+            out.push_byte(',')
+            push_csv(mut out, f.link)
+        }
+        out.push_byte('\n')
+    }
+    out
+}
+
+/// Add one field, in quotes when it needs them.
+priv fn push_csv(mut out: std.bytes.Bytes, text: [u8]) {
+    if text.is_empty() { return }
+    let first = goregexp.valid_len(text, 0)
+    let quote = (text.len() == 2 && text[0] == '\\' && text[1] == '.') || (first > 0 && is_space(rune_at(text, 0, first)))
+    for b in text { if b == ',' || b == '"' || b == '\r' || b == '\n' { quote = true } }
+    if !quote {
+        out.push_bytes(text)
+        return
+    }
+    out.push_byte('"')
+    for b in text {
+        if b == '"' { out.push_byte('"') }
+        out.push_byte(b)
+    }
+    out.push_byte('"')
+}
+
+priv fn push_xml(mut out: std.bytes.Bytes, text: [u8]) {
+    let at: u64 = 0
+    while at < text.len() {
+        let len = goregexp.valid_len(text, at)
+        let c = if len == 0 { 0xfffd } else { rune_at(text, at, len) }
+        match c {
+            '"' => out.push_str("&#34;"),
+            '\'' => out.push_str("&#39;"),
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\t' => out.push_str("&#x9;"),
+            '\n' => out.push_str("&#xA;"),
+            '\r' => out.push_str("&#xD;"),
+            _ => if len == 0 || c < 32 || c == 0xfffe || c == 0xffff { out.push_str("\u{fffd}") } else { out.push_bytes(text[at..at + len]) },
+        }
+        at += std.num.max(len, 1)
+    }
+}
+
+/// `RULE has detected WHAT FILE`, with the bytes of the file name as they are.
+priv fn sentence(f: Finding, what: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(f.rule)
+    out.push_str(what)
+    out.push_bytes(f.file)
+    out
+}
+
+pub fn junit_report(findings: Vec<Finding>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let n = findings.len()
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites>\n\t<testsuite failures=\"$n\" name=\"gitleaks\" tests=\"$n\" time=\"\">")
+    for f in findings {
+        let title = sentence(f, " has detected a secret in file ")
+        title.push_str(", line ${f.start_line}")
+        if !f.commit.is_empty() { title.push_str(", at commit ${f.commit}") }
+        title.push_byte('.')
+        out.push_str("\n\t\t<testcase classname=\"")
+        push_xml(mut out, f.description)
+        out.push_str("\" file=\"")
+        push_xml(mut out, f.file)
+        out.push_str("\" name=\"")
+        push_xml(mut out, title.view_of())
+        out.push_str("\" time=\"\">\n\t\t\t<failure message=\"")
+        push_xml(mut out, title.view_of())
+        out.push_str("\" type=\"")
+        push_xml(mut out, f.description)
+        out.push_str("\">")
+        let j = Json.new('\t')
+        j.finding(f)
+        push_xml(mut out, j.out.view_of())
+        out.push_str("</failure>\n\t\t</testcase>")
+    }
+    if n > 0 { out.push_str("\n\t") }
+    out.push_str("</testsuite>\n</testsuites>")
+    out
+}
+
+/// `config` is for the list of rules.
+pub fn sarif_report(findings: Vec<Finding>, config: Config) -> std.bytes.Bytes {
+    let j = Json.new(' ')
+    j.open('{')
+    j.text("$$schema", "https://json.schemastore.org/sarif-2.1.0.json")
+    j.text("version", "2.1.0")
+    j.key("runs")
+    j.open('[')
+    j.item()
+    j.open('{')
+    j.key("tool")
+    j.open('{')
+    j.key("driver")
+    j.open('{')
+    j.text("name", "gitleaks")
+    j.text("semanticVersion", SARIF_VERSION)
+    j.text("informationUri", "https://github.com/gitleaks/gitleaks")
+    j.key("rules")
+    j.open('[')
+    for at in config.ordered() {
+        j.item()
+        j.open('{')
+        j.text("id", config.rules[at].id)
+        j.key("shortDescription")
+        j.open('{')
+        j.text("text", config.rules[at].description)
+        j.close('}')
+        j.close('}')
+    }
+    j.close(']')
+    j.close('}')
+    j.close('}')
+    j.key("results")
+    j.open('[')
+    for f in findings {
+        j.item()
+        j.sarif_result(f)
+    }
+    j.close(']')
+    j.close('}')
+    j.close(']')
+    j.close('}')
+    j.out.push_byte('\n')
+    let Json { out, .. } = move j
+    out
+}
+
+priv fn Json.sarif_result(mut j: Json, f: Finding) {
+    let title = sentence(f, " has detected secret for file ")
+    if !f.commit.is_empty() { title.push_str(" at commit ${f.commit}") }
+    title.push_byte('.')
+    j.open('{')
+    j.key("message")
+    j.open('{')
+    j.text("text", title.view_of())
+    j.close('}')
+    j.text("ruleId", f.rule)
+    j.key("locations")
+    j.open('[')
+    j.item()
+    j.open('{')
+    j.key("physicalLocation")
+    j.open('{')
+    j.key("artifactLocation")
+    j.open('{')
+    j.text("uri", if f.symlink.is_empty() { f.file } else { f.symlink })
+    j.close('}')
+    j.key("region")
+    j.open('{')
+    j.number("startLine", f.start_line)
+    j.number("startColumn", f.start_column)
+    j.number("endLine", f.end_line)
+    j.number("endColumn", f.end_column)
+    j.key("snippet")
+    j.open('{')
+    j.text("text", f.secret)
+    j.close('}')
+    j.close('}')
+    j.close('}')
+    j.close('}')
+    j.close(']')
+    j.key("partialFingerprints")
+    j.open('{')
+    j.text("commitSha", f.commit)
+    j.text("email", f.email)
+    j.text("author", f.author)
+    j.text("date", f.date)
+    j.text("commitMessage", f.message)
+    j.close('}')
+    j.key("properties")
+    j.open('{')
+    j.texts("tags", f.tags)
+    j.close('}')
+    j.close('}')
+}

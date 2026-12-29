@@ -1,0 +1,832 @@
+/// Unpacks damaged zstd files. What they give before the damage, and what is said about it, is the
+/// same as with `klauspost/compress`. Files that are fine never get here.
+namespace gitleaks
+
+priv const MOST_BLOCK: u64 = 131_072
+/// What is allocated on top of a block.
+priv const BLOCK_SPARE: u64 = 16
+priv const MOST_WINDOW: u64 = 1 << 29
+priv const MOST_UNPACKED: u64 = 64 << 30
+priv const LEAST_WINDOW: u64 = 1024
+priv const MOST_MATCH: u64 = 131_074
+/// The original unpacks this many blocks at a time, each with its own buffer.
+priv const BLOCK_DECODERS: u64 = 4
+priv const HUFF_LOG: u64 = 11
+priv const TOO_SMALL: str = "block too small"
+priv const EARLY_END: str = "unexpected EOF"
+
+/// A cell of a table for the lengths and offsets of sequences.
+@derive(Copy)
+priv struct SeqCell {
+    bits: u8
+    extra: u8
+    next: u16
+    base: u32
+}
+
+priv struct SeqTable {
+    cells: Vec<SeqCell> = []
+    log: u64 = 0
+    /// The most extra bits in it.
+    most: u64 = 0
+}
+
+/// What is known from the blocks before.
+priv struct ZstdFrame {
+    window: u64 = 0
+    size: u64 = std.u64.MAX
+    summed: bool = false
+    /// Where its text starts.
+    start: u64 = 0
+    /// Each entry is a letter and the number of its bits. Empty when there was no table yet.
+    huff: Vec<u16> = []
+    huff_log: u64 = 0
+    /// For the lengths of literals, offsets and the lengths of matches.
+    tables: Vec<SeqTable> = []
+    offsets: [u64; 3] = [1, 4, 8]
+}
+
+/// The buffer of a decoder, which still has what the block before left there.
+priv struct BlockBuffer {
+    text: Vec<u8> = []
+    room: u64 = 0
+}
+
+priv struct Unzstd {
+    at: u64
+    fault: str
+    out: Vec<u8>
+    buffers: Vec<BlockBuffer>
+    turn: u64
+}
+
+fn unzstd_damaged(input: [u8], fault: str) -> Stream {
+    let z = Unzstd { at: 0, fault: fault.clone(), out: [], buffers: [BlockBuffer {} for _ in 0..BLOCK_DECODERS], turn: 0 }
+    let wrong = try {
+        while z.frame(input)? {}
+        ""
+    } catch { Broken { reason } => reason }
+    let Unzstd { out, .. } = move z
+    Stream { text: out, end: End { late: !wrong.is_empty(), fault: wrong } }
+}
+
+priv fn zstd_error(reason: str) -> Broken { Broken { reason: reason.clone() } }
+
+/// Take the next `n` bytes and tell where they start.
+priv fn Unzstd.take(mut z: Unzstd, input: [u8], n: u64) -> u64 fails { Broken } {
+    if input.len() - z.at < n { fail Broken { reason: cut_short(z.fault) } }
+    z.at += n
+    z.at - n
+}
+
+/// Unpack a frame. Returns `false` when there is no other.
+priv fn Unzstd.frame(mut z: Unzstd, input: [u8]) -> bool fails { Broken } {
+    while true {
+        if z.at == input.len() {
+            if z.fault.is_empty() || z.fault == EARLY_END { return false }
+            fail zstd_error(z.fault)
+        }
+        let at = z.take(input, 1)?
+        let _ = z.take(input, 3)?
+        let magic = std.bytes.load_u32_le(input, at)
+        if magic >> 4 != 0x184d_2a5 {
+            if magic != 0xfd2f_b528 { fail zstd_error("invalid input: magic number mismatch") }
+            break
+        }
+        let size = std.bytes.load_u32_le(input, z.take(input, 4)?).to_u64()
+        if input.len() - z.at < size { fail zstd_error(EARLY_END) }
+        z.at += size
+    }
+    let f = ZstdFrame { start: z.out.len() }
+    let flags = input[z.take(input, 1)?].to_u64()
+    if flags & 8 != 0 { fail zstd_error("reserved bit set on frame header") }
+    let single = flags & 32 != 0
+    if !single {
+        let w = input[z.take(input, 1)?].to_u64()
+        let base: u64 = 1 << (10 + (w >> 3))
+        f.window = base + base / 8 * (w & 7)
+    }
+    let dictionary = false
+    let id_size: u64 = [0u64, 1, 2, 4][flags & 3]
+    if id_size > 0 {
+        let at = z.take(input, id_size)?
+        for b in input[at..at + id_size] { if b != 0 { dictionary = true } }
+    }
+    let size_size: u64 = [if single { 1u64 } else { 0u64 }, 2, 4, 8][flags >> 6]
+    if size_size > 0 {
+        let at = z.take(input, size_size)?
+        f.size = 0
+        for i in 0..size_size { f.size |= input[at + i].to_u64() << (8 * i) }
+        if size_size == 2 { f.size += 256 }
+    }
+    f.summed = flags & 4 != 0
+    if f.window > MOST_WINDOW { fail zstd_error("window size exceeded") }
+    if single {
+        f.window = std.num.max(f.size, LEAST_WINDOW)
+        if f.window > MOST_UNPACKED { fail zstd_error("decompressed size exceeds configured limit") }
+    }
+    if dictionary { fail zstd_error("unknown dictionary") }
+    if f.window > MOST_WINDOW { fail zstd_error("decompressed size exceeds configured limit") }
+    f.tables = [SeqTable {} for _ in 0..3]
+    while !z.block(input, mut f)? {}
+    true
+}
+
+/// Unpack a block. Returns whether it was the last one.
+priv fn Unzstd.block(mut z: Unzstd, input: [u8], mut f: ZstdFrame) -> bool fails { Broken } {
+    let turn = z.turn
+    z.turn = (turn + 1) % BLOCK_DECODERS
+    let h = z.take(input, 3)?
+    let head = input[h].to_u64() | input[h + 1].to_u64() << 8 | input[h + 2].to_u64() << 16
+    let last = head & 1 == 1
+    let kind = head >> 1 & 3
+    let size = head >> 3
+    let large = size > MOST_BLOCK || size > f.window
+    if kind == 3 { fail zstd_error("invalid input: reserved block type encountered") }
+    if kind == 2 {
+        if large { fail zstd_error("invalid input: compressed size too big") }
+        if size < 2 { fail zstd_error(TOO_SMALL) }
+    } else if large { fail zstd_error("window size exceeded") }
+    let packed = if kind == 1 { 1 } else { size }
+    let from = z.take(input, packed)?
+    if kind != 0 {
+        let most = if kind == 1 { size } else { std.num.min(f.window, MOST_BLOCK) + BLOCK_SPARE }
+        if z.buffers[turn].room <= most { z.buffers[turn] = BlockBuffer { room: most + 1 } }
+    }
+    let sum: u32 = 0
+    if last && f.summed { sum = std.bytes.load_u32_le(input, z.take(input, 4)?) }
+    let before = z.out.len()
+    match kind {
+        0 => z.out.push_bytes(input[from..from + size]),
+        1 => {
+            z.out.resize_u8(before + size, input[from])
+            z.buffers[turn].text = Vec.filled(size, input[from])
+        },
+        _ => {
+            let (literals, used) = f.literals(input[from..from + size])?
+            let sequences = f.sequences(input[from + used..from + size], literals.len())?
+            let fault = f.put_together(mut z.out, literals, sequences)
+            if !fault.is_empty() {
+                // The original then hands out as much as the block before in this buffer had, with
+                // what there was of this one on top.
+                let old = std.mem.take(mut z.buffers[turn].text)
+                let there = z.out.len() - before
+                if there < old.len() { z.out.push_bytes(old[there..old.len()]) } else { z.out.truncate(before + old.len()) }
+                fail Broken { reason: fault }
+            }
+            z.buffers[turn].text = z.out[before..z.out.len()].to_vec()
+        },
+    }
+    let text: [u8] = z.out[f.start..z.out.len()]
+    if text.len() > f.size { fail zstd_error("frame size exceeded") }
+    if last && f.size != std.u64.MAX && text.len() != f.size { fail zstd_error("frame size does not match size on stream") }
+    if last && f.summed && (std.hash.xxh64(text, 0) & 0xffff_ffff).to_u32() != sum { fail zstd_error("CRC check failed") }
+    last
+}
+
+// Literals, which are packed with Huffman codes.
+
+/// The literals of a block, and how many bytes they took.
+priv fn ZstdFrame.literals(mut f: ZstdFrame, b: [u8]) -> (Vec<u8>, u64) fails { Broken } {
+    let kind = b[0] & 3
+    let format = b[0] >> 2 & 3
+    let at: u64 = 0
+    let size: u64 = 0
+    let packed: u64 = 0
+    if kind < 2 {
+        at = if format == 1 { 2 } else if format == 3 { 3 } else { 1 }
+        if b.len() < at { fail zstd_error(TOO_SMALL) }
+        size = if at == 1 { (b[0] >> 3).to_u64() } else { (b[0] >> 4).to_u64() }
+        for i in 1..at { size += b[i].to_u64() << (8 * i - 4) }
+    } else {
+        at = if format < 2 { 3 } else { format.to_u64() + 2 }
+        if b.len() < at { fail zstd_error(TOO_SMALL) }
+        let n = (b[0] >> 4).to_u64()
+        for i in 1..at { n += b[i].to_u64() << (8 * i - 4) }
+        let bits = [10u64, 10, 14, 18][format.to_u64()]
+        size = n & (1 << bits) - 1
+        packed = n >> bits
+    }
+    if size > f.window || size > MOST_BLOCK { fail zstd_error("window size exceeded") }
+    if kind == 0 {
+        if b.len() - at < size { fail zstd_error(TOO_SMALL) }
+        return (b[at..at + size].to_vec(), at + size)
+    }
+    if kind == 1 {
+        if b.len() - at < 1 { fail zstd_error(TOO_SMALL) }
+        return (Vec.filled(size, b[at]), at + 1)
+    }
+    if b.len() - at < packed { fail zstd_error(TOO_SMALL) }
+    let codes: [u8] = b[at..at + packed]
+    if kind == 3 {
+        if f.huff.is_empty() { fail zstd_error("literal block was treeless, but no history was defined") }
+    } else {
+        let used = f.read_huff(codes)?
+        codes = codes[used..codes.len()]
+    }
+    let out = if format == 0 { f.unhuff(codes, size)? } else { f.unhuff_four(codes, size)? }
+    if out.len() != size { fail Broken { reason: "literal output size mismatch want $size, got ${out.len()}" } }
+    (out, at + packed)
+}
+
+priv fn high_bit(v: u32) -> u64 { 31 - v.leading_zeros().to_u64() }
+
+/// Read the table of codes. Returns how many bytes it took.
+priv fn ZstdFrame.read_huff(mut f: ZstdFrame, b: [u8]) -> u64 fails { Broken } {
+    if b.len() <= 1 { fail zstd_error("input too small for table") }
+    let head = b[0].to_u64()
+    let weights: Vec<u8> = []
+    let used: u64 = 0
+    if head >= 128 {
+        let n = head - 127
+        used = 1 + (n + 1) / 2
+        if used > b.len() { fail zstd_error("input too small for table") }
+        for i in 0..n { weights.push(if i % 2 == 0 { b[1 + i / 2] >> 4 } else { b[1 + i / 2] & 15 }) }
+    } else {
+        used = 1 + head
+        if used > b.len() { fail Broken { reason: "input too small for table, want $head bytes, have ${b.len() - 1}" } }
+        weights = try { unfse(b[1..used])? } catch { Broken { reason } => fail Broken { reason: "fse decompress returned: $reason" } }
+        if weights.len() > 255 { fail zstd_error("corrupt input: output table too large") }
+    }
+    let ranks: [u32; 16] = [0; 16]
+    let total: u32 = 0
+    for w in weights {
+        if w.to_u64() > HUFF_LOG { fail zstd_error("corrupt input: weight too large") }
+        ranks[w.to_u64()] += 1
+        total += 1u32 << w.to_u32() >> 1
+    }
+    if total == 0 { fail zstd_error("corrupt input: weights zero") }
+    let log = high_bit(total) + 1
+    if log > HUFF_LOG { fail zstd_error("corrupt input: tableLog too big") }
+    // The last weight isn't told, as the sum has to be a power of two.
+    let rest = (1u32 << log.to_u32()) - total
+    if 1u32 << high_bit(rest).to_u32() != rest { fail zstd_error("corrupt input: last value not power of two") }
+    let own = high_bit(rest) + 1
+    weights.push(own.to_u8())
+    ranks[own] += 1
+    if ranks[1] < 2 || ranks[1] & 1 != 0 { fail zstd_error("corrupt input: min elt size, even check failed ") }
+    let next: u32 = 0
+    for n in 1..log + 1 {
+        let here = next
+        next += ranks[n] << (n - 1).to_u32()
+        ranks[n] = here
+    }
+    f.huff = Vec.filled(1 << HUFF_LOG, 0u16)
+    f.huff_log = log
+    for i in 0..weights.len() {
+        let w = weights[i].to_u64()
+        if w == 0 { continue }
+        let len: u32 = 1u32 << (w - 1).to_u32()
+        for k in ranks[w]..ranks[w] + len { f.huff[k.to_u64()] = (log + 1 - w).to_u16() | i.to_u16() << 8 }
+        ranks[w] += len
+    }
+    used
+}
+
+/// Reads bits from the end to the start. `used` counts how many of `value` are gone, and goes past
+/// 64 when there are no more.
+@derive(Copy)
+priv struct HuffBits {
+    from: u64
+    end: u64
+    value: u64
+    used: u8
+}
+
+priv fn start_huff(b: [u8], from: u64, to: u64) -> HuffBits fails { Broken } {
+    if to == from { fail zstd_error("corrupt stream: too short") }
+    let v = b[to - 1]
+    if v == 0 { fail zstd_error("corrupt stream, did not find end of stream") }
+    let r = HuffBits { from, end: to, value: 0, used: 64 }
+    r.fill(b)
+    r.fill(b)
+    r.drop((8 - high_bit(v.to_u32())).to_u16())
+    r
+}
+
+@overflow(wrap)
+priv fn HuffBits.drop(mut r: HuffBits, entry: u16) {
+    r.used += (entry & 255).to_u8()
+    r.value = r.value << (entry & 63).to_u64()
+}
+
+/// See to it that there are 32 bits, if there are that many.
+priv fn HuffBits.fill(mut r: HuffBits, b: [u8]) {
+    if r.used < 32 { return }
+    if r.end - r.from >= 4 {
+        r.end -= 4
+        r.used -= 32
+        r.value |= std.bytes.load_u32_le(b, r.end).to_u64() << (r.used & 63).to_u64()
+        return
+    }
+    while r.end > r.from {
+        r.end -= 1
+        r.used -= 8
+        r.value |= b[r.end].to_u64() << (r.used & 63).to_u64()
+    }
+}
+
+@overflow(wrap)
+priv fn HuffBits.left(r: HuffBits) -> u64 { (r.end - r.from) * 8 + (64u8 - r.used).to_u64() }
+
+priv fn HuffBits.close(r: HuffBits) fails { Broken } {
+    // Too many used bits come out as many that are left.
+    if r.left() > 0 { fail Broken { reason: "corrupt input: ${r.left()} bits remain on stream" } }
+}
+
+priv fn ZstdFrame.letter(f: ZstdFrame, mut r: HuffBits) -> u8 {
+    let entry = f.huff[r.value >> (64 - f.huff_log)]
+    r.drop(entry)
+    (entry >> 8).to_u8()
+}
+
+@overflow(wrap)
+priv fn ZstdFrame.unhuff(f: ZstdFrame, b: [u8], most: u64) -> Vec<u8> fails { Broken } {
+    let out: Vec<u8> = []
+    let r = start_huff(b, 0, b.len())?
+    let least: u64 = if f.huff_log <= 8 { 4 } else { 8 }
+    while r.end >= least {
+        for i in 0..4 {
+            if i == 0 || (i == 2 && least == 8) { r.fill(b) }
+            out.push(f.letter(mut r))
+        }
+        if out.len() > most + 256 { break }
+    }
+    if out.len() > most { fail zstd_error("maximum output size exceeded") }
+    // The original counts in a byte, with a sign for short codes only.
+    let left = (r.left() & 255).to_u8()
+    while left > 0 && !(least == 4 && left >= 128) {
+        r.fill(b)
+        if out.len() >= most { fail zstd_error("maximum output size exceeded") }
+        let before = r.used
+        out.push(f.letter(mut r))
+        left -= r.used - before
+    }
+    r.close()?
+    out
+}
+
+@overflow(wrap)
+priv fn ZstdFrame.unhuff_four(f: ZstdFrame, b: [u8], size: u64) -> Vec<u8> fails { Broken } {
+    if b.len() < 10 { fail zstd_error("input too small") }
+    let r: Vec<HuffBits> = []
+    let at: u64 = 6
+    for i in 0u64..3 {
+        let len = std.bytes.load_u16_le(b, 2 * i).to_u64()
+        if at + len >= b.len() { fail zstd_error("truncated input (or invalid offset)") }
+        r.push(start_huff(b, at, at + len)?)
+        at += len
+    }
+    r.push(start_huff(b, at, b.len())?)
+    let out: Vec<u8> = Vec.filled(size, 0u8)
+    let part = (size + 3) / 4
+    let short = f.huff_log <= 8
+    let each: u64 = if short { 4 } else { 2 }
+    // The four streams are read side by side, and written 256 letters at a time.
+    let done: u64 = 0
+    let ahead: u64 = 0
+    let kept: Vec<Vec<u8>> = [[] for _ in 0..4]
+    while true {
+        let enough = true
+        for s in r { if s.end - s.from < 4 { enough = false } }
+        if enough {
+            for i in 0u64..4 {
+                let s = r[i]
+                s.fill(b)
+                for _ in 0..each { kept[i].push(f.letter(mut s)) }
+                r[i] = s
+            }
+            ahead += each
+            if ahead < 256 { continue }
+            if ahead > part { fail zstd_error("corruption detected: stream overrun 1") }
+            if size < done + ahead + 3 * part { fail zstd_error("corruption detected: stream overrun 2") }
+        } else if size < done + ahead + 3 * part && ahead > 0 { fail zstd_error("corruption detected: stream overrun 3") }
+        for i in 0u64..4 {
+            for k in 0..kept[i].len() { if done + i * part + k < size { out[done + i * part + k] = kept[i][k] } }
+            kept[i].clear()
+        }
+        done += ahead
+        ahead = 0
+        if !enough { break }
+    }
+    let total = 4 * done
+    for i in 0u64..4 {
+        let s = r[i]
+        let to = done + part * i
+        let stop = std.num.min(part * (i + 1), size)
+        // This one can go below zero, after which it never ends by itself.
+        let left = s.left()
+        while left > 0 {
+            if short && s.end == s.from && s.used >= 64 { fail zstd_error(EARLY_END) }
+            if !short || s.used >= 56 { s.fill(b) }
+            if to >= stop { fail zstd_error("corruption detected: stream overrun 4") }
+            let before = s.used
+            out[to] = f.letter(mut s)
+            left -= (s.used - before).to_u64()
+            to += 1
+        }
+        if to != stop { fail Broken { reason: "corruption detected: short output block $i, end ${to - done} != ${stop - done}" } }
+        total += to - done - part * i
+        s.close()?
+    }
+    if total != size { fail zstd_error("corruption detected: short output block") }
+    out
+}
+
+// Tables of finite state entropy.
+
+/// How often each letter comes, with -1 for the rarest.
+priv struct Counts {
+    list: Vec<i32>
+    log: u64
+    /// Where what follows starts.
+    end: u64
+}
+
+priv fn load_shifted(b: [u8], at: u64, by: u64) -> u32 { if by > 31 { 0 } else { std.bytes.load_u32_le(b, at) >> by.to_u32() } }
+
+/// Read the counts of a table. There are at most `most_log` bits, and `stop` tells after which
+/// letter to stop, if the table comes from a sequence.
+@overflow(wrap)
+priv fn read_counts(b: [u8], from: u64, most_log: u64, stop: Option<u64>) -> Counts fails { Broken } {
+    let at = from
+    let end = b.len()
+    if end - at < 4 || at > end { fail zstd_error("input too small") }
+    let bits = std.bytes.load_u32_le(b, at)
+    let width = (bits & 15).to_u64() + 5
+    if width > most_log { fail zstd_error("tableLog too large") }
+    bits = bits >> 4
+    let used: u64 = 4
+    let log = width
+    let left: i32 = (1i32 << width.to_i32()) + 1
+    let limit: i32 = 1i32 << width.to_i32()
+    let total: i32 = 0
+    let list: Vec<i32> = []
+    let empty = false
+    width += 1
+    while left > 1 {
+        if stop is .Some(n) && list.len() > n { break }
+        if empty {
+            let to = list.len()
+            while bits & 0xffff == 0xffff {
+                to += 24
+                if end - at > 5 {
+                    at += 2
+                    bits = load_shifted(b, at, used)
+                } else {
+                    bits = bits >> 16
+                    used += 16
+                }
+            }
+            while bits & 3 == 3 {
+                to += 3
+                bits = bits >> 2
+                used += 2
+            }
+            to += (bits & 3).to_u64()
+            used += 2
+            if to > 255 { fail zstd_error("maxSymbolValue too small") }
+            while list.len() < to { list.push(0) }
+            if end - at >= 7 || end - at >= 4 + used / 8 {
+                at += used / 8
+                used = used % 8
+                bits = load_shifted(b, at, used)
+            } else { bits = bits >> 2 }
+        }
+        let most = 2 * limit - 1 - left
+        let low = (bits & (limit - 1).to_u32()).to_i32()
+        let count = low
+        if low < most { used += width - 1 } else {
+            count = (bits & (2 * limit - 1).to_u32()).to_i32()
+            if count >= limit { count -= most }
+            used += width
+        }
+        count -= 1
+        if count < 0 {
+            left += count
+            total -= count
+        } else {
+            left -= count
+            total += count
+        }
+        list.push(count)
+        empty = count == 0
+        while left < limit {
+            width -= 1
+            limit = limit >> 1
+        }
+        if end - at >= 7 || end - at >= 4 + used / 8 {
+            at += used / 8
+            used = used % 8
+        } else {
+            used -= 8 * (end - 4 - at)
+            at = end - 4
+        }
+        bits = std.bytes.load_u32_le(b, at) >> (used & 31).to_u32()
+    }
+    if list.len() <= 1 { fail Broken { reason: "symbolLen (${list.len()}) too small" } }
+    if list.len() > 256 { fail Broken { reason: "symbolLen (${list.len()}) too big" } }
+    if left != 1 { fail Broken { reason: "corruption detected (remaining $left != 1)" } }
+    if used > 32 { fail Broken { reason: "corruption detected (bitCount $used > 32)" } }
+    if total != 1i32 << log.to_i32() { fail Broken { reason: "corruption detected (total $total != ${1i32 << log.to_i32()})" } }
+    Counts { list, log, end: at + (used + 7) / 8 }
+}
+
+/// Lay the letters out over the states. `extra` holds the letter.
+@overflow(wrap)
+priv fn Counts.cells(c: Counts, strict: bool) -> Vec<SeqCell> fails { Broken } {
+    let size: u64 = 1 << c.log
+    let out: Vec<SeqCell> = Vec.filled(size, SeqCell { bits: 0, extra: 0, next: 0, base: 0 })
+    let next: Vec<u32> = []
+    let high = size
+    for i in 0..c.list.len() {
+        if c.list[i] == -1 {
+            high -= 1
+            out[high].extra = i.to_u8()
+            next.push(1)
+        } else { next.push(c.list[i].to_u32()) }
+    }
+    let step = size / 2 + size / 8 + 3
+    let at: u64 = 0
+    for i in 0..c.list.len() {
+        for _ in 0i32..c.list[i] {
+            out[at].extra = i.to_u8()
+            at = (at + step) & (size - 1)
+            while at >= high && high > 0 { at = (at + step) & (size - 1) }
+        }
+    }
+    if at != 0 { fail zstd_error("corrupted input (position != 0)") }
+    for i in 0..size {
+        let letter = out[i].extra.to_u64()
+        let state = next[letter]
+        next[letter] = state + 1
+        let bits = c.log - high_bit(state)
+        let to = ((state << bits.to_u32()).to_u64() - size) & 0xffff
+        if to > size || (strict && to == size) { fail Broken { reason: "newState ($to) outside table size ($size)" } }
+        if to == i && bits == 0 { fail Broken { reason: "newState ($to) == oldState ($i) and no bits" } }
+        out[i].bits = bits.to_u8()
+        out[i].next = to.to_u16()
+    }
+    out
+}
+
+/// Reads bits from the end to the start for finite state entropy.
+@derive(Copy)
+priv struct StateBits {
+    end: u64
+    value: u64
+    used: u8
+}
+
+priv fn start_states(b: [u8]) -> StateBits fails { Broken } {
+    if b.is_empty() { fail zstd_error("corrupt stream: too short") }
+    let v = b[b.len() - 1]
+    if v == 0 { fail zstd_error("corrupt stream, did not find end of stream") }
+    let r = StateBits { end: b.len(), value: 0, used: 64 }
+    r.fill(b)
+    r.fill(b)
+    r.used += (8 - high_bit(v.to_u32())).to_u8()
+    r
+}
+
+priv fn StateBits.fill(mut r: StateBits, b: [u8]) {
+    if r.used < 32 { return }
+    if r.end >= 4 {
+        r.end -= 4
+        r.value = r.value << 32 | std.bytes.load_u32_le(b, r.end).to_u64()
+        r.used -= 32
+        return
+    }
+    r.used -= (8 * r.end).to_u8()
+    while r.end > 0 {
+        r.end -= 1
+        r.value = r.value << 8 | b[r.end].to_u64()
+    }
+}
+
+@overflow(wrap)
+priv fn StateBits.get(mut r: StateBits, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    let v = r.value << (r.used & 63).to_u64() >> (64 - n)
+    r.used += n.to_u8()
+    v
+}
+
+/// Unpack the weights of a Huffman table.
+priv fn unfse(b: [u8]) -> Vec<u8> fails { Broken } {
+    let counts = read_counts(b, 0, 15, .None)?
+    let cells = counts.cells(true)?
+    let codes: [u8] = b[std.num.min(counts.end, b.len())..b.len()]
+    let r = start_states(codes)?
+    let out: Vec<u8> = []
+    let one = r.get_some(counts.log)
+    let two = r.get_some(counts.log)
+    while r.end >= 8 {
+        for _ in 0..2 {
+            r.fill(codes)
+            out.push(cells[one].extra)
+            one = cells[one].next.to_u64() + r.get_some(cells[one].bits.to_u64())
+            out.push(cells[two].extra)
+            two = cells[two].next.to_u64() + r.get_some(cells[two].bits.to_u64())
+        }
+        if out.len() % 256 == 0 { fail too_long(out.len()) }
+    }
+    while true {
+        if r.is_done() && cells[one].bits > 0 {
+            out.push(cells[one].extra)
+            out.push(cells[two].extra)
+            break
+        }
+        r.fill(codes)
+        out.push(cells[one].extra)
+        one = cells[one].next.to_u64() + r.get_some(cells[one].bits.to_u64())
+        if r.is_done() && cells[two].bits > 0 {
+            out.push(cells[two].extra)
+            out.push(cells[one].extra)
+            break
+        }
+        out.push(cells[two].extra)
+        two = cells[two].next.to_u64() + r.get_some(cells[two].bits.to_u64())
+        if out.len() >= 255 { fail too_long(out.len()) }
+    }
+    if r.used > 64 { fail zstd_error(EARLY_END) }
+    out
+}
+
+priv fn too_long(n: u64) -> Broken { Broken { reason: "output size ($n) > DecompressLimit (255)" } }
+
+priv fn StateBits.is_done(r: StateBits) -> bool { r.end == 0 && r.used >= 64 }
+
+priv fn StateBits.get_some(mut r: StateBits, n: u64) -> u64 { if r.used >= 64 { 0 } else { r.get(n) } }
+
+// Sequences: how many literals to copy, and what to repeat after them.
+
+priv const LITERAL_BITS: [u8; 20] = [1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+priv const MATCH_BITS: [u8; 21] = [1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+priv const LITERAL_COUNTS: [i32; 36] = [4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1]
+priv const OFFSET_COUNTS: [i32; 29] = [1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1]
+priv const MATCH_COUNTS: [i32; 53] = [
+    1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1,
+]
+
+/// What each code stands for: a number, and how many bits to add to it.
+priv fn code_values(table: u64) -> Vec<(u32, u8)> {
+    let out: Vec<(u32, u8)> = []
+    if table == 1 {
+        out.push((0, 0))
+        out.push((1, 1))
+        for n in 2u8..31 { out.push(((1u32 << n.to_u32()) - 3, n)) }
+        return out
+    }
+    let plain: u32 = if table == 0 { 16 } else { 32 }
+    let first: u32 = if table == 0 { 0 } else { 3 }
+    for i in 0..plain { out.push((first + i, 0)) }
+    let base = first + plain
+    for n in if table == 0 { LITERAL_BITS.to_vec() } else { MATCH_BITS.to_vec() } {
+        out.push((base, n))
+        base += 1u32 << n.to_u32()
+    }
+    out
+}
+
+priv fn seq_table(counts: Counts, table: u64) -> SeqTable fails { Broken } {
+    let values = code_values(table)
+    let out = SeqTable { cells: counts.cells(false)?, log: counts.log }
+    for i in 0..out.cells.len() {
+        let code = out.cells[i].extra.to_u64()
+        if code >= values.len() { fail Broken { reason: "invalid decoding table entry $i, symbol $code >= max (${values.len()})" } }
+        out.cells[i].base = values[code].0
+        out.cells[i].extra = values[code].1
+        out.most = std.num.max(out.most, values[code].1.to_u64())
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Sequence {
+    literals: u64
+    len: u64
+    offset: u64
+}
+
+priv fn ZstdFrame.sequences(mut f: ZstdFrame, b: [u8], literals: u64) -> Vec<Sequence> fails { Broken } {
+    if b.is_empty() { fail zstd_error(TOO_SMALL) }
+    let count = b[0].to_u64()
+    let at: u64 = 1
+    if count >= 128 {
+        at = if count == 255 { 3 } else { 2 }
+        if b.len() < at { fail zstd_error(TOO_SMALL) }
+        count = if count == 255 { 0x7f00 + std.bytes.load_u16_le(b, 1).to_u64() } else { (count - 128) << 8 | b[1].to_u64() }
+    }
+    if count == 0 {
+        if at < b.len() { fail zstd_error("unexpected block size") }
+        return []
+    }
+    if at == b.len() { fail zstd_error(TOO_SMALL) }
+    let modes = b[at]
+    at += 1
+    if modes & 3 != 0 { fail zstd_error("corrupt block: reserved bits not zero") }
+    for i in 0u64..3 {
+        match modes >> (6 - 2 * i).to_u8() & 3 {
+            0 => {
+                let counts = match i {
+                    0 => Counts { list: LITERAL_COUNTS.to_vec(), log: 6, end: 0 },
+                    1 => Counts { list: OFFSET_COUNTS.to_vec(), log: 5, end: 0 },
+                    _ => Counts { list: MATCH_COUNTS.to_vec(), log: 6, end: 0 },
+                }
+                f.tables[i] = seq_table(counts, i)?
+            },
+            1 => {
+                if at >= b.len() { fail zstd_error(TOO_SMALL) }
+                let values = code_values(i)
+                let code = b[at].to_u64()
+                at += 1
+                if code >= values.len() { fail Broken { reason: "rle symbol $code >= max ${values.len()}" } }
+                let (base, extra) = values[code]
+                f.tables[i] = SeqTable { cells: [SeqCell { bits: 0, extra, next: 0, base }], log: 0, most: extra.to_u64() }
+            },
+            2 => {
+                let counts = read_counts(b, at, 9, .Some([35u64, 30, 52][i]))?
+                at = counts.end
+                f.tables[i] = seq_table(counts, i)?
+            },
+            _ => {},
+        }
+        if at > b.len() { fail zstd_error(EARLY_END) }
+    }
+    f.read_sequences(b[at..b.len()], count, literals)?
+}
+
+@overflow(wrap)
+priv fn ZstdFrame.read_sequences(mut f: ZstdFrame, b: [u8], count: u64, literals: u64) -> Vec<Sequence> fails { Broken } {
+    let r = start_states(b)?
+    let states: [u64; 3] = [0; 3]
+    for i in 0u64..3 {
+        if f.tables[i].cells.is_empty() { fail Broken { reason: "${["litLengths", "offsets", "matchLengths"][i]}:sequence decoder not defined" } }
+        r.fill(b)
+        states[i] = r.get(f.tables[i].log)
+    }
+    let twice = f.tables[0].most + f.tables[1].most + f.tables[2].most > 32
+    let most = std.num.min(f.window, MOST_BLOCK)
+    let out: Vec<Sequence> = []
+    let size: u64 = 0
+    let left = literals
+    for i in 0..count {
+        if r.end <= 11 && r.used > 64 { fail zstd_error(EARLY_END) }
+        let (l, o, m) = (f.tables[0].cells[states[0]], f.tables[1].cells[states[1]], f.tables[2].cells[states[2]])
+        r.fill(b)
+        let offset = o.base.to_u64() + r.get(o.extra.to_u64())
+        if twice { r.fill(b) }
+        let len = m.base.to_u64() + r.get(m.extra.to_u64())
+        let own = l.base.to_u64() + r.get(l.extra.to_u64())
+        offset = f.real_offset(offset, own, o.extra > 1)
+        r.fill(b)
+        if offset == 0 && len > 0 { fail Broken { reason: "zero matchoff and matchlen ($len) > 0" } }
+        if len > MOST_MATCH { fail Broken { reason: "match len ($len) bigger than max allowed length" } }
+        size += own + len
+        if size > most { fail Broken { reason: "output bigger than max block size ($most)" } }
+        if own > left { fail Broken { reason: "unexpected literal count, want $own bytes, but only $left is available" } }
+        left -= own
+        out.push(Sequence { literals: own, len, offset })
+        if i == count - 1 { break }
+        // The bits for all three are taken at once.
+        let bits = r.get(l.bits.to_u64() + m.bits.to_u64() + o.bits.to_u64())
+        states[0] = l.next.to_u64() + (bits >> (o.bits + m.bits).to_u64())
+        states[2] = m.next.to_u64() + (bits >> o.bits.to_u64() & (1 << m.bits.to_u64()) - 1)
+        states[1] = o.next.to_u64() + (bits & (1 << o.bits.to_u64()) - 1)
+    }
+    if size + left > most { fail Broken { reason: "output bigger than max block size ($most)" } }
+    if r.used < 64 { fail Broken { reason: "${64 - r.used} extra bits on block, should be 0" } }
+    if r.used > 64 { fail zstd_error(EARLY_END) }
+    out
+}
+
+/// The smallest offsets stand for the last ones that were used.
+priv fn ZstdFrame.real_offset(mut f: ZstdFrame, told: u64, literals: u64, fresh: bool) -> u64 {
+    let (a, b, c) = (f.offsets[0], f.offsets[1], f.offsets[2])
+    if fresh {
+        f.offsets = [told, a, b]
+        return told
+    }
+    let i = if literals == 0 { told + 1 } else { told }
+    if i == 0 { return a }
+    let offset = std.num.max(if i == 3 { a - 1 } else if i == 1 { b } else { c }, 1)
+    f.offsets = [offset, a, if i == 1 { c } else { b }]
+    offset
+}
+
+/// Write a block to `out`. Returns what went wrong, if something did.
+priv fn ZstdFrame.put_together(f: ZstdFrame, mut out: Vec<u8>, literals: Vec<u8>, sequences: Vec<Sequence>) -> str {
+    let at: u64 = 0
+    let before = std.num.min(f.window, out.len() - f.start)
+    let start = out.len()
+    for s in sequences {
+        out.push_bytes(literals[at..at + s.literals])
+        at += s.literals
+        let there = out.len() - start + before
+        if s.offset > there || s.offset > f.window { return "match offset (${s.offset}) bigger than current history ($there)" }
+        for _ in 0..s.len { out.push(out[out.len() - s.offset]) }
+    }
+    out.push_bytes(literals[at..literals.len()])
+    ""
+}

@@ -1,0 +1,716 @@
+/// Unpacks the text blocks of RAR 3, which are packed with PPMd. Everything is in the same place in
+/// memory as in the original, so that broken data gives the same.
+namespace gitleaks
+
+priv const UNIT: i32 = 12
+priv const INDEXES: u64 = 39
+priv const FREE: i32 = -1
+priv const MAX_FREQ: u8 = 124
+priv const PERIOD_BITS: u16 = 7
+priv const BIN_SCALE: u32 = 1 << 14
+priv const RANGE_BOTTOM: u32 = 1 << 15
+priv const RANGE_TOP: u32 = 1 << 24
+priv const ESCAPES: [u8; 16] = [25, 14, 9, 7, 5, 5, 4, 4, 4, 3, 3, 3, 2, 2, 2, 2]
+priv const FIRST_ESCAPES: [u16; 8] = [0x3cdd, 0x1f3f, 0x59bf, 0x48f3, 0x64a1, 0x5abc, 0x6632, 0x6051]
+/// How many units the blocks in each list of free ones have, and the list for a number of units.
+priv const UNITS: [i32; 39] = [0, 1, 2, 3, 4, 6, 8, 10, 12, 15, 18, 21, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84, 88, 92, 96, 100, 104, 108, 112, 116, 120, 124, 128]
+priv const LIST_FOR: [u8; 129] = list_for()
+priv const ESCAPE_LIST: [u8; 256] = escape_list()
+
+priv fn list_for() -> [u8; 129] {
+    let out: [u8; 129] = [0; 129]
+    let i: u64 = 0
+    for n in 0u64..129 {
+        if n > UNITS[i].to_u64() { i += 1 }
+        out[n] = i.to_u8()
+    }
+    out
+}
+
+priv fn escape_list() -> [u8; 256] {
+    let out: [u8; 256] = [0; 256]
+    let (n, left): (u8, u8) = (0, 0)
+    for i in 0u64..256 {
+        out[i] = n
+        if left <= 3 {
+            n += 1
+            left = n
+        } else { left -= 1 }
+    }
+    out
+}
+
+/// Two of these are a unit. A unit is a context, a part of the list of one, or some bytes.
+/// `next` is the place of a context, or minus the place of a byte.
+@derive(Copy)
+priv struct PpmState {
+    sym: u8 = 0
+    freq: u8 = 0
+    next: i32 = 0
+}
+
+@derive(Copy)
+priv struct PpmEscape {
+    sum: u16 = 0
+    shift: u8 = 0
+    count: u8 = 0
+}
+
+struct RarPpm {
+    max_order: i64 = 2
+    fall: i64 = 0
+    first_run: i64 = 0
+    run: i64 = 0
+    success: u8 = 0
+    escapes: u8 = 0
+    last: u8 = 0
+    first_escape: u8 = 0
+    context: i32 = 0
+    /// The range decoder.
+    code: u32 = 0
+    low: u32 = 0
+    range: u32 = 0
+    /// The memory. What follows it may be left from a larger one.
+    states: Vec<PpmState> = []
+    count: i32 = 0
+    glue: i64 = 0
+    low_bytes: i32 = 0
+    low_from: i32 = 0
+    low_to: i32 = 0
+    high_from: i32 = 0
+    high_to: i32 = 0
+    free: [i32; 39] = [0; 39]
+    masks: [u8; 256] = [0; 256]
+    bins: Vec<u16> = []
+    see: Vec<PpmEscape> = []
+}
+
+priv fn bad_ppm() -> RarStop { rar_error("corrupt ppm data") }
+
+fn RarPpm.new() -> RarPpm {
+    let m = RarPpm {}
+    m.make_room(1)
+    m
+}
+
+priv fn RarPpm.make_room(mut m: RarPpm, megabytes: i32) {
+    let bytes = if megabytes < 2048 { megabytes << 20 } else { 0 }
+    let high = bytes / 8 / UNIT * 7
+    m.low_bytes = bytes - high * UNIT
+    let count = (1 + m.low_bytes / UNIT + 1 + high) * 2
+    if m.states.len().to_i32() <= count { m.states = Vec.filled(count.to_u64(), PpmState {}) }
+    m.count = count
+}
+
+/// Start with the data of a block.
+fn RarPpm.start(mut m: RarPpm, mut r: RarBits, b: [u8], reset: bool, order: i64, megabytes: i32) fails { RarStop } {
+    m.low = 0
+    m.range = 0xffff_ffff
+    for _ in 0..4 { m.code = m.code << 8 | r.byte(b)?.to_u32() }
+    if !reset { return }
+    m.make_room(megabytes)
+    if order == 1 { fail bad_ppm() }
+    m.max_order = order
+    m.last = 0
+    m.context = 0
+}
+
+priv fn RarPpm.count_of(mut m: RarPpm, scale: u32) -> u32 fails { RarStop } {
+    m.range /= scale
+    if m.range == 0 { fail bad_ppm() }
+    m.offset() / m.range
+}
+
+@overflow(wrap)
+priv fn RarPpm.offset(m: RarPpm) -> u32 { m.code - m.low }
+
+@overflow(wrap)
+priv fn RarPpm.decode(mut m: RarPpm, mut r: RarBits, b: [u8], from: u32, to: u32) fails { RarStop } {
+    m.low += m.range * from
+    m.range *= to - from
+    while true {
+        if m.low ^ (m.low + m.range) >= RANGE_TOP {
+            if m.range >= RANGE_BOTTOM { return }
+            m.range = 0 - m.low & RANGE_BOTTOM - 1
+        }
+        m.code = m.code << 8 | r.byte(b)?.to_u32()
+        m.range <<= 8
+        m.low <<= 8
+    }
+}
+
+// The memory.
+
+priv fn RarPpm.clear_memory(mut m: RarPpm) {
+    m.low_from = UNIT + UNIT - m.low_bytes % UNIT
+    m.low_to = UNIT + (m.low_bytes / UNIT + 1) * UNIT
+    m.high_from = m.low_to / UNIT * 2
+    m.high_to = m.count
+    m.glue = 0
+    m.free = [0; 39]
+}
+
+priv fn RarPpm.push(mut m: RarPpm, c: u8) -> i32 {
+    let s = m.states[(m.low_from / 6).to_u64()]
+    match m.low_from % 6 {
+        0 => { s.sym = c },
+        1 => { s.freq = c },
+        i => {
+            let shift = (i - 2).to_u32() * 8
+            s.next = s.next & ~(0xffi32 << shift.to_i32()) | c.to_i32() << shift.to_i32()
+        },
+    }
+    m.states[(m.low_from / 6).to_u64()] = s
+    m.low_from += 1
+    if m.low_from >= m.low_to { 0 } else { -m.low_from }
+}
+
+priv fn RarPpm.byte_at(m: RarPpm, at: i32) -> u8 {
+    let s = m.states[(-at / 6).to_u64()]
+    match -at % 6 {
+        0 => s.sym,
+        1 => s.freq,
+        i => (s.next >> ((i - 2) * 8) & 255).to_u8(),
+    }
+}
+
+priv fn RarPpm.take_free(mut m: RarPpm, i: u64) -> i32 {
+    let n = m.free[i]
+    if n != 0 {
+        m.free[i] = m.states[n.to_u64()].next
+        m.states[n.to_u64()] = PpmState {}
+    }
+    n
+}
+
+priv fn RarPpm.give_free(mut m: RarPpm, n: i32, i: u64) {
+    m.states[n.to_u64()].next = m.free[i]
+    m.free[i] = n
+}
+
+priv fn RarPpm.give_units(mut m: RarPpm, at: i32, units: i32) {
+    let i = LIST_FOR[units.to_u64()].to_u64()
+    if units != UNITS[i] {
+        i -= 1
+        m.give_free(at, i)
+        m.give_free(at + 2 * UNITS[i], LIST_FOR[(units - UNITS[i]).to_u64()].to_u64())
+        return
+    }
+    m.give_free(at, i)
+}
+
+priv fn PpmState.both(s: PpmState) -> i32 { s.sym.to_i32() | s.freq.to_i32() << 8 }
+
+priv fn RarPpm.set_both(mut m: RarPpm, i: i32, v: i32) {
+    m.states[i.to_u64()].sym = (v & 255).to_u8()
+    m.states[i.to_u64()].freq = (v >> 8 & 255).to_u8()
+}
+
+/// Join free blocks that are next to each other.
+priv fn RarPpm.join(mut m: RarPpm) {
+    let first: i32 = 0
+    for i in 0..INDEXES {
+        let n = m.free[i]
+        while n != 0 {
+            m.states[n.to_u64() + 1].next = first
+            first = n
+            n = m.states[n.to_u64()].next
+            m.states[first.to_u64()].next = FREE
+            m.set_both(first, UNITS[i])
+        }
+        m.free[i] = 0
+    }
+    let i = first
+    while i != 0 {
+        if m.states[i.to_u64()].next == FREE {
+            let u = m.states[i.to_u64()].both()
+            while i + 2 * u < m.count && m.states[(i + 2 * u).to_u64()].next == FREE {
+                let other = i + 2 * u
+                u += m.states[other.to_u64()].both()
+                if u > 0xffff { break }
+                m.states[other.to_u64()].next = 0
+                m.set_both(i, u)
+            }
+        }
+        i = m.states[i.to_u64() + 1].next
+    }
+    let n = first
+    while n != 0 {
+        let after = m.states[n.to_u64() + 1].next
+        if m.states[n.to_u64()].next == FREE {
+            m.states[n.to_u64()].next = 0
+            let u = m.states[n.to_u64()].both()
+            let at = n
+            while u > 128 {
+                m.give_free(at, INDEXES - 1)
+                u -= 128
+                at += 256
+            }
+            // The original looks for the next one only now, after this may have been written to.
+            m.give_units(at, u)
+            after = m.states[n.to_u64() + 1].next
+        }
+        n = after
+    }
+}
+
+priv fn RarPpm.take_rare(mut m: RarPpm, i: u64) -> i32 {
+    if m.glue == 0 {
+        m.glue = 255
+        m.join()
+        let n = m.take_free(i)
+        if n > 0 { return n }
+    }
+    for k in i + 1..INDEXES {
+        let n = m.take_free(k)
+        if n > 0 {
+            m.give_units(n + 2 * UNITS[i], UNITS[k] - UNITS[i])
+            return n
+        }
+    }
+    m.glue -= 1
+    let n = m.low_to - UNITS[i] * UNIT
+    if n <= m.low_from { return 0 }
+    m.low_to = n
+    n / UNIT * 2
+}
+
+priv fn RarPpm.take(mut m: RarPpm, i: u64) -> i32 {
+    let n = m.take_free(i)
+    if n > 0 { return n }
+    if m.high_from + 2 * UNITS[i] <= m.high_to {
+        m.high_from += 2 * UNITS[i]
+        return m.high_from - 2 * UNITS[i]
+    }
+    m.take_rare(i)
+}
+
+priv fn RarPpm.new_context(mut m: RarPpm, s: PpmState, suffix: i32) -> i32 {
+    let n: i32 = 0
+    if m.high_from < m.high_to {
+        m.high_to -= 2
+        n = m.high_to
+    } else {
+        n = m.take_free(1)
+        if n == 0 { n = m.take_rare(1) }
+        if n == 0 { return 0 }
+    }
+    m.states[n.to_u64()] = PpmState { next: suffix }
+    m.states[n.to_u64() + 1] = s
+    n
+}
+
+@inline(always)
+priv fn RarPpm.size(m: RarPpm, c: i32) -> u64 { m.states[c.to_u64()].sym.to_u64() + 1 }
+
+@inline(always)
+priv fn RarPpm.suffix(m: RarPpm, c: i32) -> i32 { std.num.max(m.states[c.to_u64()].next, 0) }
+
+priv fn RarPpm.sum(m: RarPpm, c: i32) -> u16 { m.states[c.to_u64() + 1].both().to_u16() }
+
+priv fn RarPpm.set_sum(mut m: RarPpm, c: i32, v: u16) { m.set_both(c + 1, v.to_i32()) }
+
+/// Where the list of a context starts.
+@inline(always)
+priv fn RarPpm.list(m: RarPpm, c: i32) -> u64 { if m.states[c.to_u64()].sym == 0 { c.to_u64() + 1 } else { m.states[c.to_u64() + 1].next.to_u64() } }
+
+priv fn RarPpm.move_list(mut m: RarPpm, to: u64, from: u64, len: u64) { for i in 0..len { m.states[to + i] = m.states[from + i] } }
+
+/// Returns where the list is then.
+priv fn RarPpm.shrink(mut m: RarPpm, c: i32, at: u64, from: u64, to: u64) -> u64 {
+    let i = LIST_FOR[from + 1 >> 1].to_u64()
+    let k = LIST_FOR[to + 1 >> 1].to_u64()
+    let out = at
+    if to == 1 {
+        let n = m.states[c.to_u64() + 1].next
+        m.states[c.to_u64() + 1] = m.states[at]
+        out = c.to_u64() + 1
+        m.give_free(n, i)
+    } else if i != k {
+        let n = m.take_free(k)
+        let old = m.states[c.to_u64() + 1].next
+        if n > 0 {
+            m.move_list(n.to_u64(), at, to)
+            out = n.to_u64()
+            m.give_free(old, i)
+            m.states[c.to_u64() + 1].next = n
+        } else { m.give_units(old + 2 * UNITS[k], UNITS[i] - UNITS[k]) }
+    }
+    m.states[c.to_u64()].sym = (to - 1).to_u8()
+    out
+}
+
+/// Make room for one more. Returns where the list is then, 0 when there is no room.
+priv fn RarPpm.expand(mut m: RarPpm, c: i32) -> u64 {
+    let at = m.list(c)
+    let len = m.size(c)
+    if len == 1 {
+        let s = m.states[at]
+        let n = m.take(1)
+        if n == 0 { return 0 }
+        m.states[c.to_u64() + 1].next = n
+        at = n.to_u64()
+        m.states[at] = s
+    } else if len % 2 == 0 {
+        let i = LIST_FOR[len / 2].to_u64()
+        let k = LIST_FOR[len / 2 + 1].to_u64()
+        if i != k {
+            let n = m.take(k)
+            if n == 0 { return 0 }
+            m.move_list(n.to_u64(), at, len)
+            m.give_free(m.states[c.to_u64() + 1].next, i)
+            m.states[c.to_u64() + 1].next = n
+            at = n.to_u64()
+        }
+    }
+    m.states[c.to_u64()].sym = (len & 255).to_u8()
+    at
+}
+
+/// Where a letter is in the list of a context, or the last one there.
+priv fn RarPpm.find(m: RarPpm, c: i32, sym: u8) -> u64 {
+    let at = m.list(c)
+    let last = at + m.size(c) - 1
+    while at < last && m.states[at].sym != sym { at += 1 }
+    at
+}
+
+// The model.
+
+priv fn RarPpm.restart(mut m: RarPpm) {
+    m.masks = [0; 256]
+    m.escapes = 1
+    m.first_run = if m.max_order < 12 { -m.max_order - 1 } else { -13 }
+    m.fall = m.max_order
+    m.run = m.first_run
+    m.success = 0
+    m.clear_memory()
+    let c = m.new_context(PpmState {}, 0)
+    m.states[c.to_u64()].sym = 255
+    let at = m.take(LIST_FOR[128].to_u64())
+    m.states[c.to_u64() + 1].next = at
+    m.context = c
+    m.set_sum(c, 257)
+    for i in 0u64..256 { m.states[at.to_u64() + i] = PpmState { sym: i.to_u8(), freq: 1 } }
+    m.bins = []
+    for i in 0u16..128 { for k in 0u64..64 { m.bins.push(BIN_SCALE.to_u16() - FIRST_ESCAPES[k % 8] / (i + 2)) } }
+    m.see = []
+    for i in 0u16..25 { for _ in 0..16 { m.see.push(PpmEscape { sum: 5 * i + 10 << 3, shift: 3, count: 4 }) } }
+}
+
+@overflow(wrap)
+priv fn RarPpm.rescale(mut m: RarPpm, c: i32, s: u64) -> u64 fails { RarStop } {
+    if m.states[s].freq <= MAX_FREQ { return s }
+    m.states[s].freq += 4
+    let at = m.list(c)
+    let len = m.size(c)
+    let escape = m.sum(c) + 4
+    let sum: u16 = 0
+    for i in at..at + len {
+        let f = m.states[i].freq
+        escape -= f.to_u16()
+        if m.fall != 0 { f += 1 }
+        f >>= 1
+        sum += f.to_u16()
+        m.states[i].freq = f
+        if i == at || f <= m.states[i - 1].freq { continue }
+        let to = i - 1
+        while to > at && f > m.states[to - 1].freq { to -= 1 }
+        let moved = m.states[i]
+        let k = i
+        while k > to {
+            m.states[k] = m.states[k - 1]
+            k -= 1
+        }
+        m.states[to] = moved
+    }
+    let left = len
+    while m.states[at + left - 1].freq == 0 {
+        left -= 1
+        escape += 1
+        if left == 0 { fail bad_ppm() }
+    }
+    if left != len { at = m.shrink(c, at, len, left) }
+    if left == 1 {
+        while true {
+            m.states[at].freq -= m.states[at].freq >> 1
+            escape >>= 1
+            if escape <= 1 { return at }
+        }
+    }
+    m.set_sum(c, sum + escape - (escape >> 1))
+    at
+}
+
+/// The next letter when only one is known. Returns where it is, 0 when it is another one.
+@overflow(wrap)
+priv fn RarPpm.one(mut m: RarPpm, mut r: RarBits, b: [u8], c: i32) -> u64 fails { RarStop } {
+    let at = c.to_u64() + 1
+    let s = m.states[at]
+    let others = m.size(m.suffix(c))
+    let kind: u64 = if others == 1 { 0 } else if others == 2 { 2 } else if others < 12 { 4 } else { 6 }
+    let i = m.success.to_u64() + kind + (if m.run < 0 || m.run >> 31 & 1 == 1 { 32 } else { 0 }) + (if m.last >= 64 { 8 } else { 0 }) + if s.sym >= 64 { 16 } else { 0 }
+    if s.freq == 0 || s.freq > 128 { fail bad_ppm() }
+    i += (s.freq - 1).to_u64() * 64
+    let bin = m.bins[i]
+    let mean = bin + 32 >> PERIOD_BITS
+    if m.count_of(BIN_SCALE)? < bin.to_u32() {
+        // What is learned from a letter doesn't matter once its data is missing.
+        m.decode(mut r, b, 0, bin.to_u32())?
+        if s.freq < 128 { m.states[at].freq += 1 }
+        m.bins[i] = bin + 128 - mean
+        m.success = 1
+        m.run += 1
+        return at
+    }
+    m.decode(mut r, b, bin.to_u32(), BIN_SCALE)?
+    m.bins[i] = bin - mean
+    m.first_escape = ESCAPES[(bin - mean >> 10).to_u64() & 15]
+    m.masks[s.sym.to_u64()] = m.escapes
+    m.success = 0
+    0
+}
+
+/// The same when there are more.
+@overflow(wrap)
+priv fn RarPpm.some(mut m: RarPpm, mut r: RarBits, b: [u8], c: i32) -> u64 fails { RarStop } {
+    let at = m.list(c)
+    let len = m.size(c)
+    let scale = m.sum(c).to_u32()
+    if scale == 0 { fail bad_ppm() }
+    let count = m.count_of(scale)?
+    m.success = 0
+    let n: u32 = 0
+    for i in at..at + len {
+        let f = m.states[i].freq
+        n += f.to_u32()
+        if n <= count { continue }
+        m.decode(mut r, b, n - f.to_u32(), n)?
+        m.states[i].freq = f + 4
+        m.set_sum(c, (scale + 4 & 0xffff).to_u16())
+        if i > at {
+            if f + 4 <= m.states[i - 1].freq { return i }
+            let s = m.states[i]
+            m.states[i] = m.states[i - 1]
+            m.states[i - 1] = s
+            return m.rescale(c, i - 1)?
+        }
+        if 2 * n > scale {
+            m.success = 1
+            m.run += 1
+        }
+        return m.rescale(c, i)?
+    }
+    for i in at..at + len { m.masks[m.states[i].sym.to_u64()] = m.escapes }
+    m.decode(mut r, b, n, scale)?
+    0
+}
+
+/// The same after `masked` letters were ruled out.
+@overflow(wrap)
+priv fn RarPpm.rest(mut m: RarPpm, mut r: RarBits, b: [u8], c: i32, masked: u64) -> u64 fails { RarStop } {
+    let at = m.list(c)
+    let len = m.size(c)
+    if len <= masked { fail bad_ppm() }
+    let see: u64 = m.see.len()
+    let scale: u32 = 1
+    if len != 256 {
+        let more = len - masked
+        see = ESCAPE_LIST[more - 1].to_u64() * 16 + if m.last >= 64 { 8 } else { 0 }
+        if more.to_i64() < m.size(m.suffix(c)).to_i64() - len.to_i64() { see += 1 }
+        if m.sum(c).to_u64() < 11 * len { see += 2 }
+        if masked > more { see += 4 }
+        let e = m.see[see]
+        let mean = e.sum >> e.shift.to_u16()
+        if mean > 0 {
+            m.see[see].sum -= mean
+            scale = mean.to_u32()
+        }
+    }
+    let high: u32 = 0
+    let found: u64 = 0
+    for i in at..at + len {
+        if m.masks[m.states[i].sym.to_u64()] == m.escapes { continue }
+        high += m.states[i].freq.to_u32()
+        found += 1
+        if found == len - masked { break }
+    }
+    if found < len - masked { fail bad_ppm() }
+    scale += high
+    let count = m.count_of(scale)?
+    if count >= scale { fail bad_ppm() }
+    if count >= high {
+        m.decode(mut r, b, high, scale)?
+        if see < m.see.len() { m.see[see].sum += (scale & 0xffff).to_u16() }
+        for i in at..at + len { m.masks[m.states[i].sym.to_u64()] = m.escapes }
+        return 0
+    }
+    let i = at
+    high = 0
+    while true {
+        let s = m.states[i]
+        if m.masks[s.sym.to_u64()] != m.escapes {
+            high += s.freq.to_u32()
+            if high > count { break }
+        }
+        i += 1
+    }
+    let f = m.states[i].freq
+    m.decode(mut r, b, high - f.to_u32(), high)?
+    if see < m.see.len() && m.see[see].shift.to_u16() < PERIOD_BITS {
+        let e = m.see[see]
+        e.count -= 1
+        if e.count == 0 {
+            e.sum += e.sum
+            e.count = 3u8 << e.shift
+            e.shift += 1
+        }
+        m.see[see] = e
+    }
+    m.escapes += 1
+    m.run = m.first_run
+    m.states[i].freq = f + 4
+    m.set_sum(c, m.sum(c) + 4)
+    m.rescale(c, i)?
+}
+
+/// Make the contexts that come after a letter. 0 when there is no room.
+@overflow(wrap)
+priv fn RarPpm.successors(mut m: RarPpm, from: i32, s: u64, known: u64) -> i32 {
+    let c = from
+    let list: Vec<u64> = []
+    let next = m.states[s].next
+    if m.fall != 0 { list.push(s) }
+    let other = known
+    while m.suffix(c) > 0 {
+        c = m.suffix(c)
+        if other == 0 { other = m.find(c, m.states[s].sym) }
+        if m.states[other].next != next {
+            c = std.num.max(m.states[other].next, 0)
+            break
+        }
+        list.push(other)
+        other = 0
+    }
+    if list.is_empty() { return c }
+    let up = PpmState { sym: m.byte_at(next), next: next - 1 }
+    let len = m.size(c)
+    if len > 1 {
+        let f = m.states[m.find(c, up.sym)].freq.to_u16() - 1
+        let rest = m.sum(c) - len.to_u16() - f
+        up.freq = if 2 * f <= rest { if 5 * f > rest { 2 } else { 1 } } else if rest & 0x7fff == 0 { 1 } else { (1 + (2 * f + 3 * rest - 1) / (2 * rest) & 255).to_u8() }
+    } else { up.freq = m.states[m.list(c)].freq }
+    let i = list.len()
+    while i > 0 {
+        i -= 1
+        c = m.new_context(up, c)
+        if c == 0 { return 0 }
+        m.states[list[i]].next = c
+    }
+    c
+}
+
+/// Learn from a letter. Returns the next context, 0 to start over.
+@overflow(wrap)
+priv fn RarPpm.update(mut m: RarPpm, low: i32, high: i32, s: u64) -> i32 fails { RarStop } {
+    if m.fall == 0 && m.states[s].next > 0 { return m.states[s].next }
+    if m.escapes == 0 {
+        m.escapes = 1
+        m.masks = [0; 256]
+    }
+    let sym = m.states[s].sym
+    let known: u64 = 0
+    let c = m.suffix(low)
+    if m.states[s].freq < MAX_FREQ / 4 && c > 0 {
+        let at = m.list(c)
+        let len = m.size(c)
+        known = at
+        if len > 1 {
+            while m.states[known].sym != sym {
+                known += 1
+                if known == at + len { fail bad_ppm() }
+            }
+            if known > at && m.states[known].freq >= m.states[known - 1].freq {
+                let t = m.states[known]
+                m.states[known] = m.states[known - 1]
+                known -= 1
+                m.states[known] = t
+            }
+            if m.states[known].freq < MAX_FREQ - 9 {
+                m.states[known].freq += 2
+                m.set_sum(c, m.sum(c) + 2)
+            }
+        } else if m.states[at].freq < 32 { m.states[at].freq += 1 }
+    }
+    if m.fall == 0 {
+        let next = m.successors(low, s, known)
+        m.states[s].next = next
+        return next
+    }
+    let after = m.push(sym)
+    if after == 0 { return 0 }
+    let next = low
+    if m.states[s].next == 0 { m.states[s].next = after } else {
+        next = m.states[s].next
+        if next < 0 { next = m.successors(low, s, known) }
+        if next == 0 { return 0 }
+        m.fall -= 1
+        if m.fall == 0 {
+            after = next
+            if high != low { m.low_from -= 1 }
+        }
+    }
+    let n = m.size(low).to_i64()
+    let freq = m.states[s].freq
+    let rest = m.sum(low).to_i64() - n - (freq - 1).to_i64()
+    let c = high
+    while c != low {
+        let at = m.expand(c)
+        if at == 0 { return 0 }
+        let len = m.size(c)
+        let old = len.to_i64() - 1
+        let sum: u16 = 0
+        if old != 1 {
+            sum = m.sum(c)
+            if 4 * old <= n && sum.to_i64() <= 8 * old { sum += 2 }
+            if 2 * old < n { sum += 1 }
+        } else {
+            let f = m.states[at].freq
+            f = if f < MAX_FREQ / 4 - 1 { 2 * f } else { MAX_FREQ - 4 }
+            m.states[at].freq = f
+            sum = f.to_u16() + m.first_escape.to_u16() + if n > 3 { 1 } else { 0 }
+        }
+        let own = 2 * freq.to_i64() * (sum + 6).to_i64()
+        let all = rest + sum.to_i64()
+        let f: u8 = if own >= 15 * all { 7 } else if own >= 12 * all { 6 } else if own >= 9 * all { 5 } else if own >= 6 * all { 4 } else if own >= 4 * all { 3 } else if own > all { 2 } else { 1 }
+        // The order matters when `all` is below zero.
+        if own < 6 * all && f > 3 { f = if own >= 4 * all { 3 } else if own > all { 2 } else { 1 } } else if own >= 6 * all && f < 4 { f = 4 }
+        sum += if own >= 6 * all { f.to_u16() } else { 3 }
+        m.states[at + len - 1] = PpmState { sym, freq: f, next: after }
+        m.set_sum(c, sum)
+        c = m.suffix(c)
+        if c == 0 && low != 0 { fail bad_ppm() }
+    }
+    next
+}
+
+fn RarPpm.byte(mut m: RarPpm, mut r: RarBits, b: [u8]) -> u8 fails { RarStop } {
+    if m.context == 0 { m.restart() }
+    let low = m.context
+    let high = low
+    let s = if m.size(low) == 1 { m.one(mut r, b, low)? } else { m.some(mut r, b, low)? }
+    while s == 0 {
+        let n = m.size(low)
+        while m.size(low) == n {
+            m.fall += 1
+            low = m.suffix(low)
+            if low == 0 { fail bad_ppm() }
+        }
+        s = m.rest(mut r, b, low, n)?
+    }
+    let sym = m.states[s].sym
+    m.context = m.update(low, high, s)?
+    // The letter itself may have moved.
+    m.last = m.states[s].sym
+    m.last
+}

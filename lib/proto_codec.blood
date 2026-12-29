@@ -1,0 +1,1103 @@
+namespace bitter_logs
+
+// Protobuf 3 codecs matching proto/bitter_lesson_agent_logs/v1/archive.proto.
+// Unknown optional fields are preserved across round-trips via proto.UnknownFields;
+// unknown bits in `required_features` hard-block read/restore/reclaim.
+
+@derive(Copy, Eq, Show)
+pub enum EntryKind {
+    Unspecified,
+    RegularFile,
+    Symlink,
+    Directory,
+    SqliteSnapshot,
+}
+
+pub fn entry_kind_to_i32(k: EntryKind) -> i32 {
+    match k {
+        .Unspecified => 0i32
+        .RegularFile => 1i32
+        .Symlink => 2i32
+        .Directory => 3i32
+        .SqliteSnapshot => 4i32
+    }
+}
+
+pub fn entry_kind_from_i32(v: i32) -> EntryKind {
+    match v {
+        1i32 => .RegularFile
+        2i32 => .Symlink
+        3i32 => .Directory
+        4i32 => .SqliteSnapshot
+        _ => .Unspecified
+    }
+}
+
+pub struct ChunkRef {
+    pub pack_id: str
+    pub chunk_id: str
+    pub pack_offset: u64
+    pub raw_length: u64
+    pub logical_offset: u64
+    pub unknown_fields: proto.UnknownFields = proto.UnknownFields.empty()
+}
+
+pub struct SqlitePageRef {
+    pub page_no: u64
+    pub pack_id: str
+    pub chunk_id: str
+    pub pack_offset: u64
+    pub raw_length: u64
+    pub unknown_fields: proto.UnknownFields = proto.UnknownFields.empty()
+}
+
+pub struct SqlitePageSegment {
+    pub segment_index: u64
+    pub pages: Vec<SqlitePageRef> = []
+    pub unknown_fields: proto.UnknownFields = proto.UnknownFields.empty()
+}
+
+pub struct FileEntry {
+    pub rel_path: str
+    pub kind: EntryKind
+    pub size_bytes: u64
+    pub mode: u32
+    pub mtime_unix_ns: i64
+    pub generation: u64
+    pub parent_generation: u64
+    pub full_blake3: str
+    pub symlink_target: str = ""
+    pub chunks: Vec<ChunkRef> = []
+    pub sqlite_page_size: u32 = 0u32
+    pub sqlite_page_count: u64 = 0u64
+    pub sqlite_pages: Vec<SqlitePageRef> = []
+    pub sqlite_segments: Vec<ChunkRef> = []
+    pub sqlite_wal_mtime_unix_ns: i64 = 0i64
+    pub sqlite_wal_size_bytes: u64 = 0u64
+    pub source_inode: u64 = 0u64
+    pub source_fingerprint: str = ""
+    pub unknown_fields: proto.UnknownFields = proto.UnknownFields.empty()
+}
+
+pub struct UnresolvedGap {
+    pub rel_path: str
+    pub reason: str
+    pub observed_at_unix_ns: i64
+    pub unknown_fields: proto.UnknownFields = proto.UnknownFields.empty()
+}
+
+pub struct CommitBatch {
+    pub format_version: u32 = FORMAT_VERSION_CURRENT
+    pub required_features: u64 = KNOWN_REQUIRED_FEATURES
+    pub stream_id: str
+    pub writer_epoch: u64
+    pub sequence: u64
+    pub prev_batch_digest: str
+    pub expected_parent_digest: str
+    pub batch_id: str
+    pub committed_at_unix_ns: i64
+    pub entries: Vec<FileEntry> = []
+    pub gaps: Vec<UnresolvedGap> = []
+    pub is_delta: bool = false
+    pub deleted_paths: Vec<str> = []
+    pub unknown_fields: proto.UnknownFields = proto.UnknownFields.empty()
+}
+
+pub struct PackChunkIndex {
+    pub chunk_id: str
+    pub offset: u64
+    pub length: u64
+    pub unknown_fields: proto.UnknownFields = proto.UnknownFields.empty()
+}
+
+pub struct PackFooter {
+    pub format_version: u32 = FORMAT_VERSION_CURRENT
+    pub required_features: u64 = KNOWN_REQUIRED_FEATURES
+    pub pack_id: str
+    pub zstd_level: u32
+    pub zstd_window_log: u32
+    pub uncompressed_bytes: u64
+    pub compressed_bytes: u64
+    pub sealed_at_unix_ns: i64
+    pub chunks: Vec<PackChunkIndex> = []
+    pub unknown_fields: proto.UnknownFields = proto.UnknownFields.empty()
+}
+
+pub struct ChunkIndexEntry {
+    pub chunk_id: str
+    pub pack_id: str
+    pub offset: u64
+    pub length: u64
+}
+
+pub struct ChunkIndexSnapshot {
+    pub format_version: u32 = FORMAT_VERSION_CURRENT
+    pub entries: Vec<ChunkIndexEntry> = []
+}
+
+pub struct ProjectionCursorEntry {
+    pub stream_id: str
+    pub last_sequence: u64
+    pub last_digest: str
+}
+
+pub struct ProjectionCursor {
+    pub format_version: u32 = FORMAT_VERSION_CURRENT
+    pub streams: Vec<ProjectionCursorEntry> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum RpcKind {
+    Unspecified,
+    Hello,
+    GetHead,
+    Inventory,
+    PutPack,
+    CommitManifest,
+}
+
+pub fn rpc_kind_to_i32(k: RpcKind) -> i32 {
+    match k {
+        .Unspecified => 0i32
+        .Hello => 1i32
+        .GetHead => 2i32
+        .Inventory => 3i32
+        .PutPack => 4i32
+        .CommitManifest => 5i32
+    }
+}
+
+pub fn rpc_kind_from_i32(v: i32) -> RpcKind {
+    match v {
+        1i32 => .Hello
+        2i32 => .GetHead
+        3i32 => .Inventory
+        4i32 => .PutPack
+        5i32 => .CommitManifest
+        _ => .Unspecified
+    }
+}
+
+pub struct RpcRequest {
+    pub kind: RpcKind = .Unspecified
+    pub min_proto_ver: u32 = 1u32
+    pub max_proto_ver: u32 = 1u32
+    pub max_window_log: u32 = 27u32
+    pub stream_id: str = ""
+    pub pack_ids: Vec<str> = []
+    pub pack_id: str = ""
+    pub payload: Vec<u8> = []
+    pub writer_epoch: u64 = 0u64
+    pub sequence: u64 = 0u64
+    pub expected_parent_digest: str = ""
+    pub batch_id: str = ""
+    pub check_required_packs: bool = false
+    pub verify_required_crypto: bool = false
+    pub unknown_fields: proto.UnknownFields = proto.UnknownFields.empty()
+}
+
+pub struct RpcResponse {
+    pub ok: bool = false
+    pub error: str = ""
+    pub negotiated_proto_ver: u32 = 1u32
+    pub max_window_log: u32 = 27u32
+    pub writer_epoch: u64 = 0u64
+    pub head_sequence: u64 = 0u64
+    pub head_digest: str = ""
+    pub missing_pack_ids: Vec<str> = []
+    pub already_committed: bool = false
+    pub committed_digest: str = ""
+    pub repo_id: str = ""
+    pub packs_identity: str = ""
+    pub pack_inodes: Vec<str> = []
+    pub unknown_fields: proto.UnknownFields = proto.UnknownFields.empty()
+}
+
+priv fn proto_opts() -> proto.Options {
+    proto.Options {
+        max_message_bytes: 268_435_456,
+        max_depth: 64,
+        max_fields: 8_388_608,
+        max_unknown_bytes: 4_194_304,
+        discard_unknown: false,
+    }
+}
+
+pub fn encode_chunk_ref(c: ChunkRef) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1u32, c.pack_id)
+    w.string(2u32, c.chunk_id)
+    w.uint64(3u32, c.pack_offset)
+    w.uint64(4u32, c.raw_length)
+    w.uint64(5u32, c.logical_offset)
+    w.unknown_fields(c.unknown_fields)
+    w.finish()
+}
+
+pub fn decode_chunk_ref(data: [u8]) -> ChunkRef fails { proto.Error } {
+    let r = proto.Reader.new(data, proto_opts())?
+    let pack_id = ""
+    let chunk_id = ""
+    let pack_offset: u64 = 0
+    let raw_length: u64 = 0
+    let logical_offset: u64 = 0
+    let unk = proto.UnknownFields.empty()
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => pack_id = r.string(data, f)?
+            2u32 => chunk_id = r.string(data, f)?
+            3u32 => pack_offset = r.uint64(data, f)?
+            4u32 => raw_length = r.uint64(data, f)?
+            5u32 => logical_offset = r.uint64(data, f)?
+            _ => r.keep_unknown(data, f, mut unk)?
+        }
+    }
+    ChunkRef {
+        pack_id: pack_id,
+        chunk_id: chunk_id,
+        pack_offset: pack_offset,
+        raw_length: raw_length,
+        logical_offset: logical_offset,
+        unknown_fields: unk,
+    }
+}
+
+pub fn encode_sqlite_page_ref(p: SqlitePageRef) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.uint64(1u32, p.page_no)
+    w.string(2u32, p.pack_id)
+    w.string(3u32, p.chunk_id)
+    w.uint64(4u32, p.pack_offset)
+    w.uint64(5u32, p.raw_length)
+    w.unknown_fields(p.unknown_fields)
+    w.finish()
+}
+
+pub fn decode_sqlite_page_ref(data: [u8]) -> SqlitePageRef fails { proto.Error } {
+    let r = proto.Reader.new(data, proto_opts())?
+    let page_no: u64 = 0
+    let pack_id = ""
+    let chunk_id = ""
+    let pack_offset: u64 = 0
+    let raw_length: u64 = 0
+    let unk = proto.UnknownFields.empty()
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => page_no = r.uint64(data, f)?
+            2u32 => pack_id = r.string(data, f)?
+            3u32 => chunk_id = r.string(data, f)?
+            4u32 => pack_offset = r.uint64(data, f)?
+            5u32 => raw_length = r.uint64(data, f)?
+            _ => r.keep_unknown(data, f, mut unk)?
+        }
+    }
+    SqlitePageRef {
+        page_no: page_no,
+        pack_id: pack_id,
+        chunk_id: chunk_id,
+        pack_offset: pack_offset,
+        raw_length: raw_length,
+        unknown_fields: unk,
+    }
+}
+
+pub fn encode_sqlite_page_segment(seg: SqlitePageSegment) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.uint64(1u32, seg.segment_index)
+    for p in seg.pages {
+        let pb = encode_sqlite_page_ref(p)
+        w.message(2u32, pb.view_of())
+    }
+    w.unknown_fields(seg.unknown_fields)
+    w.finish()
+}
+
+pub fn decode_sqlite_page_segment(data: [u8]) -> SqlitePageSegment fails { proto.Error } {
+    let r = proto.Reader.new(data, proto_opts())?
+    let segment_index: u64 = 0
+    let pages: Vec<SqlitePageRef> = []
+    let unk = proto.UnknownFields.empty()
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => segment_index = r.uint64(data, f)?
+            2u32 => pages.push(decode_sqlite_page_ref(r.bytes_view(data, f)?)?)
+            _ => r.keep_unknown(data, f, mut unk)?
+        }
+    }
+    SqlitePageSegment {
+        segment_index: segment_index,
+        pages: pages,
+        unknown_fields: unk,
+    }
+}
+
+pub fn encode_file_entry(e: FileEntry) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1u32, e.rel_path)
+    w.enum_i32(2u32, entry_kind_to_i32(e.kind))
+    w.uint64(3u32, e.size_bytes)
+    w.uint32(4u32, e.mode)
+    w.int64(5u32, e.mtime_unix_ns)
+    w.uint64(6u32, e.generation)
+    w.uint64(7u32, e.parent_generation)
+    w.string(8u32, e.full_blake3)
+    w.string(9u32, e.symlink_target)
+    for c in e.chunks {
+        let cb = encode_chunk_ref(c)
+        w.message(10u32, cb.view_of())
+    }
+    w.uint32(11u32, e.sqlite_page_size)
+    w.uint64(12u32, e.sqlite_page_count)
+    for sp in e.sqlite_pages {
+        let sb = encode_sqlite_page_ref(sp)
+        w.message(13u32, sb.view_of())
+    }
+    for seg in e.sqlite_segments {
+        let sgb = encode_chunk_ref(seg)
+        w.message(14u32, sgb.view_of())
+    }
+    w.int64(15u32, e.sqlite_wal_mtime_unix_ns)
+    w.uint64(16u32, e.sqlite_wal_size_bytes)
+    w.uint64(17u32, e.source_inode)
+    w.string(18u32, e.source_fingerprint)
+    w.unknown_fields(e.unknown_fields)
+    w.finish()
+}
+
+pub fn decode_file_entry(data: [u8]) -> FileEntry fails { proto.Error } {
+    let r = proto.Reader.new(data, proto_opts())?
+    let rel_path = ""
+    let kind: EntryKind = .Unspecified
+    let size_bytes: u64 = 0
+    let mode: u32 = 0u32
+    let mtime_unix_ns: i64 = 0
+    let generation: u64 = 0
+    let parent_generation: u64 = 0
+    let full_blake3 = ""
+    let symlink_target = ""
+    let chunks: Vec<ChunkRef> = []
+    let sqlite_page_size: u32 = 0u32
+    let sqlite_page_count: u64 = 0u64
+    let sqlite_pages: Vec<SqlitePageRef> = []
+    let sqlite_segments: Vec<ChunkRef> = []
+    let sqlite_wal_mtime_unix_ns: i64 = 0i64
+    let sqlite_wal_size_bytes: u64 = 0u64
+    let source_inode: u64 = 0u64
+    let source_fingerprint = ""
+    let unk = proto.UnknownFields.empty()
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => rel_path = r.string(data, f)?
+            2u32 => kind = entry_kind_from_i32(r.enum_i32(data, f)?)
+            3u32 => size_bytes = r.uint64(data, f)?
+            4u32 => mode = r.uint32(data, f)?
+            5u32 => mtime_unix_ns = r.int64(data, f)?
+            6u32 => generation = r.uint64(data, f)?
+            7u32 => parent_generation = r.uint64(data, f)?
+            8u32 => full_blake3 = r.string(data, f)?
+            9u32 => symlink_target = r.string(data, f)?
+            10u32 => chunks.push(decode_chunk_ref(r.bytes_view(data, f)?)?)
+            11u32 => sqlite_page_size = r.uint32(data, f)?
+            12u32 => sqlite_page_count = r.uint64(data, f)?
+            13u32 => sqlite_pages.push(decode_sqlite_page_ref(r.bytes_view(data, f)?)?)
+            14u32 => sqlite_segments.push(decode_chunk_ref(r.bytes_view(data, f)?)?)
+            15u32 => sqlite_wal_mtime_unix_ns = r.int64(data, f)?
+            16u32 => sqlite_wal_size_bytes = r.uint64(data, f)?
+            17u32 => source_inode = r.uint64(data, f)?
+            18u32 => source_fingerprint = r.string(data, f)?
+            _ => r.keep_unknown(data, f, mut unk)?
+        }
+    }
+    FileEntry {
+        rel_path: rel_path,
+        kind: kind,
+        size_bytes: size_bytes,
+        mode: mode,
+        mtime_unix_ns: mtime_unix_ns,
+        generation: generation,
+        parent_generation: parent_generation,
+        full_blake3: full_blake3,
+        symlink_target: symlink_target,
+        chunks: chunks,
+        sqlite_page_size: sqlite_page_size,
+        sqlite_page_count: sqlite_page_count,
+        sqlite_pages: sqlite_pages,
+        sqlite_segments: sqlite_segments,
+        sqlite_wal_mtime_unix_ns: sqlite_wal_mtime_unix_ns,
+        sqlite_wal_size_bytes: sqlite_wal_size_bytes,
+        source_inode: source_inode,
+        source_fingerprint: source_fingerprint,
+        unknown_fields: unk,
+    }
+}
+
+pub fn encode_unresolved_gap(g: UnresolvedGap) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1u32, g.rel_path)
+    w.string(2u32, g.reason)
+    w.int64(3u32, g.observed_at_unix_ns)
+    w.unknown_fields(g.unknown_fields)
+    w.finish()
+}
+
+pub fn decode_unresolved_gap(data: [u8]) -> UnresolvedGap fails { proto.Error } {
+    let r = proto.Reader.new(data, proto_opts())?
+    let rel_path = ""
+    let reason = ""
+    let observed: i64 = 0
+    let unk = proto.UnknownFields.empty()
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => rel_path = r.string(data, f)?
+            2u32 => reason = r.string(data, f)?
+            3u32 => observed = r.int64(data, f)?
+            _ => r.keep_unknown(data, f, mut unk)?
+        }
+    }
+    UnresolvedGap {
+        rel_path: rel_path,
+        reason: reason,
+        observed_at_unix_ns: observed,
+        unknown_fields: unk,
+    }
+}
+
+pub fn encode_commit_batch(b: CommitBatch) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.uint32(1u32, b.format_version)
+    w.uint64(2u32, b.required_features)
+    w.string(3u32, b.stream_id)
+    w.uint64(4u32, b.writer_epoch)
+    w.uint64(5u32, b.sequence)
+    w.string(6u32, b.prev_batch_digest)
+    w.string(7u32, b.expected_parent_digest)
+    w.string(8u32, b.batch_id)
+    w.int64(9u32, b.committed_at_unix_ns)
+    for e in b.entries {
+        let eb = encode_file_entry(e)
+        w.message(10u32, eb.view_of())
+    }
+    for g in b.gaps {
+        let gb = encode_unresolved_gap(g)
+        w.message(11u32, gb.view_of())
+    }
+    w.bool(12u32, b.is_delta)
+    for dp in b.deleted_paths {
+        w.string(13u32, dp)
+    }
+    w.unknown_fields(b.unknown_fields)
+    w.finish()
+}
+
+pub fn decode_commit_batch(data: [u8]) -> CommitBatch fails { proto.Error } {
+    let r = proto.Reader.new(data, proto_opts())?
+    let format_version: u32 = 0u32
+    let required_features: u64 = 0
+    let stream_id = ""
+    let writer_epoch: u64 = 0
+    let sequence: u64 = 0
+    let prev_batch_digest = ""
+    let expected_parent_digest = ""
+    let batch_id = ""
+    let committed_at_unix_ns: i64 = 0
+    let entries: Vec<FileEntry> = []
+    let gaps: Vec<UnresolvedGap> = []
+    let is_delta = false
+    let deleted_paths: Vec<str> = []
+    let unk = proto.UnknownFields.empty()
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => format_version = r.uint32(data, f)?
+            2u32 => required_features = r.uint64(data, f)?
+            3u32 => stream_id = r.string(data, f)?
+            4u32 => writer_epoch = r.uint64(data, f)?
+            5u32 => sequence = r.uint64(data, f)?
+            6u32 => prev_batch_digest = r.string(data, f)?
+            7u32 => expected_parent_digest = r.string(data, f)?
+            8u32 => batch_id = r.string(data, f)?
+            9u32 => committed_at_unix_ns = r.int64(data, f)?
+            10u32 => entries.push(decode_file_entry(r.bytes_view(data, f)?)?)
+            11u32 => gaps.push(decode_unresolved_gap(r.bytes_view(data, f)?)?)
+            12u32 => is_delta = r.bool(data, f)?
+            13u32 => deleted_paths.push(r.string(data, f)?)
+            _ => r.keep_unknown(data, f, mut unk)?
+        }
+    }
+    CommitBatch {
+        format_version: format_version,
+        required_features: required_features,
+        stream_id: stream_id,
+        writer_epoch: writer_epoch,
+        sequence: sequence,
+        prev_batch_digest: prev_batch_digest,
+        expected_parent_digest: expected_parent_digest,
+        batch_id: batch_id,
+        committed_at_unix_ns: committed_at_unix_ns,
+        entries: entries,
+        gaps: gaps,
+        is_delta: is_delta,
+        deleted_paths: deleted_paths,
+        unknown_fields: unk,
+    }
+}
+
+pub fn encode_pack_chunk_index(c: PackChunkIndex) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1u32, c.chunk_id)
+    w.uint64(2u32, c.offset)
+    w.uint64(3u32, c.length)
+    w.unknown_fields(c.unknown_fields)
+    w.finish()
+}
+
+pub fn decode_pack_chunk_index(data: [u8]) -> PackChunkIndex fails { proto.Error } {
+    let r = proto.Reader.new(data, proto_opts())?
+    let chunk_id = ""
+    let offset: u64 = 0
+    let length: u64 = 0
+    let unk = proto.UnknownFields.empty()
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => chunk_id = r.string(data, f)?
+            2u32 => offset = r.uint64(data, f)?
+            3u32 => length = r.uint64(data, f)?
+            _ => r.keep_unknown(data, f, mut unk)?
+        }
+    }
+    PackChunkIndex {
+        chunk_id: chunk_id,
+        offset: offset,
+        length: length,
+        unknown_fields: unk,
+    }
+}
+
+pub fn encode_pack_footer(pf: PackFooter) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.uint32(1u32, pf.format_version)
+    w.uint64(2u32, pf.required_features)
+    w.string(3u32, pf.pack_id)
+    w.uint32(4u32, pf.zstd_level)
+    w.uint32(5u32, pf.zstd_window_log)
+    w.uint64(6u32, pf.uncompressed_bytes)
+    w.uint64(7u32, pf.compressed_bytes)
+    w.int64(8u32, pf.sealed_at_unix_ns)
+    for c in pf.chunks {
+        let cb = encode_pack_chunk_index(c)
+        w.message(9u32, cb.view_of())
+    }
+    w.unknown_fields(pf.unknown_fields)
+    w.finish()
+}
+
+pub fn decode_pack_footer(data: [u8]) -> PackFooter fails { proto.Error } {
+    let r = proto.Reader.new(data, proto_opts())?
+    let format_version: u32 = 0u32
+    let required_features: u64 = 0
+    let pack_id = ""
+    let zstd_level: u32 = 0u32
+    let zstd_window_log: u32 = 0u32
+    let uncompressed_bytes: u64 = 0
+    let compressed_bytes: u64 = 0
+    let sealed_at_unix_ns: i64 = 0
+    let chunks: Vec<PackChunkIndex> = []
+    let unk = proto.UnknownFields.empty()
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => format_version = r.uint32(data, f)?
+            2u32 => required_features = r.uint64(data, f)?
+            3u32 => pack_id = r.string(data, f)?
+            4u32 => zstd_level = r.uint32(data, f)?
+            5u32 => zstd_window_log = r.uint32(data, f)?
+            6u32 => uncompressed_bytes = r.uint64(data, f)?
+            7u32 => compressed_bytes = r.uint64(data, f)?
+            8u32 => sealed_at_unix_ns = r.int64(data, f)?
+            9u32 => chunks.push(decode_pack_chunk_index(r.bytes_view(data, f)?)?)
+            _ => r.keep_unknown(data, f, mut unk)?
+        }
+    }
+    PackFooter {
+        format_version: format_version,
+        required_features: required_features,
+        pack_id: pack_id,
+        zstd_level: zstd_level,
+        zstd_window_log: zstd_window_log,
+        uncompressed_bytes: uncompressed_bytes,
+        compressed_bytes: compressed_bytes,
+        sealed_at_unix_ns: sealed_at_unix_ns,
+        chunks: chunks,
+        unknown_fields: unk,
+    }
+}
+
+pub fn encode_chunk_index_snapshot(snap: ChunkIndexSnapshot) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.uint32(1u32, snap.format_version)
+    for e in snap.entries {
+        let ew = proto.Writer.new()
+        ew.string(1u32, e.chunk_id)
+        ew.string(2u32, e.pack_id)
+        ew.uint64(3u32, e.offset)
+        ew.uint64(4u32, e.length)
+        let eb = ew.finish()
+        w.message(2u32, eb.view_of())
+    }
+    w.finish()
+}
+
+pub fn decode_chunk_index_snapshot(data: [u8]) -> ChunkIndexSnapshot fails { proto.Error } {
+    let r = proto.Reader.new(data, proto_opts())?
+    let format_version: u32 = FORMAT_VERSION_CURRENT
+    let entries: Vec<ChunkIndexEntry> = []
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => format_version = r.uint32(data, f)?
+            2u32 => {
+                let ed = r.bytes_view(data, f)?
+                let er = proto.Reader.new(ed, proto_opts())?
+                let cid = ""
+                let pid = ""
+                let off: u64 = 0
+                let len: u64 = 0
+                while er.next(ed)? is .Some(ef) {
+                    match ef.number() {
+                        1u32 => cid = er.string(ed, ef)?
+                        2u32 => pid = er.string(ed, ef)?
+                        3u32 => off = er.uint64(ed, ef)?
+                        4u32 => len = er.uint64(ed, ef)?
+                        _ => {}
+                    }
+                }
+                entries.push(ChunkIndexEntry {
+                    chunk_id: cid,
+                    pack_id: pid,
+                    offset: off,
+                    length: len,
+                })
+            }
+            _ => {}
+        }
+    }
+    ChunkIndexSnapshot { format_version: format_version, entries: entries }
+}
+
+pub fn encode_projection_cursor(cur: ProjectionCursor) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.uint32(1u32, cur.format_version)
+    for s in cur.streams {
+        let sw = proto.Writer.new()
+        sw.string(1u32, s.stream_id)
+        sw.uint64(2u32, s.last_sequence)
+        sw.string(3u32, s.last_digest)
+        let sb = sw.finish()
+        w.message(2u32, sb.view_of())
+    }
+    w.finish()
+}
+
+pub fn decode_projection_cursor(data: [u8]) -> ProjectionCursor fails { proto.Error } {
+    let r = proto.Reader.new(data, proto_opts())?
+    let format_version: u32 = FORMAT_VERSION_CURRENT
+    let streams: Vec<ProjectionCursorEntry> = []
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => format_version = r.uint32(data, f)?
+            2u32 => {
+                let sd = r.bytes_view(data, f)?
+                let sr = proto.Reader.new(sd, proto_opts())?
+                let sid = ""
+                let seq: u64 = 0
+                let dig = ""
+                while sr.next(sd)? is .Some(sf) {
+                    match sf.number() {
+                        1u32 => sid = sr.string(sd, sf)?
+                        2u32 => seq = sr.uint64(sd, sf)?
+                        3u32 => dig = sr.string(sd, sf)?
+                        _ => {}
+                    }
+                }
+                streams.push(ProjectionCursorEntry {
+                    stream_id: sid,
+                    last_sequence: seq,
+                    last_digest: dig,
+                })
+            }
+            _ => {}
+        }
+    }
+    ProjectionCursor { format_version: format_version, streams: streams }
+}
+
+priv fn encode_replication_target(t: ReplicationTarget) -> Vec<u8> {
+    let w = proto.Writer.new()
+    match t {
+        .None => {}
+        .LocalDir { path } => w.string(1u32, path)
+        .Ssh { target } => {
+            let sw = proto.Writer.new()
+            sw.string(1u32, target.destination)
+            sw.string(2u32, target.remote_repo)
+            sw.string(3u32, target.remote_bin)
+            sw.uint32(4u32, target.port)
+            let sb = sw.finish()
+            w.message(2u32, sb.view_of())
+        }
+    }
+    w.finish()
+}
+
+priv fn decode_replication_target(data: [u8]) -> ReplicationTarget fails { proto.Error } {
+    let r = proto.Reader.new(data, proto_opts())?
+    let out: ReplicationTarget = .None
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => out = .LocalDir { path: r.string(data, f)? }
+            2u32 => {
+                let sd = r.bytes_view(data, f)?
+                let sr = proto.Reader.new(sd, proto_opts())?
+                let dest = ""
+                let rrepo = ""
+                let rbin = "bitter-logs"
+                let port: u32 = 0u32
+                while sr.next(sd)? is .Some(sf) {
+                    match sf.number() {
+                        1u32 => dest = sr.string(sd, sf)?
+                        2u32 => rrepo = sr.string(sd, sf)?
+                        3u32 => rbin = sr.string(sd, sf)?
+                        4u32 => port = sr.uint32(sd, sf)?
+                        _ => {}
+                    }
+                }
+                out = .Ssh {
+                    target: SshTarget {
+                        destination: dest,
+                        remote_repo: rrepo,
+                        remote_bin: rbin,
+                        port: port,
+                    },
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn encode_archive_config(config: ArchiveConfig) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.uint32(1u32, config.config_version)
+    w.uint64(2u32, config.required_features)
+    w.string(3u32, config.stream_id)
+    w.string(4u32, config.repo_dir)
+    for rt in config.roots {
+        let rw = proto.Writer.new()
+        rw.string(1u32, rt.name)
+        rw.string(2u32, rt.path)
+        for ig in rt.ignore_globs {
+            rw.string(3u32, ig)
+        }
+        let rb = rw.finish()
+        w.message(5u32, rb.view_of())
+    }
+    let pw = proto.Writer.new()
+    pw.uint64(1u32, config.pack_policy.target_pack_bytes)
+    pw.uint64(2u32, config.pack_policy.max_pack_age_seconds)
+    pw.uint32(3u32, config.pack_policy.zstd_level)
+    pw.uint32(4u32, config.pack_policy.zstd_window_log)
+    pw.uint64(5u32, config.pack_policy.cdc_min_bytes)
+    pw.uint64(6u32, config.pack_policy.cdc_avg_bytes)
+    pw.uint64(7u32, config.pack_policy.cdc_max_bytes)
+    pw.uint64(8u32, config.pack_policy.stream_read_bytes)
+    pw.uint64(9u32, config.pack_policy.min_free_bytes)
+    pw.uint64(10u32, config.pack_policy.max_spool_bytes)
+    let pb = pw.finish()
+    w.message(6u32, pb.view_of())
+
+    let rep_b = encode_replication_target(config.replication)
+    if !rep_b.is_empty() {
+        w.message(7u32, rep_b.view_of())
+    }
+
+    let tw = proto.Writer.new()
+    let en_byte: u8 = if config.telemetry.enabled { 1u8 } else { 0u8 }
+    tw.raw([(1u32 << 3u32).to_u8(), en_byte])
+    tw.string(2u32, config.telemetry.jsonl_path)
+    let tb = tw.finish()
+    w.message(8u32, tb.view_of())
+
+    let sq_byte: u8 = if config.sqlite_page_deltas { 1u8 } else { 0u8 }
+    w.raw([(9u32 << 3u32).to_u8(), sq_byte])
+    w.bool(10u32, config.prune_spool_after_replicate)
+    for req_t in config.required_targets {
+        let rb = encode_replication_target(req_t)
+        if !rb.is_empty() {
+            w.message(11u32, rb.view_of())
+        }
+    }
+    let prw = proto.Writer.new()
+    prw.string(1u32, config.projection.output_dir)
+    prw.string(2u32, config.projection.human_label)
+    let prb = prw.finish()
+    if !prb.is_empty() {
+        w.message(12u32, prb.view_of())
+    }
+
+    w.unknown_fields(config.unknown_fields)
+    w.finish()
+}
+
+pub fn decode_archive_config(data: [u8]) -> ArchiveConfig fails { proto.Error } {
+    let r = proto.Reader.new(data, proto_opts())?
+    let config_version: u32 = CONFIG_VERSION_CURRENT
+    let required_features: u64 = 0
+    let stream_id = ""
+    let repo_dir = ""
+    let roots: Vec<RootSpec> = []
+    let pack_policy = PackPolicy {}
+    let replication: ReplicationTarget = .None
+    let telemetry = TelemetryPolicy {}
+    let sqlite_page_deltas = true
+    let prune_spool = false
+    let required_targets: Vec<ReplicationTarget> = []
+    let projection = ProjectionPolicy {}
+    let unk = proto.UnknownFields.empty()
+
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => config_version = r.uint32(data, f)?
+            2u32 => required_features = r.uint64(data, f)?
+            3u32 => stream_id = r.string(data, f)?
+            4u32 => repo_dir = r.string(data, f)?
+            5u32 => {
+                let rd = r.bytes_view(data, f)?
+                let rr = proto.Reader.new(rd, proto_opts())?
+                let rname = ""
+                let rpath = ""
+                let rigs: Vec<str> = []
+                while rr.next(rd)? is .Some(rf) {
+                    match rf.number() {
+                        1u32 => rname = rr.string(rd, rf)?
+                        2u32 => rpath = rr.string(rd, rf)?
+                        3u32 => rigs.push(rr.string(rd, rf)?)
+                        _ => {}
+                    }
+                }
+                roots.push(RootSpec { name: rname, path: rpath, ignore_globs: rigs })
+            }
+            6u32 => {
+                let pd = r.bytes_view(data, f)?
+                let pr = proto.Reader.new(pd, proto_opts())?
+                while pr.next(pd)? is .Some(pf) {
+                    match pf.number() {
+                        1u32 => pack_policy.target_pack_bytes = pr.uint64(pd, pf)?
+                        2u32 => pack_policy.max_pack_age_seconds = pr.uint64(pd, pf)?
+                        3u32 => pack_policy.zstd_level = pr.uint32(pd, pf)?
+                        4u32 => pack_policy.zstd_window_log = pr.uint32(pd, pf)?
+                        5u32 => pack_policy.cdc_min_bytes = pr.uint64(pd, pf)?
+                        6u32 => pack_policy.cdc_avg_bytes = pr.uint64(pd, pf)?
+                        7u32 => pack_policy.cdc_max_bytes = pr.uint64(pd, pf)?
+                        8u32 => pack_policy.stream_read_bytes = pr.uint64(pd, pf)?
+                        9u32 => pack_policy.min_free_bytes = pr.uint64(pd, pf)?
+                        10u32 => pack_policy.max_spool_bytes = pr.uint64(pd, pf)?
+                        _ => {}
+                    }
+                }
+            }
+            7u32 => replication = decode_replication_target(r.bytes_view(data, f)?)?
+            8u32 => {
+                let td = r.bytes_view(data, f)?
+                let tr = proto.Reader.new(td, proto_opts())?
+                while tr.next(td)? is .Some(tf) {
+                    match tf.number() {
+                        1u32 => telemetry.enabled = tr.bool(td, tf)?
+                        2u32 => telemetry.jsonl_path = tr.string(td, tf)?
+                        _ => {}
+                    }
+                }
+            }
+            9u32 => sqlite_page_deltas = r.bool(data, f)?
+            10u32 => prune_spool = r.bool(data, f)?
+            11u32 => required_targets.push(decode_replication_target(r.bytes_view(data, f)?)?)
+            12u32 => {
+                let prd = r.bytes_view(data, f)?
+                let prr = proto.Reader.new(prd, proto_opts())?
+                while prr.next(prd)? is .Some(prf) {
+                    match prf.number() {
+                        1u32 => projection.output_dir = prr.string(prd, prf)?
+                        2u32 => projection.human_label = prr.string(prd, prf)?
+                        _ => {}
+                    }
+                }
+            }
+            _ => r.keep_unknown(data, f, mut unk)?
+        }
+    }
+
+    ArchiveConfig {
+        config_version: config_version,
+        required_features: required_features,
+        stream_id: stream_id,
+        repo_dir: repo_dir,
+        roots: roots,
+        pack_policy: pack_policy,
+        replication: replication,
+        telemetry: telemetry,
+        sqlite_page_deltas: sqlite_page_deltas,
+        prune_spool_after_replicate: prune_spool,
+        required_targets: required_targets,
+        projection: projection,
+        unknown_fields: unk,
+    }
+}
+
+pub fn encode_rpc_request(req: RpcRequest) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.enum_i32(1u32, rpc_kind_to_i32(req.kind))
+    w.uint32(2u32, req.min_proto_ver)
+    w.uint32(3u32, req.max_proto_ver)
+    w.uint32(4u32, req.max_window_log)
+    w.string(5u32, req.stream_id)
+    for pid in req.pack_ids {
+        w.string(6u32, pid)
+    }
+    w.string(7u32, req.pack_id)
+    w.bytes(8u32, req.payload.view_of())
+    w.uint64(9u32, req.writer_epoch)
+    w.uint64(10u32, req.sequence)
+    w.string(11u32, req.expected_parent_digest)
+    w.string(12u32, req.batch_id)
+    w.bool(13u32, req.check_required_packs)
+    w.bool(14u32, req.verify_required_crypto)
+    w.unknown_fields(req.unknown_fields)
+    w.finish()
+}
+
+pub fn decode_rpc_request(data: [u8]) -> RpcRequest fails { proto.Error } {
+    let r = proto.Reader.new(data, proto_opts())?
+    let kind: RpcKind = .Unspecified
+    let min_proto_ver: u32 = 1u32
+    let max_proto_ver: u32 = 1u32
+    let max_window_log: u32 = 27u32
+    let stream_id = ""
+    let pack_ids: Vec<str> = []
+    let pack_id = ""
+    let payload: Vec<u8> = []
+    let writer_epoch: u64 = 0
+    let sequence: u64 = 0
+    let expected_parent_digest = ""
+    let batch_id = ""
+    let check_required_packs = false
+    let verify_required_crypto = false
+    let unk = proto.UnknownFields.empty()
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => kind = rpc_kind_from_i32(r.enum_i32(data, f)?)
+            2u32 => min_proto_ver = r.uint32(data, f)?
+            3u32 => max_proto_ver = r.uint32(data, f)?
+            4u32 => max_window_log = r.uint32(data, f)?
+            5u32 => stream_id = r.string(data, f)?
+            6u32 => pack_ids.push(r.string(data, f)?)
+            7u32 => pack_id = r.string(data, f)?
+            8u32 => payload = r.bytes(data, f)?
+            9u32 => writer_epoch = r.uint64(data, f)?
+            10u32 => sequence = r.uint64(data, f)?
+            11u32 => expected_parent_digest = r.string(data, f)?
+            12u32 => batch_id = r.string(data, f)?
+            13u32 => check_required_packs = r.bool(data, f)?
+            14u32 => verify_required_crypto = r.bool(data, f)?
+            _ => r.keep_unknown(data, f, mut unk)?
+        }
+    }
+    RpcRequest {
+        kind: kind,
+        min_proto_ver: min_proto_ver,
+        max_proto_ver: max_proto_ver,
+        max_window_log: max_window_log,
+        stream_id: stream_id,
+        pack_ids: pack_ids,
+        pack_id: pack_id,
+        payload: payload,
+        writer_epoch: writer_epoch,
+        sequence: sequence,
+        expected_parent_digest: expected_parent_digest,
+        batch_id: batch_id,
+        check_required_packs: check_required_packs,
+        verify_required_crypto: verify_required_crypto,
+        unknown_fields: unk,
+    }
+}
+
+pub fn encode_rpc_response(resp: RpcResponse) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.bool(1u32, resp.ok)
+    w.string(2u32, resp.error)
+    w.uint32(3u32, resp.negotiated_proto_ver)
+    w.uint32(4u32, resp.max_window_log)
+    w.uint64(5u32, resp.writer_epoch)
+    w.uint64(6u32, resp.head_sequence)
+    w.string(7u32, resp.head_digest)
+    for pid in resp.missing_pack_ids {
+        w.string(8u32, pid)
+    }
+    w.bool(9u32, resp.already_committed)
+    w.string(10u32, resp.committed_digest)
+    w.string(11u32, resp.repo_id)
+    w.string(12u32, resp.packs_identity)
+    for pino in resp.pack_inodes {
+        w.string(13u32, pino)
+    }
+    w.unknown_fields(resp.unknown_fields)
+    w.finish()
+}
+
+pub fn decode_rpc_response(data: [u8]) -> RpcResponse fails { proto.Error } {
+    let r = proto.Reader.new(data, proto_opts())?
+    let ok = false
+    let error_msg = ""
+    let negotiated_proto_ver: u32 = 1u32
+    let max_window_log: u32 = 27u32
+    let writer_epoch: u64 = 0
+    let head_sequence: u64 = 0
+    let head_digest = ""
+    let missing_pack_ids: Vec<str> = []
+    let already_committed = false
+    let committed_digest = ""
+    let repo_id = ""
+    let packs_identity = ""
+    let pack_inodes: Vec<str> = []
+    let unk = proto.UnknownFields.empty()
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => ok = r.bool(data, f)?
+            2u32 => error_msg = r.string(data, f)?
+            3u32 => negotiated_proto_ver = r.uint32(data, f)?
+            4u32 => max_window_log = r.uint32(data, f)?
+            5u32 => writer_epoch = r.uint64(data, f)?
+            6u32 => head_sequence = r.uint64(data, f)?
+            7u32 => head_digest = r.string(data, f)?
+            8u32 => missing_pack_ids.push(r.string(data, f)?)
+            9u32 => already_committed = r.bool(data, f)?
+            10u32 => committed_digest = r.string(data, f)?
+            11u32 => repo_id = r.string(data, f)?
+            12u32 => packs_identity = r.string(data, f)?
+            13u32 => pack_inodes.push(r.string(data, f)?)
+            _ => r.keep_unknown(data, f, mut unk)?
+        }
+    }
+    RpcResponse {
+        ok: ok,
+        error: error_msg,
+        negotiated_proto_ver: negotiated_proto_ver,
+        max_window_log: max_window_log,
+        writer_epoch: writer_epoch,
+        head_sequence: head_sequence,
+        head_digest: head_digest,
+        missing_pack_ids: missing_pack_ids,
+        already_committed: already_committed,
+        committed_digest: committed_digest,
+        repo_id: repo_id,
+        packs_identity: packs_identity,
+        pack_inodes: pack_inodes,
+        unknown_fields: unk,
+    }
+}

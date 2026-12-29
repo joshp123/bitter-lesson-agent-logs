@@ -1,0 +1,214 @@
+/// Unpacks damaged bzip2 like Go's `compress/bzip2`, which reads the groups in 7z files. Those that
+/// are fine never get here.
+namespace gitleaks
+
+priv const LEAF: u64 = 1 << 32
+
+/// A node has two numbers: the next node or a symbol with `LEAF` added, for a one and for a zero.
+priv struct GoTree { nodes: Vec<(u64, u64)> = [] }
+
+priv fn invalid_data(what: str) -> Broken { Broken { reason: "bzip2 data invalid: $what" } }
+
+/// `past` tells how many times it was asked to go on after a mistake.
+fn bunzip2_like_go(input: [u8], fault: str, past: u64) -> Stream {
+    let s = Stream {}
+    let bits = BigBits.new(input, fault)
+    let inside = false
+    s.end.fault = try {
+        bits.go_streams(mut inside, mut s)?
+        ""
+    } catch { Broken { reason } => if past == 0 || !reason.starts_with("bzip2 data invalid") { reason } else if inside { invalid_data("block checksum mismatch").reason } else if reason.ends_with("continuation file") { invalid_data("bad magic value found").reason } else { reason } }
+    s
+}
+
+@overflow(wrap)
+priv fn BigBits.go_streams(mut b: BigBits, mut inside: bool, mut s: Stream) fails { Broken } {
+    if b.read(16)? != 0x425a { fail invalid_data("bad magic value") }
+    let links: Vec<u32> = []
+    while true {
+        if b.read(8)? != 0x68 { fail invalid_data("non-Huffman entropy encoding") }
+        let level = b.read(8)?
+        if level < 0x31 || level > 0x39 { fail invalid_data("invalid compression level") }
+        let total: u32 = 0
+        while true {
+            let magic = b.read(24)? << 24 | b.read(24)?
+            if magic == END_MAGIC {
+                if b.read(32)?.to_u32() != total { fail invalid_data("file checksum mismatch") }
+                break
+            }
+            if magic != BLOCK_MAGIC { fail invalid_data("bad magic value found") }
+            let sum = b.read(32)?.to_u32()
+            total = (total << 1 | total >> 31) ^ sum
+            let from = s.text.len()
+            inside = true
+            b.go_block((level - 0x30) * 100_000, mut links, mut s.text)?
+            inside = false
+            s.cuts.push(s.text.len())
+            if checksum(s.text[from..s.text.len()]) != sum { fail invalid_data("block checksum mismatch") }
+        }
+        let _ = b.read(b.count % 8)?
+        b.fill()
+        if b.count == 0 && b.fault.is_empty() { return }
+        if b.read(16)? != 0x425a { fail invalid_data("bad magic value in continuation file") }
+    }
+}
+
+@overflow(wrap)
+priv fn BigBits.go_block(mut b: BigBits, size: u64, mut links: Vec<u32>, mut out: Vec<u8>) fails { Broken } {
+    if b.read(1)? != 0 { fail invalid_data("deprecated randomized files") }
+    let origin = b.read(24)?
+    let front: Vec<u8> = []
+    let high = b.read(16)?
+    for i in 0u64..16u64 {
+        if high >> (15 - i) & 1 == 0 { continue }
+        let low = b.read(16)?
+        for j in 0u64..16u64 { if low >> (15 - j) & 1 == 1 { front.push((i * 16 + j).to_u8()) } }
+    }
+    if front.is_empty() { fail invalid_data("no symbols in input") }
+    let count = front.len() + 2
+    let trees = b.read(3)?
+    if trees < 2 || trees > 6 { fail invalid_data("invalid number of Huffman trees") }
+    let picks = b.read(15)?
+    let recent: Vec<u8> = [0, 1, 2, 3, 4, 5]
+    let chosen: Vec<u8> = []
+    for _ in 0..picks {
+        let n: u64 = 0
+        while b.read(1)? == 1 { n += 1 }
+        if n >= trees { fail invalid_data("tree index too large") }
+        chosen.push(to_front(mut recent, n))
+    }
+    let words: Vec<GoTree> = []
+    for _ in 0..trees {
+        let lengths: Vec<u8> = []
+        let n = b.read(5)?
+        for _ in 0..count {
+            while true {
+                if n < 1 || n > 20 { fail invalid_data("Huffman length out of range") }
+                if b.read(1)? == 0 { break }
+                if b.read(1)? == 1 { n -= 1 } else { n += 1 }
+            }
+            lengths.push(n.to_u8())
+        }
+        words.push(GoTree.new(lengths)?)
+    }
+    if picks == 0 { fail invalid_data("no tree selectors given") }
+
+    links.clear()
+    let counts: [u32; 256] = [0; 256]
+    let (repeat, power): (u64, u64) = (0, 0)
+    let done: u64 = 0
+    while true {
+        if done == 50 * picks { fail invalid_data("insufficient selector indices for number of symbols") }
+        let v = b.go_symbol(words[chosen[done / 50].to_u64()])?
+        done += 1
+        if v < 2 {
+            if repeat == 0 { power = 1 }
+            repeat += power << v
+            power <<= 1
+            if repeat > 2 << 20 { fail invalid_data("repeat count too large") }
+            continue
+        }
+        if repeat > 0 {
+            if repeat > size - links.len() { fail invalid_data("repeats past end of block") }
+            for _ in 0..repeat { links.push(front[0].to_u32()) }
+            counts[front[0].to_u64()] += repeat.to_u32()
+            repeat = 0
+        }
+        if v == count - 1 { break }
+        let c = to_front(mut front, v - 1)
+        if links.len() >= size { fail invalid_data("data exceeds block size") }
+        links.push(c.to_u32())
+        counts[c.to_u64()] += 1
+    }
+    let len = links.len()
+    if origin >= len { fail invalid_data("origPtr out of bounds") }
+    let sum: u32 = 0
+    for i in 0u64..256u64 {
+        let n = counts[i]
+        counts[i] = sum
+        sum += n
+    }
+    for i in 0..len {
+        let v = (links[i] & 0xff).to_u64()
+        links[counts[v].to_u64()] |= i.to_u32() << 8
+        counts[v] += 1
+    }
+    let next = (links[origin] >> 8).to_u64()
+    let last: u32 = 256
+    let same: u64 = 0
+    for _ in 0..len {
+        let link = links[next]
+        next = (link >> 8).to_u64()
+        let v = link & 0xff
+        if same == 3 {
+            for _ in 0..v { out.push(last.to_u8()) }
+            same = 0
+            // Go doesn't forget the byte when it isn't repeated.
+            if v > 0 { last = 256 }
+            continue
+        }
+        same = if v == last { same + 1 } else { 0 }
+        last = v
+        out.push(v.to_u8())
+    }
+}
+
+/// Move an entry of a list to its start.
+priv fn to_front(mut list: Vec<u8>, i: u64) -> u8 {
+    let v = list[i]
+    let n = i
+    while n > 0 {
+        list[n] = list[n - 1]
+        n -= 1
+    }
+    list[0] = v
+    v
+}
+
+priv fn BigBits.go_symbol(mut b: BigBits, tree: GoTree) -> u64 fails { Broken } {
+    let at: u64 = 0
+    while at < LEAF {
+        let (one, zero) = tree.nodes[at]
+        at = if b.read(1)? == 1 { one } else { zero }
+    }
+    at - LEAF
+}
+
+@overflow(wrap)
+priv fn GoTree.new(lengths: Vec<u8>) -> GoTree fails { Broken } {
+    // The longest words get the lowest codes, and among those of one length the last ones.
+    let codes: Vec<u64> = []
+    let code: u32 = 0
+    let n: u8 = 20
+    while n > 0 {
+        let i = lengths.len()
+        while i > 0 {
+            i -= 1
+            if lengths[i] != n { continue }
+            codes.push(code.to_u64() << 32 | i)
+            code += 1u32 << (32 - n).to_u32()
+        }
+        n -= 1
+    }
+    std.slice.sort_u64(mut codes)
+    let t = GoTree {}
+    let _ = t.build(codes, 0)?
+    t
+}
+
+priv fn GoTree.build(mut t: GoTree, codes: [u64], level: u32) -> u64 fails { Broken } {
+    let top = 1u32 << (31 - level)
+    let split: u64 = 0
+    while split < codes.len() && codes[split]>> 32 & top.to_u64() == 0 { split += 1 }
+    if split == 0 || split == codes.len() {
+        if codes.len() < 2 { fail invalid_data("empty Huffman tree") }
+        if level == 31 { fail invalid_data("equal symbols in Huffman tree") }
+        return t.build(codes, level + 1)?
+    }
+    let at = t.nodes.len()
+    t.nodes.push((0, 0))
+    let one = if split == 1 { LEAF | codes[0] & 0xffff } else { t.build(codes[0..split], level + 1)? }
+    let zero = if codes.len() - split == 1 { LEAF | codes[split] & 0xffff } else { t.build(codes[split..codes.len()], level + 1)? }
+    t.nodes[at] = (one, zero)
+    at
+}

@@ -1,0 +1,445 @@
+/// Reads tar archives like Go's `archive/tar`.
+namespace gitleaks
+
+priv const TAR_BLOCK: u64 = 512
+/// The largest header of the PAX kind, long name or map of a sparse file.
+priv const MAX_SPECIAL: u64 = 1 << 20
+/// Sparse files are written out in memory, up to this size.
+priv const MAX_SPARSE: u64 = 1 << 32
+
+/// Something in a tar archive.
+struct TarEntry {
+    name: Vec<u8>
+    folder: bool
+    /// Where its text is in the archive.
+    from: u64
+    to: u64
+    end: End
+    /// The text of a sparse file, with its holes.
+    filled: Option<Vec<u8>>
+}
+
+enum TarStep { Entry { entry: TarEntry }, Done, Broken }
+
+struct Tar {
+    text: [u8]
+    end: End
+    at: u64
+    /// What is left of the current file, and the padding after it.
+    left: u64
+    pad: u64
+    /// Where the archive starts in what a `Flow` reads.
+    base: u64
+}
+
+fn Tar.new(text: [u8], move end: End, base: u64) -> Tar { Tar { text, end, at: 0, left: 0, pad: 0, base } }
+
+/// Something is wrong with the archive, or it ended.
+priv enum TarStop { Bad, End }
+
+priv struct TarHeader {
+    name: Vec<u8>
+    kind: u8
+    mode: i64
+    size: i64
+    /// Where its block starts.
+    block: u64
+    pax: Vec<(Vec<u8>, Vec<u8>)>
+}
+
+@derive(Copy)
+priv struct Extent { from: i64, len: i64 }
+
+fn Tar.next(mut t: Tar, mut flow: Flow) -> TarStep {
+    try { .Entry { entry: t.advance(mut flow)? } } catch {
+        TarStop.Bad => .Broken,
+        TarStop.End => .Done,
+    }
+}
+
+/// Take `n` bytes with reads of at most `step`. The end of the input is only fine when `clean` and nothing is there.
+priv fn Tar.take(mut t: Tar, mut flow: Flow, n: u64, step: u64, clean: bool) -> u64 fails { TarStop } {
+    let at = t.at
+    let there = t.text.len() - at
+    if there < n {
+        t.at = t.text.len()
+        if clean && there == 0 && t.end.fault.is_empty() { fail TarStop.End }
+        fail TarStop.Bad
+    }
+    t.at += n
+    if t.end.hold != .None { flow.go_to(t.base + t.at, step) }
+    at
+}
+
+priv fn Tar.advance(mut t: Tar, mut flow: Flow) -> TarEntry fails { TarStop } {
+    let pax: Vec<(Vec<u8>, Vec<u8>)> = []
+    let long_name: Vec<u8> = []
+    while true {
+        let _ = t.take(mut flow, t.left, SKIP_SIZE, false)?
+        t.left = 0
+        // An archive may end in the padding.
+        if t.text.len() - t.at < t.pad && t.end.fault.is_empty() { fail TarStop.End }
+        let _ = t.take(mut flow, t.pad, TAR_BLOCK, false)?
+        let h = t.header(mut flow)?
+        t.start_file(h)?
+        match h.kind {
+            'x' => { pax = parse_pax(t.special(mut flow)?)? },
+            'g' => { let _ = parse_pax(t.special(mut flow)?)? },
+            'L' => { long_name = until_nul(t.special(mut flow)?).to_vec() },
+            'K' => { let _ = t.special(mut flow)? },
+            _ => {
+                merge_pax(mut h, move pax)?
+                if !long_name.is_empty() { h.name = move long_name }
+                if h.kind == 0 { h.kind = if h.name.len() > 0 && h.name[h.name.len() - 1] == '/' { '5' } else { '0' } }
+                t.start_file(h)?
+                return t.entry(mut flow, move h)?
+            },
+        }
+    }
+    fail TarStop.Bad
+}
+
+priv fn Tar.start_file(mut t: Tar, h: TarHeader) fails { TarStop } {
+    let size = if has_no_text(h.kind) { 0 } else { h.size }
+    if size < 0 { fail TarStop.Bad }
+    t.left = size.to_u64()
+    t.pad = (TAR_BLOCK - t.left % TAR_BLOCK) % TAR_BLOCK
+}
+
+priv fn has_no_text(kind: u8) -> bool { kind >= '1' && kind <= '6' }
+
+/// All of a file that only tells about the next one.
+priv fn Tar.special(mut t: Tar, mut flow: Flow) -> [u8] fails { TarStop } {
+    let len = std.num.min(t.left, MAX_SPECIAL + 1)
+    let at = t.at
+    // Go makes its buffer larger bit by bit, and reads as much as fits.
+    let room: u64 = 0
+    while t.at - at < len {
+        room = if room == 0 { 512 } else { go_capacity(room + (room + 768) / 4) }
+        let n = std.num.min(at + room, at + len) - t.at
+        let _ = t.take(mut flow, n, n, false)?
+    }
+    t.left -= len
+    if len > MAX_SPECIAL { fail TarStop.Bad }
+    t.text[at..at + len]
+}
+
+/// The sizes of memory that Go gives out for a buffer that grows from 512 bytes.
+priv fn go_capacity(n: u64) -> u64 {
+    for size in [896u64, 1408, 2048, 3072, 4096, 5376, 6912, 9472, 12_288, 16_384, 21_760, 28_672] { if n <= size { return size } }
+    (n + 8191) / 8192 * 8192
+}
+
+priv fn Tar.header(mut t: Tar, mut flow: Flow) -> TarHeader fails { TarStop } {
+    let block = t.take(mut flow, TAR_BLOCK, TAR_BLOCK, true)?
+    let b = t.text[block..block + TAR_BLOCK]
+    if is_zero(b) {
+        let second = t.take(mut flow, TAR_BLOCK, TAR_BLOCK, true)?
+        if is_zero(t.text[second..second + TAR_BLOCK]) { fail TarStop.End }
+        fail TarStop.Bad
+    }
+    let kind = tar_format(b)
+    if kind is .Unknown { fail TarStop.Bad }
+    let name = until_nul(b[0..100]).to_vec()
+    let mode = tar_number(b[100..108])?
+    let _ = tar_number(b[108..116])?
+    let _ = tar_number(b[116..124])?
+    let size = tar_number(b[124..136])?
+    let _ = tar_number(b[136..148])?
+    if !(kind is .Old) {
+        let _ = tar_number(b[329..337])?
+        let _ = tar_number(b[337..345])?
+        let prefix: Vec<u8> = []
+        match kind {
+            .Star => {
+                prefix = until_nul(b[345..476]).to_vec()
+                let _ = tar_number(b[476..488])?
+                let _ = tar_number(b[488..500])?
+            },
+            .Gnu => {
+                // Old versions of Go wrote a prefix where the times should be.
+                let fine = try {
+                    if b[345] != 0 { let _ = tar_number(b[345..357])? }
+                    if b[357] != 0 { let _ = tar_number(b[357..369])? }
+                    true
+                } catch { _ => false }
+                if !fine {
+                    prefix = until_nul(b[345..500]).to_vec()
+                    for c in prefix { if c >= 0x80 { fine = true } }
+                    if fine { prefix.clear() }
+                }
+            },
+            _ => { prefix = until_nul(b[345..500]).to_vec() },
+        }
+        if !prefix.is_empty() {
+            prefix.push('/')
+            for c in name { prefix.push(c) }
+            name = move prefix
+        }
+    }
+    TarHeader { name, kind: b[156], mode, size, block, pax: [] }
+}
+
+priv enum TarFormat { Unknown, Old, Ustar, Star, Gnu }
+
+priv fn tar_format(b: [u8]) -> TarFormat {
+    let sum: i64 = 0
+    let signed: i64 = 0
+    for i in 0u64..TAR_BLOCK {
+        let c = if i >= 148 && i < 156 { ' ' } else { b[i] }
+        sum += c.to_i64()
+        signed += if c >= 128 { c.to_i64() - 256 } else { c.to_i64() }
+    }
+    let told = try { tar_octal(b[148..156])? } catch { _ => return .Unknown }
+    if told != sum && told != signed { return .Unknown }
+    if same(b[257..263], b"ustar\0") { return if same(b[508..512], b"tar\0") { .Star } else { .Ustar } }
+    if same(b[257..265], b"ustar  \0") { .Gnu } else { .Old }
+}
+
+priv fn same(a: [u8], b: [u8]) -> bool { a == b }
+
+priv fn is_zero(b: [u8]) -> bool {
+    for c in b { if c != 0 { return false } }
+    true
+}
+
+priv fn until_nul(b: [u8]) -> [u8] { b[0..std.bytes.find_byte(b, 0, b.len(), 0)] }
+
+/// A number of a header: in base 256 when the first bit is set, octal otherwise.
+priv fn tar_number(b: [u8]) -> i64 fails { TarStop } {
+    if b[0] & 0x80 == 0 { return tar_octal(b)? }
+    let flip: u8 = if b[0] & 0x40 != 0 { 0xff } else { 0 }
+    let v: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i] ^ flip
+        if i == 0 { c &= 0x7f }
+        if v >> 56 > 0 { fail TarStop.Bad }
+        v = v << 8 | c.to_u64()
+    }
+    if v >> 63 > 0 { fail TarStop.Bad }
+    if flip != 0 { -1 - v.to_i64() } else { v.to_i64() }
+}
+
+@overflow(wrap)
+priv fn tar_octal(b: [u8]) -> i64 fails { TarStop } {
+    let from: u64 = 0
+    let to = b.len()
+    while from < to && (b[from] == ' ' || b[from] == 0) { from += 1 }
+    while to > from && (b[to - 1] == ' ' || b[to - 1] == 0) { to -= 1 }
+    if from == to { return 0 }
+    let v: u64 = 0
+    for c in until_nul(b[from..to]) {
+        if c < '0' || c > '7' || v >> 61 != 0 { fail TarStop.Bad }
+        v = v << 3 | (c - '0').to_u64()
+    }
+    v.to_i64()
+}
+
+/// Like Go's `strconv.ParseInt` with base 10.
+priv fn tar_decimal(b: [u8]) -> i64 fails { TarStop } {
+    let from: u64 = if b.len() > 0 && (b[0] == '-' || b[0] == '+') { 1 } else { 0 }
+    if from == b.len() { fail TarStop.Bad }
+    let most: u64 = if b[0] == '-' { 1 << 63 } else { (1 << 63) - 1 }
+    let v: u64 = 0
+    for c in b[from..b.len()] {
+        if c < '0' || c > '9' { fail TarStop.Bad }
+        let digit = (c - '0').to_u64()
+        if v > (most - digit) / 10 { fail TarStop.Bad }
+        v = v * 10 + digit
+    }
+    if b[0] != '-' { v.to_i64() } else if v == 1 << 63 { std.i64.MIN } else { -v.to_i64() }
+}
+
+priv fn parse_pax(b: [u8]) -> Vec<(Vec<u8>, Vec<u8>)> fails { TarStop } {
+    let out: Vec<(Vec<u8>, Vec<u8>)> = []
+    // The pieces of a sparse file in the oldest format.
+    let map: Vec<u8> = []
+    let numbers: u64 = 0
+    let at: u64 = 0
+    while at < b.len() {
+        let space = std.bytes.find_byte(b, at, b.len(), ' ')
+        if space == b.len() { fail TarStop.Bad }
+        let len = tar_decimal(b[at..space])?
+        if len < 5 || len.to_u64() > b.len() - at { fail TarStop.Bad }
+        let end = at + len.to_u64()
+        if end <= space + 1 || b[end - 1] != '\n' { fail TarStop.Bad }
+        let equals = std.bytes.find_byte(b, space + 1, end - 1, '=')
+        if equals == end - 1 || equals == space + 1 { fail TarStop.Bad }
+        let key: [u8] = b[space + 1..equals]
+        let value: [u8] = b[equals + 1..end - 1]
+        let named = same(key, b"path") || same(key, b"linkpath") || same(key, b"uname") || same(key, b"gname")
+        let checked = if named { value } else { key }
+        if until_nul(checked).len() < checked.len() { fail TarStop.Bad }
+        at = end
+        let offset = same(key, b"GNU.sparse.offset")
+        if offset || same(key, b"GNU.sparse.numbytes") {
+            if offset != (numbers % 2 == 0) || std.bytes.find_byte(value, 0, value.len(), ',') < value.len() { fail TarStop.Bad }
+            if numbers > 0 { map.push(',') }
+            for c in value { map.push(c) }
+            numbers += 1
+            continue
+        }
+        out.push((key.to_vec(), value.to_vec()))
+    }
+    if numbers > 0 { out.push((b"GNU.sparse.map".to_vec(), move map)) }
+    out
+}
+
+/// The last value of a key. Empty when there is none.
+priv fn TarHeader.get(h: view TarHeader, key: [u8]) -> [u8] from { h } {
+    let i = h.pax.len()
+    while i > 0 {
+        i -= 1
+        if h.pax[i].0.view_of() == key { return h.pax[i].1.view_of() }
+    }
+    b""
+}
+
+priv fn merge_pax(mut h: TarHeader, move pax: Vec<(Vec<u8>, Vec<u8>)>) fails { TarStop } {
+    h.pax = move pax
+    for key in [b"uid", b"gid"] {
+        let v = h.get(key)
+        if !v.is_empty() { let _ = tar_decimal(v)? }
+    }
+    for key in [b"atime", b"mtime", b"ctime"] {
+        let v = h.get(key)
+        if v.is_empty() { continue }
+        let dot = std.bytes.find_byte(v, 0, v.len(), '.')
+        let _ = tar_decimal(v[0..dot])?
+        if dot < v.len() { for c in v[dot + 1..v.len()] { if c < '0' || c > '9' { fail TarStop.Bad } } }
+    }
+    let size = h.get(b"size")
+    if !size.is_empty() { h.size = tar_decimal(size)? }
+    let name = h.get(b"path").to_vec()
+    if !name.is_empty() { h.name = move name }
+}
+
+priv fn Tar.entry(mut t: Tar, mut flow: Flow, move h: TarHeader) -> TarEntry fails { TarStop } {
+    let folder = h.kind == '5' || h.mode.to_u64() & 0xffff_f000 == 0o40000
+    let spans: Option<Vec<Extent>> = if h.kind == 'S' { .Some(t.old_spans(mut flow, mut h)?) } else { t.pax_spans(mut flow, mut h)? }
+    if spans is .Some(list) {
+        if has_no_text(h.kind) || !are_fine(list, h.size) { fail TarStop.Bad }
+        let to = std.num.min(t.at + t.left, t.text.len())
+        let (filled, end) = t.fill(list, h.size.to_u64(), to)
+        return TarEntry { name: h.name, folder, from: t.at, to, end, filled: .Some(filled) }
+    }
+    let to = std.num.min(t.at + t.left, t.text.len())
+    let end = End {}
+    if to - t.at < t.left { end = End { fault: cut_short(t.end.fault), late: t.end.late, if_short: t.end.if_short } } else if to == t.text.len() && t.end.late && !t.end.if_short { end = t.end.clone() }
+    // Go says the same thing again.
+    end.again = ""
+    if end.fault.is_empty() { end.late = true }
+    end.gulp = t.end.gulp
+    end.hold = t.end.hold
+    if t.end.sure < std.u64.MAX { end.sure = std.num.max(t.end.sure, t.at) - t.at }
+    if to - t.at < t.left {
+        end.holders = [f for f in t.end.holders]
+        end.start = t.end.start
+        end.before = t.text[t.at.saturating_sub(8)..t.at].to_vec()
+        end.raw = t.end.raw.clone()
+        end.raw_from = t.end.raw_from
+    }
+    TarEntry { name: h.name, folder, from: t.at, to, end, filled: .None }
+}
+
+/// The parts of a sparse file that aren't holes, in the old format of GNU tar.
+priv fn Tar.old_spans(mut t: Tar, mut flow: Flow, mut h: TarHeader) -> Vec<Extent> fails { TarStop } {
+    let b = t.text[h.block..h.block + TAR_BLOCK]
+    if !(tar_format(b) is .Gnu) { fail TarStop.Bad }
+    h.size = tar_number(b[483..495])?
+    let out: Vec<Extent> = []
+    let (at, count): (u64, u64) = (h.block + 386, 4)
+    while true {
+        for i in 0..count {
+            let e = at + i * 24
+            if t.text[e] == 0 { break }
+            out.push(Extent { from: tar_number(t.text[e..e + 12])?, len: tar_number(t.text[e + 12..e + 24])? })
+        }
+        if t.text[at + count * 24] == 0 { break }
+        at = t.take(mut flow, TAR_BLOCK, TAR_BLOCK, false)?
+        count = 21
+    }
+    out
+}
+
+/// The same for the newer formats, which are in the PAX headers.
+priv fn Tar.pax_spans(mut t: Tar, mut flow: Flow, mut h: TarHeader) -> Option<Vec<Extent>> fails { TarStop } {
+    let major = h.get(b"GNU.sparse.major")
+    let minor = h.get(b"GNU.sparse.minor")
+    let newest = same(major, b"1") && same(minor, b"0")
+    if !newest && !(same(major, b"0") && (same(minor, b"0") || same(minor, b"1"))) {
+        if !major.is_empty() || !minor.is_empty() || h.get(b"GNU.sparse.map").is_empty() { return .None }
+    }
+    let name = h.get(b"GNU.sparse.name").to_vec()
+    if !name.is_empty() { h.name = move name }
+    let size = h.get(b"GNU.sparse.size")
+    if size.is_empty() { size = h.get(b"GNU.sparse.realsize") }
+    if !size.is_empty() { h.size = tar_decimal(size)? }
+    let numbers: Vec<i64> = []
+    if newest {
+        // The numbers are at the start of the text, one a line, in whole blocks.
+        let from = t.at
+        let lines: u64 = 0
+        let want: u64 = 1
+        let line = from
+        while lines < want {
+            if t.at - from >= MAX_SPECIAL || t.left < TAR_BLOCK { fail TarStop.Bad }
+            let _ = t.take(mut flow, TAR_BLOCK, TAR_BLOCK, false)?
+            t.left -= TAR_BLOCK
+            while lines < want {
+                let stop = std.bytes.find_byte(t.text, line, t.at, '\n')
+                if stop == t.at { break }
+                let n = tar_decimal(t.text[line..stop])?
+                line = stop + 1
+                lines += 1
+                if want == 1 {
+                    if n < 0 || n > MAX_SPECIAL.to_i64() { fail TarStop.Bad }
+                    want = 1 + 2 * n.to_u64()
+                } else { numbers.push(n) }
+            }
+        }
+    } else {
+        let count = tar_decimal(h.get(b"GNU.sparse.numblocks"))?
+        let map = h.get(b"GNU.sparse.map")
+        let at: u64 = 0
+        while at < map.len() {
+            let stop = std.bytes.find_byte(map, at, map.len(), ',')
+            numbers.push(tar_decimal(map[at..stop])?)
+            if stop + 1 == map.len() { fail TarStop.Bad }
+            at = stop + 1
+        }
+        if count < 0 || numbers.len().to_i64() != 2 * count { fail TarStop.Bad }
+    }
+    .Some([Extent { from: numbers[2 * i], len: numbers[2 * i + 1] } for i in 0..numbers.len() / 2])
+}
+
+priv fn are_fine(spans: Vec<Extent>, size: i64) -> bool {
+    if size < 0 { return false }
+    let last: i64 = 0
+    for s in spans {
+        if s.from < 0 || s.len < 0 || s.from > std.i64.MAX - s.len || s.from + s.len > size || last > s.from { return false }
+        last = s.from + s.len
+    }
+    true
+}
+
+/// Write a sparse file out. Its parts are in the archive one after another, up to `to`.
+priv fn Tar.fill(t: Tar, spans: Vec<Extent>, size: u64, to: u64) -> (Vec<u8>, End) {
+    let out: Vec<u8> = []
+    let at = t.at
+    for s in spans {
+        if s.len == 0 { continue }
+        let from = s.from.to_u64()
+        if from > MAX_SPARSE { break }
+        out.resize_u8(from, 0)
+        let end = std.num.min(at + s.len.to_u64(), to)
+        for c in t.text[at..end] { out.push(c) }
+        if end - at < s.len.to_u64() {
+            let missing = if t.left > to - t.at { cut_short(t.end.fault) } else { "archive/tar: sparse file references non-existent data" }
+            return (out, End { fault: missing, late: true })
+        }
+        at = end
+    }
+    out.resize_u8(std.num.min(std.num.max(size, out.len()), std.num.max(MAX_SPARSE, out.len())), 0)
+    if t.at + t.left > at { (out, End { fault: "archive/tar: sparse file contains unreferenced data", late: true }) } else { (out, End { late: true }) }
+}

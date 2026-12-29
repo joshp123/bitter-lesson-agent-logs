@@ -1,0 +1,616 @@
+namespace cmd
+
+// Thin Unix CLI over the `bitter_logs` library.
+// Supports compiled Blood config-as-code, compiled binary Protobuf (`--config-pb`)
+// from typed Nix modules, and direct Unix flags. Zero TOML.
+
+priv fn write_out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(s).view_of())?
+}
+
+priv fn write_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn emit_telemetry_best_effort(
+    report: bitter_logs.TelemetryReport,
+    jsonl_path: str,
+) needs { bitter_logs.Native, std.sys.Stdio } {
+    bitter_logs.emit_telemetry(report, jsonl_path) catch {
+        bitter_logs.Error { message, .. } => write_err("telemetry warning: ${message}")
+    }
+}
+
+priv fn print_out_or_warn(s: str) needs { std.sys.Stdio } {
+    write_out(s) catch {
+        std.sys.IoError { path, .. } => write_err("stdout write failed: ${path}")
+    }
+}
+
+priv fn usage_text() -> str {
+    "bitter-logs (Blood v0.0.25) - composable lossless agent log archive primitives\n\nCommands:\n  init        --repo DIR\n  capture     --repo DIR --stream ID --root NAME=PATH [--root ...] [--pack-mb N] [--window-log N] [--min-free-mb N] [--max-spool-mb N] [--no-sqlite-deltas] [--telemetry-jsonl FILE]\n              or: capture --config-pb FILE\n  replicate   --from DIR --to DIR|ssh://DEST/REPO [--to ...] [--remote-bin BIN] [--ssh-port N] [--stream ID] [--prune-spool] [--min-targets N] [--repair] [--telemetry-jsonl FILE]\n  serve-stdio --repo DIR\n  read        --repo DIR --list\n  read        --repo DIR --stream ID [--seq N] --out DIR [--overwrite] [--allow-gaps] [--skip-sqlite-check] [--telemetry-jsonl FILE]\n  read        --repo DIR --stream ID [--seq N] --file RELPATH [--allow-gaps] [--skip-sqlite-check]\n  verify      --repo DIR [--stream ID] [--telemetry-jsonl FILE]\n  project     --repo DIR --out DIR [--stream ID]... [--human-label LABEL] [--timezone IANA] [--compress-tool-output] [--telemetry-jsonl FILE]\n"
+}
+
+priv fn cmd_init(args: [str]) -> u8 needs { bitter_logs.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let repo_dir = ""
+    let i: u64 = 1
+    while i < args.len {
+        if args[i] == "--repo" && i + 1 < args.len {
+            repo_dir = args[i + 1].clone()
+            i += 2
+        } else {
+            write_err("error: unknown init arg: ${args[i]}\n")
+            return 2u8
+        }
+    }
+    if repo_dir.is_empty() {
+        write_err("error: init requires --repo\n")
+        return 2u8
+    }
+    bitter_logs.init_repo(repo_dir) catch {
+        bitter_logs.Error { message, .. } => {
+            write_err("init failed: ${message}\n")
+            return 1u8
+        }
+    }
+    let rid = bitter_logs.store_repo_id(repo_dir) catch {
+        bitter_logs.Error { message, .. } => {
+            write_err("init read REPO_ID failed: ${message}\n")
+            return 1u8
+        }
+    }
+    print_out_or_warn("initialized repo=${repo_dir} repo_id=${rid}\n")
+    0u8
+}
+
+priv fn parse_u64_flag(val: str) -> Option<u64> {
+    let out: Option<u64> = try std.num.parse_u64(val)
+    out
+}
+
+priv fn parse_root_arg(spec: str) -> Option<bitter_logs.RootSpec> {
+    let eq_res = try spec.find("=")
+    let .Ok(eq) = eq_res else { return .None }
+    let name = spec[0..eq]
+    let path = spec[eq + 1..spec.len()]
+    if !bitter_logs.is_valid_segment(name) || path.is_empty() {
+        return .None
+    }
+    .Some(bitter_logs.RootSpec { name: name.clone(), path: path.clone() })
+}
+
+priv fn parse_target_spec(spec: str, remote_bin: str, port: u32) -> Option<bitter_logs.ReplicationTarget> {
+    if !spec.starts_with("ssh://") {
+        if spec.is_empty() {
+            return .None
+        }
+        return .Some(.LocalDir { path: spec.clone() })
+    }
+    let rest = spec[6..spec.len()]
+    let slash_res = try rest.find("/")
+    let .Ok(slash) = slash_res else { return .None }
+    let dest = rest[0..slash]
+    let remote_repo = rest[slash..rest.len()]
+    if dest.is_empty() || remote_repo.is_empty() {
+        return .None
+    }
+    .Some(.Ssh {
+        target: bitter_logs.SshTarget {
+            destination: dest.clone(),
+            remote_repo: remote_repo.clone(),
+            remote_bin: remote_bin.clone(),
+            port: port,
+        },
+    })
+}
+
+priv fn cmd_capture(args: [str]) -> u8 needs { bitter_logs.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let config_pb = ""
+    let repo_dir = ""
+    let stream_id = ""
+    let roots: Vec<bitter_logs.RootSpec> = []
+    let pack_mb: u64 = 32
+    let window_log: u32 = 23u32
+    let zstd_level: u32 = 3u32
+    let min_free_mb: u64 = 0
+    let max_spool_mb: u64 = 0
+    let sqlite_deltas = true
+    let telemetry_jsonl = ""
+
+    let i: u64 = 1
+    while i < args.len {
+        let a = args[i]
+        if a == "--config-pb" && i + 1 < args.len {
+            config_pb = args[i + 1].clone()
+            i += 2
+        } else if a == "--repo" && i + 1 < args.len {
+            repo_dir = args[i + 1].clone()
+            i += 2
+        } else if a == "--stream" && i + 1 < args.len {
+            stream_id = args[i + 1].clone()
+            i += 2
+        } else if a == "--root" && i + 1 < args.len {
+            let .Some(rt) = parse_root_arg(args[i + 1]) else {
+                write_err("error: --root expects NAME=PATH\n")
+                return 2u8
+            }
+            roots.push(rt)
+            i += 2
+        } else if a == "--pack-mb" && i + 1 < args.len {
+            let .Some(mb) = parse_u64_flag(args[i + 1]) else {
+                write_err("error: invalid --pack-mb\n")
+                return 2u8
+            }
+            pack_mb = mb
+            i += 2
+        } else if a == "--window-log" && i + 1 < args.len {
+            let .Some(wl) = parse_u64_flag(args[i + 1]) else {
+                write_err("error: invalid --window-log\n")
+                return 2u8
+            }
+            window_log = wl.to_u32()
+            i += 2
+        } else if a == "--zstd-level" && i + 1 < args.len {
+            let .Some(lv) = parse_u64_flag(args[i + 1]) else {
+                write_err("error: invalid --zstd-level\n")
+                return 2u8
+            }
+            zstd_level = lv.to_u32()
+            i += 2
+        } else if a == "--min-free-mb" && i + 1 < args.len {
+            let .Some(mb) = parse_u64_flag(args[i + 1]) else {
+                write_err("error: invalid --min-free-mb\n")
+                return 2u8
+            }
+            min_free_mb = mb
+            i += 2
+        } else if a == "--max-spool-mb" && i + 1 < args.len {
+            let .Some(mb) = parse_u64_flag(args[i + 1]) else {
+                write_err("error: invalid --max-spool-mb\n")
+                return 2u8
+            }
+            max_spool_mb = mb
+            i += 2
+        } else if a == "--no-sqlite-deltas" {
+            sqlite_deltas = false
+            i += 1
+        } else if a == "--telemetry-jsonl" && i + 1 < args.len {
+            telemetry_jsonl = args[i + 1].clone()
+            i += 2
+        } else {
+            write_err("error: unknown capture arg: ${a}\n")
+            return 2u8
+        }
+    }
+
+    let cfg = if !config_pb.is_empty() {
+        let raw = std.sys.Fs.read(config_pb) catch {
+            std.sys.IoError { path, .. } => {
+                write_err("error: failed to read config-pb: ${path}\n")
+                return 1u8
+            }
+        }
+        bitter_logs.decode_archive_config(raw.view_of()) catch {
+            proto.Error { .. } => {
+                write_err("error: invalid protobuf ArchiveConfig\n")
+                return 1u8
+            }
+        }
+    } else {
+        bitter_logs.ArchiveConfig {
+            stream_id: stream_id,
+            repo_dir: repo_dir,
+            roots: roots,
+            pack_policy: bitter_logs.PackPolicy {
+                target_pack_bytes: pack_mb * 1_048_576u64,
+                zstd_level: zstd_level,
+                zstd_window_log: window_log,
+                min_free_bytes: min_free_mb * 1_048_576u64,
+                max_spool_bytes: max_spool_mb * 1_048_576u64,
+            },
+            sqlite_page_deltas: sqlite_deltas,
+            telemetry: bitter_logs.TelemetryPolicy {
+                enabled: true,
+                jsonl_path: telemetry_jsonl,
+            },
+        }
+    }
+
+    let (commit_res, report) = bitter_logs.run_capture_with_report(cfg)
+    if cfg.telemetry.enabled {
+        emit_telemetry_best_effort(report, cfg.telemetry.jsonl_path)
+    }
+    let commit = match commit_res {
+        .Ok(c) => c
+        .Err(bitter_logs.Error { message, .. }) => {
+            write_err("capture failed: ${message}\n")
+            return 1u8
+        }
+    }
+    print_out_or_warn("committed stream=${cfg.stream_id} seq=${commit.sequence} digest=${commit.committed_digest}\n")
+    0u8
+}
+
+priv fn cmd_replicate(args: [str]) -> u8 needs { bitter_logs.Native, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let from_repo = ""
+    let targets: Vec<bitter_logs.ReplicationTarget> = []
+    let default_remote_bin = "bitter-logs"
+    let default_ssh_port: u32 = 0u32
+    let stream_filter = ""
+    let prune_spool = false
+    let repair_all = false
+    let min_targets: u64 = 1u64
+    let telemetry_jsonl = ""
+
+    let i: u64 = 1
+    while i < args.len {
+        let a = args[i]
+        if a == "--from" && i + 1 < args.len {
+            from_repo = args[i + 1].clone()
+            i += 2
+        } else if a == "--to" && i + 1 < args.len {
+            let raw_t = args[i + 1]
+            let .Some(parsed) = parse_target_spec(raw_t, default_remote_bin, default_ssh_port) else {
+                write_err("error: invalid target URI: ${raw_t}\n")
+                return 2u8
+            }
+            targets.push(parsed)
+            i += 2
+        } else if a == "--remote-bin" && i + 1 < args.len {
+            let val = args[i + 1].clone()
+            if !targets.is_empty() {
+                let last_idx = targets.len() - 1u64
+                if targets[last_idx] is .Ssh { target } {
+                    let updated = target.clone()
+                    updated.remote_bin = val
+                    targets[last_idx] = .Ssh { target: updated }
+                } else {
+                    default_remote_bin = val
+                }
+            } else {
+                default_remote_bin = val
+            }
+            i += 2
+        } else if a == "--ssh-port" && i + 1 < args.len {
+            let .Some(p) = parse_u64_flag(args[i + 1]) else {
+                write_err("error: invalid --ssh-port\n")
+                return 2u8
+            }
+            let p32 = p.to_u32()
+            if !targets.is_empty() {
+                let last_idx = targets.len() - 1u64
+                if targets[last_idx] is .Ssh { target } {
+                    let updated = target.clone()
+                    updated.port = p32
+                    targets[last_idx] = .Ssh { target: updated }
+                } else {
+                    default_ssh_port = p32
+                }
+            } else {
+                default_ssh_port = p32
+            }
+            i += 2
+        } else if a == "--stream" && i + 1 < args.len {
+            stream_filter = args[i + 1].clone()
+            i += 2
+        } else if a == "--prune-spool" {
+            prune_spool = true
+            i += 1
+        } else if a == "--min-targets" && i + 1 < args.len {
+            let .Some(mt) = parse_u64_flag(args[i + 1]) else {
+                write_err("error: invalid --min-targets\n")
+                return 2u8
+            }
+            min_targets = mt
+            i += 2
+        } else if a == "--repair" {
+            repair_all = true
+            i += 1
+        } else if a == "--telemetry-jsonl" && i + 1 < args.len {
+            telemetry_jsonl = args[i + 1].clone()
+            i += 2
+        } else {
+            write_err("error: unknown replicate arg: ${a}\n")
+            return 2u8
+        }
+    }
+
+    if from_repo.is_empty() || targets.is_empty() {
+        write_err("error: replicate requires --from and at least one --to\n")
+        return 2u8
+    }
+
+    let (summary, report) = bitter_logs.replicate_to_targets_with_mode(
+        from_repo,
+        targets.view_of(),
+        stream_filter,
+        bitter_logs.ReplicateMode { prune_spool: prune_spool, repair_all: repair_all, min_targets: min_targets },
+    ) catch {
+        bitter_logs.Error { message, .. } => {
+            write_err("replicate failed: ${message}\n")
+            return 1u8
+        }
+    }
+    emit_telemetry_best_effort(report, telemetry_jsonl)
+    print_out_or_warn("replicated packs_checked=${summary.packs_checked} packs_transferred=${summary.packs_transferred} manifests_committed=${summary.manifests_committed} manifests_skipped=${summary.manifests_already_present} spool_pruned=${summary.spool_packs_pruned}\n")
+    0u8
+}
+
+priv fn cmd_serve_stdio(args: [str]) -> u8 needs { bitter_logs.Native, std.sys.Fs, std.sys.Stdio } {
+    let repo_dir = ""
+    let i: u64 = 1
+    while i < args.len {
+        if args[i] == "--repo" && i + 1 < args.len {
+            repo_dir = args[i + 1].clone()
+            i += 2
+        } else {
+            write_err("error: unknown serve-stdio arg: ${args[i]}\n")
+            return 2u8
+        }
+    }
+    if repo_dir.is_empty() {
+        write_err("error: serve-stdio requires --repo\n")
+        return 2u8
+    }
+    bitter_logs.run_serve_stdio(repo_dir) catch {
+        bitter_logs.Error { message, .. } => {
+            write_err("serve-stdio failed: ${message}\n")
+            return 1u8
+        }
+    }
+    0u8
+}
+
+priv fn cmd_read(args: [str]) -> u8 needs { bitter_logs.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let repo_dir = ""
+    let stream_id = ""
+    let seq_opt: Option<u64> = .None
+    let out_dir = ""
+    let rel_file = ""
+    let list_mode = false
+    let allow_gaps = false
+    let overwrite = false
+    let skip_sqlite_check = false
+    let telemetry_jsonl = ""
+
+    let i: u64 = 1
+    while i < args.len {
+        let a = args[i]
+        if a == "--repo" && i + 1 < args.len {
+            repo_dir = args[i + 1].clone()
+            i += 2
+        } else if a == "--stream" && i + 1 < args.len {
+            stream_id = args[i + 1].clone()
+            i += 2
+        } else if a == "--seq" && i + 1 < args.len {
+            let .Some(s) = parse_u64_flag(args[i + 1]) else {
+                write_err("error: invalid --seq\n")
+                return 2u8
+            }
+            seq_opt = .Some(s)
+            i += 2
+        } else if a == "--out" && i + 1 < args.len {
+            out_dir = args[i + 1].clone()
+            i += 2
+        } else if a == "--file" && i + 1 < args.len {
+            rel_file = args[i + 1].clone()
+            i += 2
+        } else if a == "--list" {
+            list_mode = true
+            i += 1
+        } else if a == "--allow-gaps" {
+            allow_gaps = true
+            i += 1
+        } else if a == "--overwrite" {
+            overwrite = true
+            i += 1
+        } else if a == "--skip-sqlite-check" {
+            skip_sqlite_check = true
+            i += 1
+        } else if a == "--telemetry-jsonl" && i + 1 < args.len {
+            telemetry_jsonl = args[i + 1].clone()
+            i += 2
+        } else {
+            write_err("error: unknown read arg: ${a}\n")
+            return 2u8
+        }
+    }
+
+    if repo_dir.is_empty() {
+        write_err("error: read requires --repo\n")
+        return 2u8
+    }
+
+    if list_mode {
+        let streams = bitter_logs.list_streams(repo_dir) catch {
+            bitter_logs.Error { message, .. } => {
+                write_err("read list failed: ${message}\n")
+                return 1u8
+            }
+        }
+        for s in streams {
+            let ms = bitter_logs.list_stream_manifests(repo_dir, s) catch {
+                bitter_logs.Error { message, .. } => {
+                    write_err("read list failed: ${message}\n")
+                    return 1u8
+                }
+            }
+            for m in ms {
+                print_out_or_warn("stream=${s} epoch=${m.writer_epoch} seq=${m.sequence} entries=${m.batch.entries.len()} gaps=${m.batch.gaps.len()} digest=${m.digest}\n")
+            }
+        }
+        return 0u8
+    }
+
+    if stream_id.is_empty() {
+        write_err("error: read requires --stream\n")
+        return 2u8
+    }
+
+    let read_policy = bitter_logs.ExtractPolicy {
+        allow_gaps: allow_gaps,
+        overwrite: overwrite,
+        skip_sqlite_check: skip_sqlite_check,
+    }
+
+    if !rel_file.is_empty() {
+        let (bytes, report) = bitter_logs.read_file_bytes_with_policy(repo_dir, stream_id, seq_opt, rel_file, read_policy) catch {
+            bitter_logs.Error { message, .. } => {
+                write_err("read failed: ${message}\n")
+                return 1u8
+            }
+        }
+        emit_telemetry_best_effort(report, telemetry_jsonl)
+        std.sys.Stdio.write_out_no_sigpipe(bytes.view_of()) catch {
+            std.sys.IoError { .. } => return 1u8
+        }
+        return 0u8
+    }
+
+    if out_dir.is_empty() {
+        write_err("error: read requires --list, --out DIR, or --file RELPATH\n")
+        return 2u8
+    }
+
+    let (count, report) = bitter_logs.read_extract_generation_with_policy(
+        repo_dir,
+        stream_id,
+        seq_opt,
+        out_dir,
+        read_policy,
+    ) catch {
+        bitter_logs.Error { message, .. } => {
+            write_err("read extract failed: ${message}\n")
+            return 1u8
+        }
+    }
+    emit_telemetry_best_effort(report, telemetry_jsonl)
+    print_out_or_warn("restored entries=${count} out=${out_dir}\n")
+    0u8
+}
+
+priv fn cmd_verify(args: [str]) -> u8 needs { bitter_logs.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let repo_dir = ""
+    let stream_filter = ""
+    let telemetry_jsonl = ""
+    let i: u64 = 1
+    while i < args.len {
+        let a = args[i]
+        if a == "--repo" && i + 1 < args.len {
+            repo_dir = args[i + 1].clone()
+            i += 2
+        } else if a == "--stream" && i + 1 < args.len {
+            stream_filter = args[i + 1].clone()
+            i += 2
+        } else if a == "--telemetry-jsonl" && i + 1 < args.len {
+            telemetry_jsonl = args[i + 1].clone()
+            i += 2
+        } else {
+            write_err("error: unknown verify arg: ${a}\n")
+            return 2u8
+        }
+    }
+    if repo_dir.is_empty() {
+        write_err("error: verify requires --repo\n")
+        return 2u8
+    }
+    let (summary, report) = bitter_logs.verify_repository(repo_dir, stream_filter) catch {
+        bitter_logs.Error { message, .. } => {
+            write_err("verify FAILED: ${message}\n")
+            return 1u8
+        }
+    }
+    emit_telemetry_best_effort(report, telemetry_jsonl)
+    print_out_or_warn("verify OK: streams=${summary.streams_verified} manifests=${summary.manifests_verified} packs=${summary.packs_verified} files=${summary.files_verified} sqlite_dbs=${summary.sqlite_dbs_verified} gaps=${summary.gaps_observed}\n")
+    0u8
+}
+
+priv fn cmd_project(args: [str]) -> u8 needs { bitter_logs.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let repo_dir = ""
+    let out_dir = ""
+    let stream_filters: Vec<str> = []
+    let human_label = "human"
+    let timezone = ""
+    let compress_tool_output = false
+    let telemetry_jsonl = ""
+    let i: u64 = 1
+    while i < args.len {
+        let a = args[i]
+        if a == "--repo" && i + 1 < args.len {
+            repo_dir = args[i + 1].clone()
+            i += 2
+        } else if a == "--out" && i + 1 < args.len {
+            out_dir = args[i + 1].clone()
+            i += 2
+        } else if a == "--stream" && i + 1 < args.len {
+            stream_filters.push(args[i + 1].clone())
+            i += 2
+        } else if a == "--human-label" && i + 1 < args.len {
+            human_label = args[i + 1].clone()
+            i += 2
+        } else if a == "--timezone" && i + 1 < args.len {
+            timezone = args[i + 1].clone()
+            i += 2
+        } else if a == "--compress-tool-output" {
+            compress_tool_output = true
+            i += 1
+        } else if a == "--telemetry-jsonl" && i + 1 < args.len {
+            telemetry_jsonl = args[i + 1].clone()
+            i += 2
+        } else {
+            write_err("error: unknown project arg: ${a}\n")
+            return 2u8
+        }
+    }
+    if repo_dir.is_empty() || out_dir.is_empty() {
+        write_err("error: project requires --repo and --out\n")
+        return 2u8
+    }
+    let (summary, report) = bitter_logs.run_project_with_options(
+        repo_dir,
+        out_dir,
+        bitter_logs.ProjectOptions {
+            stream_filters: stream_filters,
+            human_label: human_label,
+            timezone: timezone,
+            compress_tool_output: compress_tool_output,
+        },
+    ) catch {
+        bitter_logs.Error { message, .. } => {
+            write_err("project failed: ${message}\n")
+            return 1u8
+        }
+    }
+    emit_telemetry_best_effort(report, telemetry_jsonl)
+    print_out_or_warn("projected streams=${summary.streams_processed} batches=${summary.batches_processed} files=${summary.files_projected} withheld=${summary.files_withheld_unknown} secrets_masked=${summary.secrets_masked}\n")
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, bitter_logs.Native } {
+        let args = std.os.args()
+        if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+            print_out_or_warn(usage_text())
+            return 0u8
+        }
+        let sub = args[0]
+        if sub == "init" {
+            return cmd_init(args.view_of())
+        } else if sub == "capture" {
+            return cmd_capture(args.view_of())
+        } else if sub == "replicate" {
+            return cmd_replicate(args.view_of())
+        } else if sub == "serve-stdio" {
+            return cmd_serve_stdio(args.view_of())
+        } else if sub == "read" {
+            return cmd_read(args.view_of())
+        } else if sub == "verify" {
+            return cmd_verify(args.view_of())
+        } else if sub == "project" {
+            return cmd_project(args.view_of())
+        } else {
+            write_err("error: unknown subcommand: ${sub}\n\n${usage_text()}")
+            return 2u8
+        }
+    }
+}

@@ -1,0 +1,999 @@
+namespace bitter_logs
+
+// Generic JSONL/JSON text extraction matching Go `record_text.go`:
+// walks every text field except named bookkeeping metadata so new app schemas
+// (Codex `item_completed`, pi, Claude Desktop, future agent log formats) are
+// projected automatically without hardcoded per-app branches.
+
+pub struct RecordTextBlock {
+    pub role: str
+    pub text: str
+    pub is_echo: bool
+}
+
+pub struct T3TextSeg {
+    pub text: str
+    pub is_quote: bool
+}
+
+pub fn is_record_type_with_no_text(t: str) -> bool {
+    t == "api-request"
+        || t == "token_count"
+        || t == "token_usage_record"
+        || t == "mode"
+        || t == "atis-latch"
+}
+
+pub fn is_record_type_replay(t: str) -> bool {
+    t == "compacted" || t == "api-request-blob" || t == "session_meta" || t == "CHECKPOINT"
+}
+
+priv fn is_codex_event_echo_type(t: str) -> bool {
+    t == "item_completed"
+        || t == "agent_message"
+        || t == "user_message"
+        || t == "agent_reasoning"
+}
+
+priv fn is_key_skipped_at_any_depth(k: str) -> bool {
+    k == "type"
+        || k == "id"
+        || k == "uuid"
+        || k == "parentUuid"
+        || k == "parentId"
+        || k == "signature"
+        || k == "encrypted_content"
+        || k == "thinkingSignature"
+        || k == "partialJson"
+        || k == "call_id"
+        || k == "tool_use_id"
+        || k == "hash"
+        || k == "digests"
+        || k == "betas"
+        || k == "cacheControl"
+        || k == "toolUseResult"
+        || k == "tool_use_result"
+        || k == "wireToolInputs"
+        || k == "mcpMeta"
+        || k == "refSnapshot"
+        || k == "ref"
+        || k == "wireRef"
+        || k == "started_at_ms"
+        || k == "completed_at_ms"
+        || k == "process_id"
+        || k == "ordinal"
+}
+
+priv fn is_envelope_metadata_key(k: str) -> bool {
+    k == "requestId"
+        || k == "requestRef"
+        || k == "tail"
+        || k == "timestamp"
+        || k == "sessionId"
+        || k == "cwd"
+        || k == "version"
+        || k == "gitBranch"
+        || k == "userType"
+        || k == "entrypoint"
+        || k == "promptId"
+        || k == "isSidechain"
+        || k == "requestedModel"
+        || k == "model"
+        || k == "usage"
+        || k == "stop_reason"
+        || k == "stop_sequence"
+        || k == "sourceToolAssistantUUID"
+        || k == "leafUuid"
+        || k == "originator"
+        || k == "cli_version"
+        || k == "instructions_hash"
+        || k == "agentId"
+        || k == "shapeHash"
+        || k == "requestDigest"
+        || k == "role"
+        || k == "effort"
+        || k == "perTurnEffort"
+        || k == "advisorModel"
+        || k == "service_tier"
+        || k == "inference_geo"
+        || k == "speed"
+        || k == "ttl"
+        || k == "promptCacheRequested"
+        || k == "attributionAgent"
+        || k == "attributionMcpServer"
+        || k == "attributionMcpTool"
+        || k == "attributionSkill"
+        || k == "permissionDecision"
+        || k == "serverClassifierContext"
+        || k == "serverClassifierRequest"
+        || k == "madeBy"
+        || k == "input_transformations"
+        || k == "apiBlockIndex"
+        || k == "slug"
+        || k == "renderedRole"
+        || k == "thinkingDisplay"
+        || k == "thinkingDurationMs"
+        || k == "toolInputStreamMs"
+        || k == "responseId"
+        || k == "sandboxed"
+        || k == "isMeta"
+        || k == "isCompactSummary"
+        || k == "isVisibleInTranscriptOnly"
+        || k == "toolCallId"
+        || k == "stopReason"
+        || k == "api"
+        || k == "provider"
+        || k == "_audit_hmac"
+        || k == "_audit_timestamp"
+        || k == "session_id"
+        || k == "parent_tool_use_id"
+        || k == "step_index"
+        || k == "source"
+        || k == "status"
+        || k == "created_at"
+        || k == "input_tokens"
+        || k == "cache_read_tokens"
+        || k == "output_tokens"
+}
+
+priv fn is_prose_key(k: str) -> bool {
+    k == "text"
+        || k == "content"
+        || k == "message"
+        || k == "output"
+        || k == "aggregated_output"
+        || k == "stdout"
+        || k == "stderr"
+        || k == "result"
+        || k == "summary"
+        || k == "summary_text"
+        || k == "thinking"
+        || k == "reasoning"
+        || k == "raw_content"
+        || k == "description"
+        || k == "prompt"
+        || k == "lastPrompt"
+        || k == "arguments"
+        || k == "input"
+        || k == "rendered"
+        || k == "payload"
+        || k == "item"
+        || k == "details"
+        || k == "attachment"
+        || k == "data"
+        || k == "error"
+}
+
+priv fn role_of_content_type(ct: str) -> Option<str> {
+    if ct == "tool_use" || ct == "toolCall" || ct == "function_call" || ct == "custom_tool_call" {
+        return .Some("tool-call")
+    }
+    if ct == "tool_result" || ct == "function_call_output" || ct == "custom_tool_call_output" {
+        return .Some("tool-output")
+    }
+    if ct == "thinking" || ct == "reasoning" {
+        return .Some("reasoning")
+    }
+    if ct == "CommandExecution" || ct == "McpToolCall" || ct == "FileChange" {
+        return .Some("tool-output")
+    }
+    if ct == "Reasoning" {
+        return .Some("reasoning")
+    }
+    if ct == "AgentMessage" {
+        return .Some("assistant")
+    }
+    if ct == "UserMessage" {
+        return .Some("user")
+    }
+    .None
+}
+
+priv fn role_named_differently_by_app(r: str) -> Option<str> {
+    if r == "toolResult" {
+        return .Some("tool-output")
+    }
+    if r == "agent_message" || r == "PLANNER_RESPONSE" {
+        return .Some("assistant")
+    }
+    if r == "user_message" || r == "USER_INPUT" {
+        return .Some("user")
+    }
+    if r == "agent_reasoning" {
+        return .Some("reasoning")
+    }
+    if r == "GENERIC" {
+        return .Some("tool-output")
+    }
+    if r == "SYSTEM_MESSAGE" {
+        return .Some("system")
+    }
+    if r == "ERROR_MESSAGE" {
+        return .Some("error")
+    }
+    if r == "CHECKPOINT" {
+        return .Some("compacted")
+    }
+    .None
+}
+
+pub fn is_conversation_role(role: str) -> bool {
+    let base = if role.starts_with("quoted-by-") {
+        role[10..role.len()]
+    } else {
+        role
+    }
+    base == "user"
+        || base == "assistant"
+        || base == "reasoning"
+        || base == "tool-call"
+        || base == "queue-operation"
+        || base == "working-folder"
+        || base == "compaction"
+        || base == "compaction-summary"
+}
+
+pub fn is_projectable_session_log(rel_path: str) -> bool {
+    let slash_res = try rel_path.find("/")
+    let app_folder = match slash_res {
+        .Ok(idx) => rel_path[0..idx]
+        .Err(_) => ""
+    }
+    let parts = rel_path.split("/")
+    let name = if parts.is_empty() { rel_path } else { parts[parts.len() - 1u64] }
+    if app_folder.starts_with("@") {
+        return false
+    }
+    if app_folder.starts_with("antigravity-") && app_folder.ends_with("-brain") {
+        return name == "transcript_full.jsonl"
+    }
+    name.ends_with(".jsonl") || name.ends_with(".jsonl.zst")
+}
+
+pub fn is_copied_tool_file(rel_path: str) -> bool {
+    if rel_path.starts_with("@") {
+        return false
+    }
+    let slashed = "/${rel_path}"
+    if slashed.contains("/tool-results/") {
+        return rel_path.ends_with(".txt") || rel_path.ends_with(".json")
+    }
+    if slashed.contains("/.pi-agent-browser-artifacts/")
+        || slashed.contains("/claude-desktop-claude-code-sessions/")
+        || (slashed.contains("/claude-desktop-local-agent-mode-sessions/") && slashed.contains("/.claude/tasks/"))
+    {
+        return rel_path.ends_with(".json")
+    }
+    if slashed.contains("/.system_generated/steps/") {
+        return rel_path.ends_with(".txt")
+    }
+    if slashed.contains("/.system_generated/tasks/") {
+        return rel_path.ends_with(".log")
+    }
+    false
+}
+
+// Removes ASCII control bytes (< 0x20 except \t and \n, plus 0x7f — including NUL \0
+// and \r) so `rg` never classifies a projected file as binary and hides matches.
+pub fn remove_control_characters(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let has_ctrl = for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if (b < 0x20u8 && b != 0x09u8 && b != 0x0au8) || b == 0x7fu8 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_ctrl {
+        return text.clone()
+    }
+    let out = Vec.with_capacity<u8>(bytes.len())
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if (b < 0x20u8 && b != 0x09u8 && b != 0x0au8) || b == 0x7fu8 {
+            continue
+        }
+        out.push(b)
+    }
+    match (try std.text.from_utf8(out)).ok() {
+        .Some(s) => s
+        .None => text.clone()
+    }
+}
+
+pub fn clean_block_text(text: str) -> str {
+    remove_control_characters(text).trim().clone()
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= 0x30u8 && b <= 0x39u8)
+        || (b >= 0x61u8 && b <= 0x66u8)
+        || (b >= 0x41u8 && b <= 0x46u8)
+}
+
+// Matches UUID (8-4-4-4-12 hex) or >= 16 contiguous hex chars (opaque IDs/hashes).
+pub fn is_identifier_only_string(text: str) -> bool {
+    let t = text.trim()
+    let bytes = std.bytes.of_str(t)
+    let n = bytes.len()
+    if n == 36u64
+        && bytes[8] == 0x2du8
+        && bytes[13] == 0x2du8
+        && bytes[18] == 0x2du8
+        && bytes[23] == 0x2du8
+    {
+        let ok_uuid = for i in 0u64..36u64 {
+            if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+                continue
+            }
+            if !is_ascii_hex(bytes[i]) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok_uuid {
+            return true
+        }
+    }
+    if n >= 16u64 {
+        let all_hex = for i in 0u64..n {
+            if !is_ascii_hex(bytes[i]) {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_hex {
+            return true
+        }
+    }
+    false
+}
+
+priv fn prefix_bytes_contains(text: str, max_prefix: u64, needle: str) -> bool {
+    let bytes = std.bytes.of_str(text)
+    let limit = if bytes.len() < max_prefix { bytes.len() } else { max_prefix }
+    let nbytes = std.bytes.of_str(needle)
+    if nbytes.len() == 0u64 || limit < nbytes.len() {
+        return false
+    }
+    let end = limit - nbytes.len() + 1u64
+    let first = nbytes[0]
+    for i in 0u64..end {
+        if bytes[i] != first {
+            continue
+        }
+        let matched = for j in 1u64..nbytes.len() {
+            if bytes[i + j] != nbytes[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+pub fn json_field_str(val: std.json.Value, key: str) -> str {
+    match val {
+        .Object { keys, values } => {
+            for idx in 0u64..keys.len() {
+                if keys[idx] == key {
+                    match values[idx] {
+                        .Str { value } => return value.clone()
+                        _ => return ""
+                    }
+                }
+            }
+            ""
+        }
+        _ => ""
+    }
+}
+
+pub fn json_field_bool(val: std.json.Value, key: str) -> bool {
+    match val {
+        .Object { keys, values } => {
+            for idx in 0u64..keys.len() {
+                if keys[idx] == key {
+                    match values[idx] {
+                        .Bool { value } => return value
+                        _ => return false
+                    }
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+pub fn json_field_opt(val: std.json.Value, key: str) -> Option<std.json.Value> {
+    match val {
+        .Object { keys, values } => {
+            for idx in 0u64..keys.len() {
+                if keys[idx] == key {
+                    return .Some(values[idx].clone())
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn is_compaction_record(record: std.json.Value) -> bool {
+    let t = json_field_str(record, "type")
+    t == "compacted" || (t == "system" && json_field_str(record, "subtype") == "compact_boundary")
+}
+
+pub fn is_codex_event_echo(record: std.json.Value) -> bool {
+    if json_field_str(record, "type") != "event_msg" {
+        return false
+    }
+    match record.get_view("payload") {
+        .Some(p) => is_codex_event_echo_type(json_field_str(p, "type"))
+        .None => false
+    }
+}
+
+priv fn is_codex_contextual_prefix(text: str) -> bool {
+    let t = text.trim()
+    t.starts_with("<environment_context>")
+        || t.starts_with("<user_instructions>")
+        || t.starts_with("# AGENTS.md instructions")
+        || t.starts_with("<skill>")
+}
+
+priv fn role_of_text_not_typed_by_human(record: std.json.Value) -> str {
+    let rec_type = json_field_str(record, "type")
+    if rec_type == "api-request-blob" {
+        return "injected"
+    }
+    if rec_type == "user" {
+        if json_field_bool(record, "isCompactSummary") {
+            return "compaction-summary"
+        }
+        if json_field_bool(record, "isMeta") {
+            return "injected"
+        }
+        if record.get_view("origin") is .Some(orig) {
+            let okind = json_field_str(orig, "kind")
+            if !okind.is_empty() && okind != "human" {
+                return "injected"
+            }
+        }
+    }
+    let codex_text = ""
+    if record.get_view("payload") is .Some(p) {
+        let ptype = json_field_str(p, "type")
+        if rec_type == "response_item" && ptype == "message" {
+            if p.get_view("content") is .Some(.List { items }) {
+                if items.len() > 0u64 {
+                    codex_text = json_field_str(items[0], "text")
+                }
+            }
+        } else if rec_type == "event_msg" && ptype == "user_message" {
+            codex_text = json_field_str(p, "message")
+        }
+    }
+    if is_codex_contextual_prefix(codex_text) {
+        return "injected"
+    }
+    "user"
+}
+
+priv fn push_unique_block(
+    role: str,
+    text: str,
+    is_echo: bool,
+    mut seen_in_rec: Set<str>,
+    mut out: Vec<RecordTextBlock>,
+) {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let key = trimmed.clone()
+    if !seen_in_rec.insert(key) {
+        return
+    }
+    out.push(RecordTextBlock {
+        role: role.clone(),
+        text: text.clone(),
+        is_echo: is_echo,
+    })
+}
+
+priv fn walk_text_fields(
+    value: std.json.Value,
+    role: str,
+    field_name: str,
+    is_envelope: bool,
+    is_echo: bool,
+    skip_msg_details: bool,
+    skip_payload_msg: bool,
+    mut seen_in_rec: Set<str>,
+    mut out: Vec<RecordTextBlock>,
+) {
+    match value {
+        .Null => {}
+        .Str { value: s } => {
+            if s.starts_with("data:") && prefix_bytes_contains(s, 80u64, ";base64,") {
+                push_unique_block(role, "[image]", is_echo, mut seen_in_rec, mut out)
+            } else if !is_identifier_only_string(s) {
+                if !field_name.is_empty() && !is_prose_key(field_name) {
+                    push_unique_block(role, "${field_name}: ${s}", is_echo, mut seen_in_rec, mut out)
+                } else {
+                    push_unique_block(role, s, is_echo, mut seen_in_rec, mut out)
+                }
+            }
+        }
+        .Bool { value: b } => {
+            if !field_name.is_empty() && b {
+                push_unique_block(role, "${field_name}: true", is_echo, mut seen_in_rec, mut out)
+            }
+        }
+        .Number { value: n } => {
+            if !field_name.is_empty() {
+                push_unique_block(role, "${field_name}: ${n.text}", is_echo, mut seen_in_rec, mut out)
+            }
+        }
+        .List { items } => {
+            for i in 0u64..items.len() {
+                walk_text_fields(
+                    items[i],
+                    role,
+                    field_name,
+                    false,
+                    is_echo,
+                    false,
+                    false,
+                    mut seen_in_rec,
+                    mut out,
+                )
+            }
+        }
+        .Object { keys, values } => {
+            let content_type = json_field_str(value, "type")
+            let is_image = content_type == "image" || content_type == "input_image"
+            let src_base64 = match value.get_view("source") {
+                .Some(src) => match src {
+                    .Str { value: ss } => prefix_bytes_contains(ss, 60u64, "base64")
+                    .Object { .. } => json_field_str(src, "type") == "base64"
+                    _ => false
+                }
+                .None => false
+            }
+            if is_image || src_base64 {
+                push_unique_block(role, "[image]", is_echo, mut seen_in_rec, mut out)
+                return
+            }
+
+            let block_role = match role_of_content_type(content_type) {
+                .Some(named) => named
+                .None => role.clone()
+            }
+
+            let handled_input = false
+            let handled_arguments = false
+            let handled_args = false
+            if block_role == "tool-call" {
+                if value.get_view("input") is .Some(.Object { keys: ikeys, values: ivals }) {
+                    handled_input = true
+                    for ii in 0u64..ikeys.len() {
+                        match ivals[ii] {
+                            .Str { value: sv } => push_unique_block(
+                                block_role,
+                                "${ikeys[ii]}: ${sv}",
+                                is_echo,
+                                mut seen_in_rec,
+                                mut out,
+                            )
+                            other => push_unique_block(
+                                block_role,
+                                "${ikeys[ii]}: ${std.json.encode(other)}",
+                                is_echo,
+                                mut seen_in_rec,
+                                mut out,
+                            )
+                        }
+                    }
+                }
+                if value.get_view("arguments") is .Some(.Object { keys: akeys, values: avals }) {
+                    handled_arguments = true
+                    for ai in 0u64..akeys.len() {
+                        match avals[ai] {
+                            .Str { value: sv } => push_unique_block(
+                                block_role,
+                                "${akeys[ai]}: ${sv}",
+                                is_echo,
+                                mut seen_in_rec,
+                                mut out,
+                            )
+                            other => push_unique_block(
+                                block_role,
+                                "${akeys[ai]}: ${std.json.encode(other)}",
+                                is_echo,
+                                mut seen_in_rec,
+                                mut out,
+                            )
+                        }
+                    }
+                }
+                if value.get_view("args") is .Some(.Object { keys: gkeys, values: gvals }) {
+                    handled_args = true
+                    for gi in 0u64..gkeys.len() {
+                        match gvals[gi] {
+                            .Str { value: sv } => push_unique_block(
+                                block_role,
+                                "${gkeys[gi]}: ${sv}",
+                                is_echo,
+                                mut seen_in_rec,
+                                mut out,
+                            )
+                            other => push_unique_block(
+                                block_role,
+                                "${gkeys[gi]}: ${std.json.encode(other)}",
+                                is_echo,
+                                mut seen_in_rec,
+                                mut out,
+                            )
+                        }
+                    }
+                }
+            }
+
+            for idx in 0u64..keys.len() {
+                let k = keys[idx]
+                if handled_input && k == "input" {
+                    continue
+                }
+                if handled_arguments && k == "arguments" {
+                    continue
+                }
+                if handled_args && k == "args" {
+                    continue
+                }
+                if skip_msg_details && is_envelope && field_name == "message" && k == "details" {
+                    continue
+                }
+                if skip_payload_msg && is_envelope && field_name == "payload" && k == "message" {
+                    continue
+                }
+                if is_key_skipped_at_any_depth(k) || (is_envelope && is_envelope_metadata_key(k)) {
+                    continue
+                }
+                let child_is_env = is_envelope && (k == "message" || k == "payload")
+                let child_role = if is_envelope && k == "thinking" {
+                    "reasoning"
+                } else if is_envelope && k == "tool_calls" {
+                    "tool-call"
+                } else {
+                    block_role
+                }
+                walk_text_fields(
+                    values[idx],
+                    child_role,
+                    k,
+                    child_is_env,
+                    is_echo,
+                    skip_msg_details,
+                    skip_payload_msg,
+                    mut seen_in_rec,
+                    mut out,
+                )
+            }
+        }
+    }
+}
+
+// Extracts every distinct text block from one raw JSONL record.
+pub fn text_blocks_of_record(record: std.json.Value) -> Vec<RecordTextBlock> {
+    let msg_role = match record.get_view("message") {
+        .Some(m) => json_field_str(m, "role")
+        .None => ""
+    }
+    let payload_role = match record.get_view("payload") {
+        .Some(p) => json_field_str(p, "role")
+        .None => ""
+    }
+    let payload_type = match record.get_view("payload") {
+        .Some(p) => json_field_str(p, "type")
+        .None => ""
+    }
+    let rec_type = json_field_str(record, "type")
+    let raw_role = if !msg_role.is_empty() {
+        msg_role
+    } else if !payload_role.is_empty() {
+        payload_role
+    } else if !payload_type.is_empty() {
+        payload_type
+    } else if !rec_type.is_empty() {
+        rec_type.clone()
+    } else {
+        "?"
+    }
+    let mapped_role = match role_named_differently_by_app(raw_role) {
+        .Some(r) => r
+        .None => raw_role
+    }
+    let final_role = if mapped_role == "user" {
+        role_of_text_not_typed_by_human(record)
+    } else {
+        mapped_role
+    }
+
+    let is_codex_echo = is_codex_event_echo(record)
+    let has_msg_details = match record.get_view("message") {
+        .Some(m) => match m.get_view("details") {
+            .Some(.Object { .. }) | .Some(.List { .. }) => true
+            _ => false
+        }
+        .None => false
+    }
+    let has_compacted_summary = if rec_type == "compacted" {
+        match record.get_view("payload") {
+            .Some(p) => p.get_view("message").is_some()
+            .None => false
+        }
+    } else {
+        false
+    }
+
+    let out: Vec<RecordTextBlock> = []
+    let seen_in_rec: Set<str> = Set.new()
+
+    walk_text_fields(
+        record,
+        final_role,
+        "",
+        true,
+        is_codex_echo,
+        has_msg_details,
+        has_compacted_summary,
+        mut seen_in_rec,
+        mut out,
+    )
+
+    // pi's display copy of a tool's result (`message.details`).
+    if has_msg_details {
+        if record.get_view("message") is .Some(m) {
+            if m.get_view("details") is .Some(det) {
+                walk_text_fields(
+                    det,
+                    "tool-output",
+                    "",
+                    false,
+                    true,
+                    false,
+                    false,
+                    mut seen_in_rec,
+                    mut out,
+                )
+            }
+        }
+    }
+
+    // Claude Code (`toolUseResult`) and Claude Desktop (`tool_use_result`) echo copies.
+    if record.get_view("toolUseResult") is .Some(tr1) {
+        walk_text_fields(tr1, "tool-output", "", false, true, false, false, mut seen_in_rec, mut out)
+    }
+    if record.get_view("tool_use_result") is .Some(tr2) {
+        walk_text_fields(tr2, "tool-output", "", false, true, false, false, mut seen_in_rec, mut out)
+    }
+
+    // Codex `compacted` unencrypted summary (`payload.message`).
+    if has_compacted_summary {
+        if record.get_view("payload") is .Some(p) {
+            if p.get_view("message") is .Some(sval) {
+                walk_text_fields(
+                    sval,
+                    "compaction-summary",
+                    "",
+                    false,
+                    false,
+                    false,
+                    false,
+                    mut seen_in_rec,
+                    mut out,
+                )
+            }
+        }
+    }
+
+    out
+}
+
+priv fn walk_json_file_rec(
+    value: std.json.Value,
+    field_name: str,
+    depth: u64,
+    mut out: std.bytes.Bytes,
+) {
+    if depth > 64u64 {
+        return
+    }
+    match value {
+        .Str { value: s } => {
+            let trimmed = s.trim()
+            if trimmed.starts_with("{") || trimmed.starts_with("[") {
+                if (try std.json.decode<std.json.Value>(trimmed)).ok() is .Some(nested) {
+                    walk_json_file_rec(nested, field_name, depth + 1u64, mut out)
+                    return
+                }
+            }
+            let tmp_seen: Set<str> = Set.new()
+            let tmp_blocks: Vec<RecordTextBlock> = []
+            walk_text_fields(
+                value,
+                "tool-output",
+                field_name,
+                false,
+                false,
+                false,
+                false,
+                mut tmp_seen,
+                mut tmp_blocks,
+            )
+            for b in tmp_blocks {
+                let c = clean_block_text(b.text)
+                if !c.is_empty() {
+                    out.push_str(c)
+                    out.push_str("\n")
+                }
+            }
+        }
+        .Object { keys, values } => {
+            for idx in 0u64..keys.len() {
+                walk_json_file_rec(values[idx], keys[idx], depth + 1u64, mut out)
+            }
+        }
+        .List { items } => {
+            for idx in 0u64..items.len() {
+                walk_json_file_rec(items[idx], field_name, depth + 1u64, mut out)
+            }
+        }
+        _ => {
+            let tmp_seen: Set<str> = Set.new()
+            let tmp_blocks: Vec<RecordTextBlock> = []
+            walk_text_fields(
+                value,
+                "tool-output",
+                field_name,
+                false,
+                false,
+                false,
+                false,
+                mut tmp_seen,
+                mut tmp_blocks,
+            )
+            for b in tmp_blocks {
+                let c = clean_block_text(b.text)
+                if !c.is_empty() {
+                    out.push_str(c)
+                    out.push_str("\n")
+                }
+            }
+        }
+    }
+}
+
+pub fn walk_json_file_to_text(value: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    walk_json_file_rec(value, "", 0u64, mut out)
+    match (try out.to_str()).ok() {
+        .Some(s) => s
+        .None => ""
+    }
+}
+
+priv fn hex_val_byte(b: u8) -> i32 {
+    if b >= 0x30u8 && b <= 0x39u8 { return (b - 0x30u8).to_i32() }
+    if b >= 0x61u8 && b <= 0x66u8 { return (b - 0x61u8 + 10u8).to_i32() }
+    if b >= 0x41u8 && b <= 0x46u8 { return (b - 0x41u8 + 10u8).to_i32() }
+    -1i32
+}
+
+priv fn url_decode_query_val(raw: str) -> str {
+    let bytes = std.bytes.of_str(raw)
+    let out = Vec.with_capacity<u8>(bytes.len())
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 0x2bu8 {
+            out.push(0x20u8)
+            i += 1
+        } else if b == 0x25u8 && i + 2u64 < bytes.len() {
+            let hi = hex_val_byte(bytes[i + 1u64])
+            let lo = hex_val_byte(bytes[i + 2u64])
+            if hi >= 0i32 && lo >= 0i32 {
+                out.push(((hi << 4i32) | lo).to_u8())
+                i += 3
+            } else {
+                out.push(b)
+                i += 1
+            }
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    match (try std.text.from_utf8(out)).ok() {
+        .Some(s) => s
+        .None => raw.clone()
+    }
+}
+
+priv fn query_param_get(query: str, key: str) -> str {
+    let prefix = "${key}="
+    for part in query.split("&") {
+        if part.starts_with(prefix) {
+            let owned = part[prefix.len()..part.len()].clone()
+            return url_decode_query_val(owned)
+        }
+    }
+    ""
+}
+
+// Splits T3 `t3-citation://` markdown quote links into quoted assistant text and
+// the human's own comment so quotes are attributed to `quoted-by-<author>` rather
+// than as if the human wrote the quoted passage.
+pub fn split_t3_quotations(raw: str) -> Vec<T3TextSeg> {
+    let out: Vec<T3TextSeg> = []
+    if !raw.contains("t3-citation://") {
+        out.push(T3TextSeg { text: raw.clone(), is_quote: false })
+        return out
+    }
+    let rem = raw.clone()
+    loop () {
+        let marker_res = try rem.find("](t3-citation://")
+        let .Ok(m_idx) = marker_res else {
+            if !rem.is_empty() {
+                out.push(T3TextSeg { text: rem, is_quote: false })
+            }
+            break
+        }
+        let before = rem[0..m_idx]
+        let lb_pos: Option<u64> = .None
+        let b_bytes = std.bytes.of_str(before)
+        let bi = b_bytes.len()
+        while bi > 0u64 {
+            bi -= 1u64
+            if b_bytes[bi] == 0x5bu8 {
+                lb_pos = .Some(bi)
+                break
+            }
+        }
+        let url_start = m_idx + 2u64
+        let after_marker = rem[url_start..rem.len()]
+        let rp_res = try after_marker.find(")")
+        let (.Some(lb), .Ok(rp)) = (lb_pos, rp_res) else {
+            out.push(T3TextSeg { text: rem, is_quote: false })
+            break
+        }
+        if lb > 0u64 {
+            out.push(T3TextSeg { text: rem[0..lb].clone(), is_quote: false })
+        }
+        let full_url = after_marker[0..rp].clone()
+        if (try full_url.find("?")) is .Ok(q_idx) {
+            let query = full_url[q_idx + 1u64..full_url.len()].clone()
+            let qtxt = query_param_get(query, "text")
+            let qcmt = query_param_get(query, "comment")
+            if !qtxt.is_empty() {
+                out.push(T3TextSeg { text: qtxt, is_quote: true })
+            }
+            if !qcmt.is_empty() {
+                out.push(T3TextSeg { text: qcmt, is_quote: false })
+            }
+        }
+        rem = after_marker[rp + 1u64..after_marker.len()].clone()
+        continue()
+    }
+    out
+}
