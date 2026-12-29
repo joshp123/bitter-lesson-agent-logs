@@ -448,6 +448,81 @@ priv fn spool_pack_budget(max_spool_bytes: u64) -> u64 {
     if max_spool_bytes > reserve { max_spool_bytes - reserve } else { max_spool_bytes }
 }
 
+priv fn chunk_index_lookup_verified_with_sink(
+    repo_dir: str,
+    idx: ChunkIndex,
+    confirmed_pruned: Set<str>,
+    staged_remote: Set<str>,
+    chunk_id: str,
+    expected_len: u64,
+    mut verified_packs: Set<str>,
+    mut sink: StreamSink,
+    mut telemetry: TelemetryRun,
+) -> Option<ChunkLocation> needs { Native, std.sys.Fs } fails { Error } {
+    let .Some(loc) = chunk_index_lookup(idx, chunk_id)? else {
+        return .None
+    }
+    if loc.length != expected_len {
+        let _ = Native.chunk_idx_delete_chunk(idx.handle, std.bytes.of_str(chunk_id).view_of())
+        return .None
+    }
+    let ppath = pack_file_path(repo_dir, loc.pack_id)
+    let exists = std.sys.Fs.exists(ppath) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        if confirmed_pruned.contains(loc.pack_id) {
+            if sink.active {
+                if !stream_sink_has_pack(mut sink, loc.pack_id, mut telemetry)? {
+                    let _ = Native.chunk_idx_delete_pack(idx.handle, std.bytes.of_str(loc.pack_id).view_of())
+                    return .None
+                }
+            }
+            return .Some(loc)
+        }
+        if staged_remote.contains(loc.pack_id) {
+            if sink.active {
+                if stream_sink_has_pack(mut sink, loc.pack_id, mut telemetry)? {
+                    return .Some(loc)
+                }
+                let _ = Native.chunk_idx_delete_pack(idx.handle, std.bytes.of_str(loc.pack_id).view_of())
+                return .None
+            }
+            // Offline capture must never reference an uncommitted remote staged pack
+            // without verifying hub presence; pack locally instead (preserving index entry
+            // for future online retry).
+            return .None
+        }
+        let _ = Native.chunk_idx_delete_pack(idx.handle, std.bytes.of_str(loc.pack_id).view_of())
+        return .None
+    }
+    if !verified_packs.contains(loc.pack_id) {
+        let pbytes_res = try std.sys.Fs.read(ppath)
+        let .Ok(pbytes) = pbytes_res else {
+            return .None
+        }
+        let parsed_res = try parse_and_verify_pack_envelope(pbytes.view_of())
+        let .Ok(parsed) = parsed_res else {
+            let _ = Native.chunk_idx_delete_pack(idx.handle, std.bytes.of_str(loc.pack_id).view_of())
+            return .None
+        }
+        if parsed.footer.pack_id != loc.pack_id {
+            let _ = Native.chunk_idx_delete_pack(idx.handle, std.bytes.of_str(loc.pack_id).view_of())
+            return .None
+        }
+        if sink.active {
+            let _ = stream_sink_put_pack(mut sink, loc.pack_id, pbytes.view_of(), mut telemetry)?
+        }
+        let _ = verified_packs.insert(loc.pack_id.clone())
+    } else if sink.active && !sink.confirmed.contains(loc.pack_id) {
+        if !stream_sink_has_pack(mut sink, loc.pack_id, mut telemetry)? {
+            let pbytes = std.sys.Fs.read(ppath) catch {
+                std.sys.IoError { path, .. } => fail error(.Io, "read local pack for streaming sync failed: ${path}")
+            }
+            let _ = stream_sink_put_pack(mut sink, loc.pack_id, pbytes.view_of(), mut telemetry)?
+        }
+    }
+    .Some(loc)
+}
+
 priv fn flush_pack_builder(
     repo_dir: str,
     policy: PackPolicy,
@@ -459,41 +534,67 @@ priv fn flush_pack_builder(
     mut pending_sealed_refs: Map<u64, ChunkRef>,
     mut entries: Vec<FileEntry>,
     chunk_index: ChunkIndex,
+    mut staged_remote_run: Set<str>,
+    mut streamed_this_run: Vec<str>,
     mut verified_packs: Set<str>,
     mut spool_bytes: u64,
+    mut streamed_bytes: u64,
     mut sealed_this_run: Vec<str>,
+    mut sink: StreamSink,
     mut telemetry: TelemetryRun,
 ) needs { Native, std.sys.Fs } fails { Error } {
     if pb.chunks.is_empty() {
         return
     }
     let (pack_id, pack_bytes, footer) = seal_pack_bytes(pb, policy, now_unix_ns)?
-    if policy.max_spool_bytes > 0u64 {
-        let pack_budget = spool_pack_budget(policy.max_spool_bytes)
-        spool_bytes = store_spool_total_bytes(repo_dir)
-        if spool_bytes + pack_bytes.len() > pack_budget {
-            fail error(
-                .Io,
-                "local spool cap would be exceeded (${spool_bytes}B + ${pack_bytes.len()}B > ${pack_budget}B pack budget of ${policy.max_spool_bytes}B); replicate and prune spool before capturing",
-            )
+    if sink.active {
+        if policy.min_free_bytes > 0u64 {
+            let avail = Native.statvfs_avail(std.bytes.of_str(repo_dir).view_of())
+            if avail < 0i64 || avail.to_u64() < policy.min_free_bytes {
+                fail error(
+                    .Io,
+                    "local disk reserve would be breached during streaming capture (available=${avail}B < min_free=${policy.min_free_bytes}B)",
+                )
+            }
         }
-    }
-    if policy.min_free_bytes > 0u64 {
-        let avail = Native.statvfs_avail(std.bytes.of_str(repo_dir).view_of())
-        if avail < 0i64 || avail.to_u64() < policy.min_free_bytes + pack_bytes.len() {
-            fail error(
-                .Io,
-                "local disk reserve would be breached (available=${avail}B, need ${policy.min_free_bytes + pack_bytes.len()}B); replicate and prune spool before capturing",
-            )
+        let uploaded = stream_sink_put_pack(mut sink, pack_id, pack_bytes.view_of(), mut telemetry)?
+        let one_pid: Vec<str> = [pack_id.clone()]
+        record_staged_remote_packs(repo_dir, one_pid.view_of())?
+        let _ = staged_remote_run.insert(pack_id.clone())
+        streamed_this_run.push(pack_id.clone())
+        if uploaded {
+            streamed_bytes += pack_bytes.len()
         }
+        telemetry.physical_pack_bytes_written += pack_bytes.len()
+        telemetry.packs_sealed += 1
+    } else {
+        if policy.max_spool_bytes > 0u64 {
+            let pack_budget = spool_pack_budget(policy.max_spool_bytes)
+            spool_bytes = store_spool_total_bytes(repo_dir)
+            if spool_bytes + pack_bytes.len() > pack_budget {
+                fail error(
+                    .Io,
+                    "local spool cap would be exceeded (${spool_bytes}B + ${pack_bytes.len()}B > ${pack_budget}B pack budget of ${policy.max_spool_bytes}B); replicate and prune spool before capturing",
+                )
+            }
+        }
+        if policy.min_free_bytes > 0u64 {
+            let avail = Native.statvfs_avail(std.bytes.of_str(repo_dir).view_of())
+            if avail < 0i64 || avail.to_u64() < policy.min_free_bytes + pack_bytes.len() {
+                fail error(
+                    .Io,
+                    "local disk reserve would be breached (available=${avail}B, need ${policy.min_free_bytes + pack_bytes.len()}B); replicate and prune spool before capturing",
+                )
+            }
+        }
+        let outcome = store_put_pack_unlocked(repo_dir, pack_id, pack_bytes.view_of())?
+        if outcome is .Created {
+            sealed_this_run.push(pack_id.clone())
+            spool_bytes += pack_bytes.len()
+        }
+        telemetry.physical_pack_bytes_written += pack_bytes.len()
+        telemetry.packs_sealed += 1
     }
-    let outcome = store_put_pack_unlocked(repo_dir, pack_id, pack_bytes.view_of())?
-    if outcome is .Created {
-        sealed_this_run.push(pack_id.clone())
-        spool_bytes += pack_bytes.len()
-    }
-    telemetry.physical_pack_bytes_written += pack_bytes.len()
-    telemetry.packs_sealed += 1
 
     chunk_index_insert_footer(chunk_index, pack_id, footer)?
     let _ = verified_packs.insert(pack_id.clone())
@@ -550,9 +651,13 @@ priv fn seal_one_sqlite_segment(
     entry_idx: u64,
     chunk_index: ChunkIndex,
     confirmed_pruned: Set<str>,
+    mut staged_remote: Set<str>,
+    mut streamed_this_run: Vec<str>,
     mut verified_packs: Set<str>,
     mut spool_bytes: u64,
+    mut streamed_bytes: u64,
     mut sealed_this_run: Vec<str>,
+    mut sink: StreamSink,
     mut telemetry: TelemetryRun,
 ) -> (ChunkRef, str) needs { Native, std.sys.Fs, std.sys.Clock } fails { Error } {
     let sorted = pages.clone()
@@ -572,13 +677,16 @@ priv fn seal_one_sqlite_segment(
     })
     let seg_cid = blake3_hex(seg_bytes.view_of())
     telemetry.chunks_total += 1
-    let cref = match chunk_index_lookup_verified(
+    let cref = match chunk_index_lookup_verified_with_sink(
         config.repo_dir,
         chunk_index,
         confirmed_pruned,
+        staged_remote,
         seg_cid,
         seg_bytes.len(),
         mut verified_packs,
+        mut sink,
+        mut telemetry,
     )? {
         .Some(loc) => {
             telemetry.chunks_deduped += 1
@@ -605,20 +713,27 @@ priv fn seal_one_sqlite_segment(
                     mut sealed_refs,
                     mut entries,
                     chunk_index,
+                    mut staged_remote,
+                    mut streamed_this_run,
                     mut verified_packs,
                     mut spool_bytes,
+                    mut streamed_bytes,
                     mut sealed_this_run,
+                    mut sink,
                     mut telemetry,
                 )?
                 pb.started_ns = std.sys.Clock.now()
             }
-            match chunk_index_lookup_verified(
+            match chunk_index_lookup_verified_with_sink(
                 config.repo_dir,
                 chunk_index,
                 confirmed_pruned,
+                staged_remote,
                 seg_cid,
                 seg_bytes.len(),
                 mut verified_packs,
+                mut sink,
+                mut telemetry,
             )? {
                 .Some(loc) => ChunkRef {
                     pack_id: loc.pack_id,
@@ -654,9 +769,13 @@ priv fn capture_regular_file_streaming(
     mut entries: Vec<FileEntry>,
     chunk_index: ChunkIndex,
     confirmed_pruned: Set<str>,
+    mut staged_remote: Set<str>,
+    mut streamed_this_run: Vec<str>,
     mut verified_packs: Set<str>,
     mut spool_bytes: u64,
+    mut streamed_bytes: u64,
     mut sealed_this_run: Vec<str>,
+    mut sink: StreamSink,
     mut telemetry: TelemetryRun,
 ) -> bool needs { Native, std.sys.Fs, std.sys.Clock } fails { Error } {
     let before = std.sys.Fs.lstat(item.abs_path) catch {
@@ -751,13 +870,16 @@ priv fn capture_regular_file_streaming(
             let cslice = wview[consumed..cut]
             let cid = blake3_hex(cslice)
             telemetry.chunks_total += 1
-            match chunk_index_lookup_verified(
+            match chunk_index_lookup_verified_with_sink(
                 config.repo_dir,
                 chunk_index,
                 confirmed_pruned,
+                staged_remote,
                 cid,
                 clen,
                 mut verified_packs,
+                mut sink,
+                mut telemetry,
             )? {
                 .Some(loc) => {
                     telemetry.chunks_deduped += 1
@@ -793,9 +915,13 @@ priv fn capture_regular_file_streaming(
                             mut empty_sealed,
                             mut entries,
                             chunk_index,
+                            mut staged_remote,
+                            mut streamed_this_run,
                             mut verified_packs,
                             mut spool_bytes,
+                            mut streamed_bytes,
                             mut sealed_this_run,
+                            mut sink,
                             mut telemetry,
                         )?
                         pb.started_ns = std.sys.Clock.now()
@@ -820,11 +946,15 @@ priv fn capture_regular_file_streaming(
             return false
         }
     }
+    let after_ctime = file_ctime_ns(item.abs_path)
     if before.dev != after.dev
         || before.inode != after.inode
         || before.inode_hi != after.inode_hi
         || before.len != after.len
         || before.modified.ns != after.modified.ns
+        || before_ctime != after_ctime
+        || file_pos != before.len
+        || logical_off != before.len
     {
         drop_failed_entry(entry_idx, mut entries, mut pending_file_refs, mut pending_seg_refs)?
         return false
@@ -874,9 +1004,13 @@ priv fn capture_sqlite_incremental(
     mut entries: Vec<FileEntry>,
     chunk_index: ChunkIndex,
     confirmed_pruned: Set<str>,
+    mut staged_remote: Set<str>,
+    mut streamed_this_run: Vec<str>,
     mut verified_packs: Set<str>,
     mut spool_bytes: u64,
+    mut streamed_bytes: u64,
     mut sealed_this_run: Vec<str>,
+    mut sink: StreamSink,
     mut telemetry: TelemetryRun,
 ) -> bool needs { Native, std.sys.Fs, std.sys.Clock } fails { Error } {
     let (wal_mtime, wal_size) = stat_sqlite_wal(item.abs_path)
@@ -963,13 +1097,16 @@ priv fn capture_sqlite_incremental(
             telemetry.sqlite_pages_total += 1
             let cid = blake3_hex(pslice)
 
-            let pref = match chunk_index_lookup_verified(
+            let pref = match chunk_index_lookup_verified_with_sink(
                 config.repo_dir,
                 chunk_index,
                 confirmed_pruned,
+                staged_remote,
                 cid,
                 page_size,
                 mut verified_packs,
+                mut sink,
+                mut telemetry,
             )? {
                 .Some(loc) => {
                     telemetry.sqlite_pages_skipped += 1
@@ -1027,9 +1164,13 @@ priv fn capture_sqlite_incremental(
                     mut sealed_refs,
                     mut entries,
                     chunk_index,
+                    mut staged_remote,
+                    mut streamed_this_run,
                     mut verified_packs,
                     mut spool_bytes,
+                    mut streamed_bytes,
                     mut sealed_this_run,
+                    mut sink,
                     mut telemetry,
                 )?
                 pb.started_ns = std.sys.Clock.now()
@@ -1064,9 +1205,13 @@ priv fn capture_sqlite_incremental(
                             entry_idx,
                             chunk_index,
                             confirmed_pruned,
+                            mut staged_remote,
+                            mut streamed_this_run,
                             mut verified_packs,
                             mut spool_bytes,
+                            mut streamed_bytes,
                             mut sealed_this_run,
+                            mut sink,
                             mut telemetry,
                         )?
                         sealed_refs.insert(rk, cref)
@@ -1103,9 +1248,13 @@ priv fn capture_sqlite_incremental(
                             entry_idx,
                             chunk_index,
                             confirmed_pruned,
+                            mut staged_remote,
+                            mut streamed_this_run,
                             mut verified_packs,
                             mut spool_bytes,
+                            mut streamed_bytes,
                             mut sealed_this_run,
+                            mut sink,
                             mut telemetry,
                         )?
                         sealed_refs.insert(seg_idx, cref)
@@ -1134,9 +1283,13 @@ priv fn capture_sqlite_incremental(
         mut sealed_refs,
         mut entries,
         chunk_index,
+        mut staged_remote,
+        mut streamed_this_run,
         mut verified_packs,
         mut spool_bytes,
+        mut streamed_bytes,
         mut sealed_this_run,
+        mut sink,
         mut telemetry,
     )?
     pb.started_ns = std.sys.Clock.now()
@@ -1167,9 +1320,13 @@ priv fn capture_sqlite_incremental(
                 entry_idx,
                 chunk_index,
                 confirmed_pruned,
+                mut staged_remote,
+                mut streamed_this_run,
                 mut verified_packs,
                 mut spool_bytes,
+                mut streamed_bytes,
                 mut sealed_this_run,
+                mut sink,
                 mut telemetry,
             )?
             sealed_refs.insert(rk, cref)
@@ -1321,7 +1478,7 @@ priv fn collect_all_referenced_packs_if_healthy(
 priv fn gc_unreferenced_repo_packs(
     repo_dir: str,
     chunk_index: ChunkIndex,
-) needs { Native, std.sys.Fs } fails { Error } {
+) needs { Native, std.sys.Fs, std.sys.Clock } fails { Error } {
     // Take non-blocking exclusive receive lease BEFORE inspecting packs so GC can NEVER
     // delete a pack staged by an active `serve-stdio` or local `replicate` session between
     // `PUT_PACK` and `COMMIT_MANIFEST`.
@@ -1338,8 +1495,10 @@ priv fn gc_unreferenced_repo_packs(
         // fail safe by preserving all packs instead of risking data deletion.
         return
     }
+    let now_wall = std.sys.Clock.wall().ns
+    sweep_staged_pack_markers(repo_dir, ref_set, now_wall)
     for pid in all_packs {
-        if !ref_set.contains(pid) {
+        if !ref_set.contains(pid) && !is_staged_pack_protected(repo_dir, pid, now_wall) {
             chunk_index_delete_pack(chunk_index, pid)?
             let _rm = (try std.sys.Fs.remove(pack_file_path(repo_dir, pid))).is_ok()
         }
@@ -1539,30 +1698,53 @@ priv fn check_spool_cap_backoff(
     let _ = (try std.sys.Fs.remove(bp)).is_ok()
 }
 
-pub fn run_capture(
-    config: ArchiveConfig,
-) -> (CommitResult, TelemetryReport) needs { Native, std.sys.Fs, std.sys.Clock } fails { Error } {
-    let (res, report) = run_capture_with_report(config)
-    match res {
-        .Ok(commit) => (commit, report)
-        .Err(err) => fail err
+priv fn capture_item_priority(item: WalkItem, prior_map: Map<str, FileEntry>) -> u64 {
+    if item.rel_path == "t3-compact" || item.rel_path.starts_with("t3-compact/") {
+        return 0u64
+    }
+    if prior_map.contains(item.rel_path) {
+        return 1u64
+    }
+    2u64
+}
+
+priv fn verify_entries_before_commit(entries: [FileEntry]) fails { Error } {
+    for e in entries {
+        match e.kind {
+            .RegularFile => {
+                if !is_valid_hex_id(e.full_blake3) {
+                    fail error(.CorruptPack, "refusing to commit file ${e.rel_path} without verified full BLAKE3")
+                }
+                let total: u64 = 0
+                for c in e.chunks {
+                    if !is_valid_hex_id(c.pack_id) || !is_valid_hex_id(c.chunk_id) {
+                        fail error(.CorruptPack, "refusing to commit file ${e.rel_path} with unresolved pack_id")
+                    }
+                    total += c.raw_length
+                }
+                if total != e.size_bytes {
+                    fail error(
+                        .CorruptPack,
+                        "refusing to commit file ${e.rel_path}: chunk sum ${total}B != size ${e.size_bytes}B",
+                    )
+                }
+            }
+            .SqliteSnapshot => {
+                if !is_valid_hex_id(e.full_blake3) || e.sqlite_page_count == 0u64 || e.sqlite_segments.is_empty() {
+                    fail error(.CorruptPack, "refusing to commit incomplete SQLite snapshot ${e.rel_path}")
+                }
+                for seg in e.sqlite_segments {
+                    if !is_valid_hex_id(seg.pack_id) || !is_valid_hex_id(seg.chunk_id) {
+                        fail error(.CorruptPack, "refusing to commit SQLite snapshot ${e.rel_path} with unresolved segment pack_id")
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 
-// Always returns a complete `TelemetryReport` even when capture fails (e.g. spool cap
-// or disk reserve reached), so CLI callers and scheduled runners record accurate metrics.
-pub fn run_capture_with_report(
-    config: ArchiveConfig,
-) -> (Result<CommitResult, Error>, TelemetryReport) needs { Native, std.sys.Fs, std.sys.Clock } {
-    let telemetry = start_telemetry("capture")
-    let res: Result<CommitResult, Error> = try run_capture_inner(config, mut telemetry)
-    (res, finish_telemetry(telemetry))
-}
-
-priv fn run_capture_inner(
-    config: ArchiveConfig,
-    mut telemetry: TelemetryRun,
-) -> CommitResult needs { Native, std.sys.Fs, std.sys.Clock } fails { Error } {
+priv fn validate_capture_paths_and_init(config: ArchiveConfig) needs { Native, std.sys.Fs, std.sys.Clock } fails { Error } {
     validate_config(config)?
     if config.roots.is_empty() {
         fail error(.InvalidConfig, "capture requires at least one configured --root")
@@ -1580,6 +1762,84 @@ priv fn run_capture_inner(
         }
     }
     init_repo(config.repo_dir)?
+}
+
+pub fn run_capture(
+    config: ArchiveConfig,
+) -> (CommitResult, TelemetryReport) needs { Native, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+    let (res, report) = run_capture_with_report(config)
+    match res {
+        .Ok(commit) => (commit, report)
+        .Err(err) => fail err
+    }
+}
+
+// Always returns a complete `TelemetryReport` even when capture fails (e.g. spool cap
+// or disk reserve reached), so CLI callers and scheduled runners record accurate metrics.
+pub fn run_capture_with_report(
+    config: ArchiveConfig,
+) -> (Result<CommitResult, Error>, TelemetryReport) needs { Native, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let telemetry = start_telemetry("capture")
+    let sink = stream_sink_disabled()
+    let res: Result<CommitResult, Error> = try run_capture_inner(config, mut sink, mut telemetry)
+    let _ = (try stream_sink_close(move sink, res.is_ok())).is_ok()
+    (res, finish_telemetry(telemetry))
+}
+
+pub fn run_capture_streaming(
+    config: ArchiveConfig,
+    stream_target: ReplicationTarget,
+    fallback_spool: bool,
+) -> (CommitResult, TelemetryReport) needs { Native, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+    let (res, report) = run_capture_streaming_with_report(config, stream_target, fallback_spool)
+    match res {
+        .Ok(commit) => (commit, report)
+        .Err(err) => fail err
+    }
+}
+
+// Captures while streaming sealed packs directly to `stream_target` over `serve-stdio`
+// (or a local destination repo), keeping local pack disk usage at ~0 bytes even for
+// multi-GiB files and SQLite databases. When `fallback_spool` is true and the hub is
+// unreachable at startup, degrades cleanly to the bounded local offline spool.
+pub fn run_capture_streaming_with_report(
+    config: ArchiveConfig,
+    stream_target: ReplicationTarget,
+    fallback_spool: bool,
+) -> (Result<CommitResult, Error>, TelemetryReport) needs { Native, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let telemetry = start_telemetry("capture")
+    let init_res: Result<(), Error> = try validate_capture_paths_and_init(config)
+    if init_res is .Err(err) {
+        return (.Err(err), finish_telemetry(telemetry))
+    }
+    let sink = match try stream_sink_open(config.repo_dir, stream_target, mut telemetry) {
+        .Ok(s) => s
+        .Err(err) => {
+            if fallback_spool {
+                stream_sink_disabled()
+            } else {
+                return (.Err(err), finish_telemetry(telemetry))
+            }
+        }
+    }
+    let res: Result<CommitResult, Error> = try run_capture_inner(config, mut sink, mut telemetry)
+    let close_res: Result<(), Error> = try stream_sink_close(move sink, res.is_ok())
+    let final_res: Result<CommitResult, Error> = match res {
+        .Err(err) => .Err(err)
+        .Ok(commit) => match close_res {
+            .Ok(_) => .Ok(commit)
+            .Err(cerr) => .Err(cerr)
+        }
+    }
+    (final_res, finish_telemetry(telemetry))
+}
+
+priv fn run_capture_inner(
+    config: ArchiveConfig,
+    mut sink: StreamSink,
+    mut telemetry: TelemetryRun,
+) -> CommitResult needs { Native, std.sys.Fs, std.sys.Clock } fails { Error } {
+    validate_capture_paths_and_init(config)?
 
     // Serialize pack publication/pruning repo-wide first, then per-stream commits
     // (strict lock order: repo_pack_lock -> stream_lock prevents deadlock and ensures
@@ -1593,8 +1853,26 @@ priv fn run_capture_inner(
     // (including verifying all durable `seen/` receipts match committed manifests).
     let reconciled = reconcile_interrupted_stream_head_unlocked(config.repo_dir, config.stream_id)?
     verify_stream_manifest_chain(config.repo_dir, config.stream_id, reconciled)?
+
+    // Reconcile any interrupted remote commit or offline-ahead manifests BEFORE
+    // checking local pack presence and opening the chunk index.
+    let pending_commit_path = "${stream_dir(config.repo_dir, config.stream_id)}/.pending_stream_commit.pb"
+    if sink.active {
+        stream_sink_sync_pending_prefix(mut sink, config.repo_dir, config.stream_id, mut telemetry)?
+        let reconciled_after = reconcile_interrupted_stream_head_unlocked(config.repo_dir, config.stream_id)?
+        verify_stream_manifest_chain(config.repo_dir, config.stream_id, reconciled_after)?
+    } else {
+        let has_pending = std.sys.Fs.exists(pending_commit_path) catch { std.sys.IoError { .. } => false }
+        if has_pending {
+            fail error(
+                .BrokenManifestChain,
+                "unresolved streaming commit pending hub confirmation for ${config.stream_id}; reconnect to reconcile before offline capture",
+            )
+        }
+    }
+
     // Fail closed if any pack referenced by this stream's committed manifests (1..HEAD)
-    // disappeared locally without ever being confirmed pruned after multi-target replication!
+    // disappeared locally without ever being confirmed pruned after replication!
     let existing_ms = list_stream_manifests(config.repo_dir, config.stream_id)?
     if !existing_ms.is_empty() {
         let confirmed_pruned = load_confirmed_pruned_packs(config.repo_dir)?
@@ -1620,7 +1898,7 @@ priv fn run_capture_inner(
     // BEFORE checking disk-reserve and spool caps so offline spools can never permanently wedge.
     gc_unreferenced_repo_packs(config.repo_dir, chunk_index)?
 
-    // Enforce offline disk-reserve and local spool-size caps BEFORE creating any new packs.
+    // Enforce offline disk-reserve and (when spooling locally) local spool-size caps BEFORE creating packs.
     if config.pack_policy.min_free_bytes > 0u64 {
         let avail = Native.statvfs_avail(std.bytes.of_str(config.repo_dir).view_of())
         if avail < 0i64 || avail.to_u64() < config.pack_policy.min_free_bytes {
@@ -1630,7 +1908,7 @@ priv fn run_capture_inner(
             )
         }
     }
-    let spool_bytes = if config.pack_policy.max_spool_bytes > 0u64 {
+    let spool_bytes = if !sink.active && config.pack_policy.max_spool_bytes > 0u64 {
         let cur_spool = store_spool_total_bytes(config.repo_dir)
         if cur_spool >= config.pack_policy.max_spool_bytes {
             fail error(
@@ -1747,9 +2025,28 @@ priv fn run_capture_inner(
         else { .Equal }
     }
     let tree_fp = compute_walk_tree_fingerprint(items.view_of())
-    check_spool_cap_backoff(config.repo_dir, config.stream_id, config.pack_policy, head.digest, tree_fp)?
+    if !sink.active {
+        check_spool_cap_backoff(config.repo_dir, config.stream_id, config.pack_policy, head.digest, tree_fp)?
+    }
+
+    // Fresh-first capture priority so compact T3, active updated sessions, and newest
+    // chats ship ahead of historical backlog without ever changing canonical manifest order.
+    let capture_items = items.clone()
+    capture_items.sort_by { a, b =>
+        let pa = capture_item_priority(a, prior_map)
+        let pb_prio = capture_item_priority(b, prior_map)
+        if pa < pb_prio { .Less }
+        else if pa > pb_prio { .Greater }
+        else if pa == 2u64 && a.stat.modified.ns != b.stat.modified.ns {
+            if a.stat.modified.ns > b.stat.modified.ns { .Less } else { .Greater }
+        } else if a.rel_path < b.rel_path { .Less }
+        else if a.rel_path > b.rel_path { .Greater }
+        else { .Equal }
+    }
 
     let confirmed_pruned_run = load_confirmed_pruned_packs(config.repo_dir)?
+    let staged_remote_run = load_staged_remote_packs(config.repo_dir)?
+    let streamed_this_run: Vec<str> = []
     let verified_packs: Set<str> = Set.new()
     let gear = build_gear_table()
     let (mask_s, mask_l) = masks_for_avg(config.pack_policy.cdc_avg_bytes)
@@ -1761,7 +2058,9 @@ priv fn run_capture_inner(
     let empty_sealed: Map<u64, ChunkRef> = Map.new()
     let sealed_this_run: Vec<str> = []
     let committed_ok = false
-    let pack_budget = spool_pack_budget(config.pack_policy.max_spool_bytes)
+    let pack_budget = if sink.active { 0u64 } else { spool_pack_budget(config.pack_policy.max_spool_bytes) }
+    let stream_batch_budget = if sink.active { config.pack_policy.max_spool_bytes } else { 0u64 }
+    let streamed_bytes: u64 = 0
     let captured_new_files: u64 = 0
     let spool_deferred = false
     let spool_deferred_count: u64 = 0
@@ -1772,7 +2071,7 @@ priv fn run_capture_inner(
         }
     }
 
-    for item in items {
+    for item in capture_items {
         if spool_deferred {
             match prior_map.lookup(item.rel_path) {
                 .Some(prev) => {
@@ -1850,7 +2149,47 @@ priv fn run_capture_inner(
             }
             .RegularFile | .SqliteSnapshot => {
                 let is_sqlite = item.kind is .SqliteSnapshot
-                // Under a tight `--max-spool-mb`, seal already-completed files in `pb` BEFORE
+                // In streaming mode, checkpoint cleanly between files once `stream_batch_budget`
+                // of new packs has been uploaded (never aborting an in-flight oversized file!).
+                if sink.active
+                    && stream_batch_budget > 0u64
+                    && captured_new_files > 0u64
+                    && streamed_bytes >= stream_batch_budget
+                {
+                    if !pb.chunks.is_empty() {
+                        flush_pack_builder(
+                            config.repo_dir,
+                            config.pack_policy,
+                            now_wall,
+                            mut pb,
+                            mut pending_file_refs,
+                            mut pending_seg_refs,
+                            mut empty_segs,
+                            mut empty_sealed,
+                            mut entries,
+                            chunk_index,
+                            mut staged_remote_run,
+                            mut streamed_this_run,
+                            mut verified_packs,
+                            mut spool_bytes,
+                            mut streamed_bytes,
+                            mut sealed_this_run,
+                            mut sink,
+                            mut telemetry,
+                        )?
+                        pb.started_ns = std.sys.Clock.now()
+                    }
+                    if prior_map.lookup(item.rel_path) is .Some(prev) {
+                        entries.push(prev)
+                    }
+                    if spool_deferred_first.is_empty() {
+                        spool_deferred_first = item.rel_path.clone()
+                    }
+                    spool_deferred_count += 1
+                    spool_deferred = true
+                    continue
+                }
+                // Under a tight local offline `--max-spool-mb`, seal already-completed files in `pb` BEFORE
                 // starting a next file whose size could push us over `pack_budget`, so
                 // multi-file bootstrap commits the completed prefix cleanly and defers the rest!
                 if pack_budget > 0u64
@@ -1869,9 +2208,13 @@ priv fn run_capture_inner(
                         mut empty_sealed,
                         mut entries,
                         chunk_index,
+                        mut staged_remote_run,
+                        mut streamed_this_run,
                         mut verified_packs,
                         mut spool_bytes,
+                        mut streamed_bytes,
                         mut sealed_this_run,
+                        mut sink,
                         mut telemetry,
                     )
                     if pre_flush_res is .Err(err) {
@@ -1900,7 +2243,8 @@ priv fn run_capture_inner(
                 }
                 let saved_entries_len = entries.len()
                 let saved_sealed_len = sealed_this_run.len()
-                let can_defer_on_cap = captured_new_files > 0u64
+                let can_defer_on_cap = !sink.active
+                    && captured_new_files > 0u64
                     && pending_file_refs.is_empty()
                     && pending_seg_refs.is_empty()
                     && pb.chunks.is_empty()
@@ -1917,9 +2261,13 @@ priv fn run_capture_inner(
                             mut entries,
                             chunk_index,
                             confirmed_pruned_run,
+                            mut staged_remote_run,
+                            mut streamed_this_run,
                             mut verified_packs,
                             mut spool_bytes,
+                            mut streamed_bytes,
                             mut sealed_this_run,
+                            mut sink,
                             mut telemetry,
                         )?
                     } else {
@@ -1938,9 +2286,13 @@ priv fn run_capture_inner(
                                 mut entries,
                                 chunk_index,
                                 confirmed_pruned_run,
+                                mut staged_remote_run,
+                                mut streamed_this_run,
                                 mut verified_packs,
                                 mut spool_bytes,
+                                mut streamed_bytes,
                                 mut sealed_this_run,
+                                mut sink,
                                 mut telemetry,
                             )? {
                                 break true
@@ -1962,9 +2314,13 @@ priv fn run_capture_inner(
                                 mut empty_sealed,
                                 mut entries,
                                 chunk_index,
+                                mut staged_remote_run,
+                                mut streamed_this_run,
                                 mut verified_packs,
                                 mut spool_bytes,
+                                mut streamed_bytes,
                                 mut sealed_this_run,
+                                mut sink,
                                 mut telemetry,
                             )?
                             pb.started_ns = std.sys.Clock.now()
@@ -2016,7 +2372,7 @@ priv fn run_capture_inner(
                             spool_deferred_count += 1
                             spool_deferred = true
                         } else {
-                            if is_spool_cap_error(err) {
+                            if !sink.active && is_spool_cap_error(err) {
                                 let _gc = (try cleanup_unreferenced_run_packs(config.repo_dir, chunk_index, sealed_this_run.view_of())).is_ok()
                                 write_spool_cap_backoff(config.repo_dir, config.stream_id, spool_cap_error_kind(err), config.pack_policy, head.digest, tree_fp)
                             }
@@ -2054,18 +2410,31 @@ priv fn run_capture_inner(
         mut empty_sealed,
         mut entries,
         chunk_index,
+        mut staged_remote_run,
+        mut streamed_this_run,
         mut verified_packs,
         mut spool_bytes,
+        mut streamed_bytes,
         mut sealed_this_run,
+        mut sink,
         mut telemetry,
     )
     if final_flush_res is .Err(err) {
-        if is_spool_cap_error(err) {
+        if !sink.active && is_spool_cap_error(err) {
             let _gc = (try cleanup_unreferenced_run_packs(config.repo_dir, chunk_index, sealed_this_run.view_of())).is_ok()
             write_spool_cap_backoff(config.repo_dir, config.stream_id, spool_cap_error_kind(err), config.pack_policy, head.digest, tree_fp)
         }
         fail err
     }
+
+    // Restore canonical `rel_path` order after fresh-first capture ordering and
+    // verify whole-file chunk/segment completeness BEFORE publishing any manifest.
+    entries.sort_by { a, b =>
+        if a.rel_path < b.rel_path { .Less }
+        else if a.rel_path > b.rel_path { .Greater }
+        else { .Equal }
+    }
+    verify_entries_before_commit(entries.view_of())?
 
     // Compute exact delta against prior committed state.
     let current_paths: Set<str> = Set.new()
@@ -2098,6 +2467,7 @@ priv fn run_capture_inner(
         && gaps.is_empty()
     {
         cleanup_unreferenced_run_packs(config.repo_dir, chunk_index, sealed_this_run.view_of())?
+        record_stream_contact(config.repo_dir, config.stream_id, now_wall)
         return CommitResult {
             already_committed: true,
             committed_digest: head.digest,
@@ -2144,7 +2514,8 @@ priv fn run_capture_inner(
         deleted_paths: batch_deleted,
     }
     let batch_bytes = encode_commit_batch(batch)
-    if config.pack_policy.max_spool_bytes > 0u64 {
+    let batch_digest = blake3_hex(batch_bytes.view_of())
+    if !sink.active && config.pack_policy.max_spool_bytes > 0u64 {
         let cur_spool = store_spool_total_bytes(config.repo_dir)
         if cur_spool + batch_bytes.len() > config.pack_policy.max_spool_bytes {
             let _gc = (try cleanup_unreferenced_run_packs(config.repo_dir, chunk_index, sealed_this_run.view_of())).is_ok()
@@ -2156,8 +2527,48 @@ priv fn run_capture_inner(
         }
     }
     telemetry.logical_bytes_written += batch_bytes.len()
-    let commit = store_commit_manifest_unlocked(config.repo_dir, batch_bytes.view_of(), false)?
+    let commit = if sink.active {
+        // Persist `.pending_stream_commit.pb` BEFORE remote commit so a crash right
+        // after hub confirmation cleanly finishes local commit on next contact, while
+        // any disconnect before hub confirmation leaves both repos cleanly at `head`.
+        write_private_durable(pending_commit_path, batch_bytes.view_of())?
+        stream_sink_commit_manifest(
+            mut sink,
+            config.stream_id,
+            batch_bytes.view_of(),
+            next_seq,
+            batch_digest,
+            mut telemetry,
+        )?
+        // Hub durably committed: promote streamed packs from `.staged_remote` to `.confirmed_pruned`!
+        let to_promote: Vec<str> = []
+        for sp in streamed_this_run {
+            to_promote.push(sp.clone())
+        }
+        for e in batch.entries {
+            for c in e.chunks {
+                if staged_remote_run.contains(c.pack_id) {
+                    to_promote.push(c.pack_id.clone())
+                }
+            }
+            for seg in e.sqlite_segments {
+                if staged_remote_run.contains(seg.pack_id) {
+                    to_promote.push(seg.pack_id.clone())
+                }
+            }
+        }
+        if !to_promote.is_empty() {
+            record_confirmed_pruned_packs(config.repo_dir, to_promote.view_of())?
+            clear_staged_remote_packs(config.repo_dir, to_promote.view_of())?
+        }
+        let local_c = store_commit_manifest_unlocked(config.repo_dir, batch_bytes.view_of(), false)?
+        let _rm_p = (try std.sys.Fs.remove(pending_commit_path)).is_ok()
+        local_c
+    } else {
+        store_commit_manifest_unlocked(config.repo_dir, batch_bytes.view_of(), false)?
+    }
     committed_ok = true
+    record_stream_contact(config.repo_dir, config.stream_id, now_wall)
     let _clr_bo = (try std.sys.Fs.remove(spool_cap_blocked_path(config.repo_dir, config.stream_id))).is_ok()
     cleanup_unreferenced_run_packs(config.repo_dir, chunk_index, sealed_this_run.view_of())?
     commit

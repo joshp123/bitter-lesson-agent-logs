@@ -3498,7 +3498,8 @@ test "generic record_text projection parity covers Codex item_completed, pi, Cla
 
         let status_txt = std.sys.Fs.read_text("${proj}/status.txt")?
         assert(status_txt.contains("bitter-lesson-agent-logs: last run finished"))
-        assert(status_txt.contains("parity-host: last batch committed"))
+        assert(status_txt.contains("parity-host: last_contact "))
+        assert(status_txt.contains("last_change "))
         assert(status_txt.contains("head seq=1, projected_seq=1"))
         assert(status_txt.contains("Failed files: none."))
     }
@@ -3631,5 +3632,199 @@ test "Antigravity live parity, cold zstd tool-output compression, single-file ro
         assert(mc_mask >= 1u64)
         assert(!out_mask.contains(fake_real))
         assert(out_mask.contains("[secret]"))
+    }
+}
+
+test "bounded streaming capture clears oversized incompressible files with zero local packs, protects staged packs across hub GC, reuses confirmed chunks, prioritizes fresh files, and reports missing or idle streams" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-stream-")?
+        defer tmp.close_quiet()
+        let base = tmp.path()
+
+        // 1. Incompressible 180 KiB file (nearly 3x larger than max_spool_bytes=64 KiB!)
+        // + a newer chat file MUST both stream directly to hub with 0 local pack bytes.
+        let src = "${base}/src"
+        let t3c_dir = "${base}/t3c"
+        let spool = "${base}/spool"
+        let hub = "${base}/hub"
+        let restore_dir = "${base}/restore"
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.Fs.make_dir_all(t3c_dir)?
+        init_repo(hub)?
+
+        let big_in: Vec<u8> = []
+        let seed_u: u64 = 0x517cc1b727220a95u64
+        for _k in 0u64..46080u64 {
+            seed_u = seed_u ^ (seed_u << 13u64)
+            seed_u = seed_u ^ (seed_u >> 7u64)
+            seed_u = seed_u ^ (seed_u << 17u64)
+            big_in.push((seed_u & 0xffu64).to_u8())
+            big_in.push(((seed_u >> 8u64) & 0xffu64).to_u8())
+            big_in.push(((seed_u >> 16u64) & 0xffu64).to_u8())
+            big_in.push(((seed_u >> 24u64) & 0xffu64).to_u8())
+        }
+        std.sys.Fs.write_durable("${src}/oversized.jsonl.zst", big_in.view_of(), .Stable)?
+        let chat_payload = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"newer-queued-chat\"}}\n"
+        std.sys.Fs.write_durable("${src}/newer.jsonl", std.bytes.of_str(chat_payload).view_of(), .Stable)?
+        sqlite_exec_sql(
+            "${t3c_dir}/t3-threads-and-messages.sqlite",
+            "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, payload_json TEXT); CREATE TABLE orchestration_v2_projection_messages (message_rowid_in_t3_database INTEGER PRIMARY KEY, thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT); INSERT INTO orchestration_v2_projection_threads VALUES ('ts1', '{\"title\":\"FreshFirst\",\"createdAt\":\"2026-12-28T10:00:00Z\"}'); INSERT INTO orchestration_v2_projection_messages VALUES (1, 'ts1', 'user', '2026-12-28T10:01:00Z', '{\"createdBy\":\"user\",\"text\":\"priority-zero-t3\"}');",
+        )?
+
+        let cfg = ArchiveConfig {
+            stream_id: "mac-stream",
+            repo_dir: spool.clone(),
+            roots: [
+                RootSpec { name: "sessions", path: src.clone() },
+                RootSpec { name: "t3-compact", path: t3c_dir.clone() },
+            ],
+            pack_policy: PackPolicy {
+                target_pack_bytes: 32_768u64,
+                max_spool_bytes: 65_536u64,
+            },
+            sqlite_page_deltas: true,
+        }
+        // First streaming batch captures t3-compact (priority 0) + first file(s);
+        // run until zero gaps (at most 3 batches) and assert ZERO local pack bytes throughout!
+        let batch_n: u64 = 0
+        while batch_n < 4u64 {
+            let (_c, _rep) = run_capture_streaming(
+                cfg,
+                .LocalDir { path: hub.clone() },
+                false,
+            )?
+            assert(store_packs_total_bytes(spool)? == 0u64)
+            let ms = list_stream_manifests(hub, "mac-stream")?
+            if batch_n == 0u64 {
+                // Batch 1 MUST already contain t3-compact (fresh-first priority 0)!
+                let m0_map = materialize_entries_from_manifests(ms.view_of())
+                assert(m0_map.contains("t3-compact/t3-threads-and-messages.sqlite"))
+            }
+            if ms[ms.len() - 1u64].batch.gaps.is_empty() {
+                break
+            }
+            batch_n += 1
+        }
+        let hub_ms = list_stream_manifests(hub, "mac-stream")?
+        assert(hub_ms[hub_ms.len() - 1u64].batch.gaps.is_empty())
+        let (ver_sum, _) = verify_repository(hub, "mac-stream")?
+        assert(ver_sum.gaps_observed == 0u64)
+
+        let (_, _) = read_extract_generation(hub, "mac-stream", .None, restore_dir)?
+        let restored_big = std.sys.Fs.read("${restore_dir}/sessions/oversized.jsonl.zst")?
+        assert(restored_big.len() == big_in.len())
+        assert(blake3_hex(restored_big.view_of()) == blake3_hex(big_in.view_of()))
+        let restored_chat = std.sys.Fs.read_text("${restore_dir}/sessions/newer.jsonl")?
+        assert(restored_chat == chat_payload)
+
+        // 2. Hub staged-pack GC survival + chunk reuse on retry + offline refusal of uncommitted staged pack:
+        let retry_src = "${base}/retry-src"
+        let retry_spool = "${base}/retry-spool"
+        let retry_hub = "${base}/retry-hub"
+        let hub_other = "${base}/hub-other"
+        std.sys.Fs.make_dir_all(retry_src)?
+        std.sys.Fs.make_dir_all(hub_other)?
+        init_repo(retry_hub)?
+        init_repo(retry_spool)?
+        std.sys.Fs.write_durable("${hub_other}/h.jsonl", std.bytes.of_str("{\"hub\":1}\n").view_of(), .Stable)?
+
+        // Simulate an interrupted upload of `oversized.jsonl.zst`: capture once into a scratch repo
+        // to get real verified packs, stage pack 0 onto `retry_hub` with `mark_staged_pack`,
+        // record it in `retry_spool`'s `chunks.sqlite` + `packs/.staged_remote` (WITHOUT committing
+        // any manifest on `retry_hub` or `retry_spool`!).
+        let tmp_seed_repo = "${base}/seed-repo"
+        std.sys.Fs.write_durable("${retry_src}/big.bin", big_in.view_of(), .Stable)?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "seed",
+            repo_dir: tmp_seed_repo.clone(),
+            roots: [RootSpec { name: "r", path: retry_src.clone() }],
+            pack_policy: PackPolicy { target_pack_bytes: 32_768u64 },
+        })?
+        let seed_packs = store_list_pack_ids(tmp_seed_repo)?
+        assert(seed_packs.len() >= 3u64)
+        let staged_pid = seed_packs[0].clone()
+        let staged_bytes = std.sys.Fs.read(pack_file_path(tmp_seed_repo, staged_pid))?
+        let staged_parsed = parse_and_verify_pack_envelope(staged_bytes.view_of())?
+        let _ = store_put_pack(retry_hub, staged_pid, staged_bytes.view_of())?
+        mark_staged_pack(retry_hub, staged_pid)?
+
+        // Trigger hub orphan GC via another stream capture on `retry_hub`:
+        // staged pack MUST survive because its `.staged/` pin is within 24h TTL!
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "hub-local",
+            repo_dir: retry_hub.clone(),
+            roots: [RootSpec { name: "h", path: hub_other.clone() }],
+        })?
+        assert(std.sys.Fs.exists(pack_file_path(retry_hub, staged_pid))?)
+
+        // Record `staged_pid` in `retry_spool` as uncommitted `.staged_remote` + chunk index.
+        let r_idx = open_chunk_index(retry_spool, "retry-stream")?
+        chunk_index_insert_footer(r_idx, staged_pid, staged_parsed.footer)?
+        chunk_index_close(r_idx)
+        record_staged_remote_packs(retry_spool, [staged_pid.clone()])?
+
+        // Online retry via `run_capture_streaming` MUST reuse confirmed chunks from `staged_pid`
+        // (deduped > 0) and promote it cleanly to `.confirmed_pruned` after commit!
+        let (_rc, retry_rep) = run_capture_streaming(
+            ArchiveConfig {
+                stream_id: "retry-stream",
+                repo_dir: retry_spool.clone(),
+                roots: [RootSpec { name: "r", path: retry_src.clone() }],
+                pack_policy: PackPolicy { target_pack_bytes: 32_768u64 },
+            },
+            .LocalDir { path: retry_hub.clone() },
+            false,
+        )?
+        assert(retry_rep.chunks_deduped >= 1u64)
+        assert(store_packs_total_bytes(retry_spool)? == 0u64)
+        let (_, _) = verify_repository(retry_hub, "retry-stream")?
+        // Zero-change idle run updates `last_contact` without advancing seq:
+        let (idle_c, _) = run_capture_streaming(
+            ArchiveConfig {
+                stream_id: "retry-stream",
+                repo_dir: retry_spool.clone(),
+                roots: [RootSpec { name: "r", path: retry_src.clone() }],
+                pack_policy: PackPolicy { target_pack_bytes: 32_768u64 },
+            },
+            .LocalDir { path: retry_hub.clone() },
+            false,
+        )?
+        assert(idle_c.already_committed)
+        assert(read_stream_contact_ns(retry_hub, "retry-stream") is .Some(_))
+
+        // 3. Offline capture MUST NOT trust an uncommitted `.staged_remote` pack!
+        let off_spool = "${base}/off-spool"
+        init_repo(off_spool)?
+        let o_idx = open_chunk_index(off_spool, "off-stream")?
+        chunk_index_insert_footer(o_idx, staged_pid, staged_parsed.footer)?
+        chunk_index_close(o_idx)
+        record_staged_remote_packs(off_spool, [staged_pid.clone()])?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "off-stream",
+            repo_dir: off_spool.clone(),
+            roots: [RootSpec { name: "r", path: retry_src.clone() }],
+            pack_policy: PackPolicy { target_pack_bytes: 32_768u64 },
+        })?
+        // Offline repo MUST verify standalone with zero missing packs!
+        let (_, _) = verify_repository(off_spool, "off-stream")?
+
+        // 4. Projection observability: missing expected stream & missing `-t3-full` MUST be reported!
+        let obs_out = "${base}/obs-out"
+        let (_, _) = run_project_with_options(
+            hub,
+            obs_out,
+            ProjectOptions {
+                stream_filters: ["mac-stream", "absent-mac"],
+                human_label: "josh",
+                timezone: "UTC",
+                compress_tool_output: true,
+            },
+        )?
+        let obs_status = std.sys.Fs.read_text("${obs_out}/status.txt")?
+        assert(obs_status.contains("mac-stream: last_contact "))
+        assert(obs_status.contains("mac-stream-t3-full: MISSING"))
+        assert(obs_status.contains("absent-mac: MISSING"))
+        assert(obs_status.contains("Missing expected stream: absent-mac"))
+        assert(!obs_status.contains("Failed files: none."))
     }
 }

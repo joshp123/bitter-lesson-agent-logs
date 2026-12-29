@@ -1806,7 +1806,7 @@ pub fn run_project_with_options(
         }
     }
     let streams: Vec<str> = if requested_streams.is_empty() {
-        all_streams
+        all_streams.clone()
     } else {
         let available: Set<str> = Set.new()
         for s in all_streams {
@@ -1823,6 +1823,22 @@ pub fn run_project_with_options(
             filtered.push(want.clone())
         }
         filtered
+    }
+    let missing_requested_streams: Vec<str> = []
+    if !options.stream_filters.is_empty() {
+        let avail_chk: Set<str> = Set.new()
+        for s in all_streams {
+            let _ = avail_chk.insert(s.clone())
+        }
+        for want in requested_streams {
+            if !avail_chk.contains(want) {
+                missing_requested_streams.push(want.clone())
+            }
+        }
+    }
+    let all_stream_set: Set<str> = Set.new()
+    for s in all_streams {
+        let _ = all_stream_set.insert(s.clone())
     }
 
     let summary = ProjectSummary {
@@ -2099,11 +2115,51 @@ pub fn run_project_with_options(
             let tip = manifests[manifests.len() - 1u64]
             for g in tip.batch.gaps {
                 let (mgp, _) = mask_secrets(masker, g.rel_path)
-                gap_status_lines.push("Active capture gap: ${stream_id}/${mgp}: ${g.reason}")
+                let gts = if g.observed_at_unix_ns > 0i64 {
+                    format_epoch_ns_local(g.observed_at_unix_ns)
+                } else {
+                    "unknown"
+                }
+                gap_status_lines.push("Active capture gap: ${stream_id}/${mgp}: ${g.reason} (observed ${gts})")
             }
             format_epoch_ns_local(tip.batch.committed_at_unix_ns)
         }
-        stream_status_lines.push("${stream_id}: last batch committed ${committed_str} (head seq=${head.sequence}, projected_seq=${new_last_seq})")
+        let contact_ns = match read_stream_contact_ns(repo_dir, stream_id) {
+            .Some(ts) => ts
+            .None => if manifests.is_empty() { 0i64 } else { manifests[manifests.len() - 1u64].batch.committed_at_unix_ns }
+        }
+        let contact_str = if contact_ns > 0i64 { format_epoch_ns_local(contact_ns) } else { "never" }
+        let active_gap_cnt = if manifests.is_empty() { 0u64 } else { manifests[manifests.len() - 1u64].batch.gaps.len() }
+        stream_status_lines.push(
+            "${stream_id}: last_contact ${contact_str}, last_change ${committed_str} (head seq=${head.sequence}, projected_seq=${new_last_seq}, gaps=${active_gap_cnt})",
+        )
+        let full_sid = "${stream_id}-t3-full"
+        if all_stream_set.contains(full_sid) {
+            let fhead_res = try read_stream_head(repo_dir, full_sid)
+            let fms_res = try list_stream_manifests(repo_dir, full_sid)
+            match (fhead_res, fms_res) {
+                (.Ok(fh), .Ok(fms)) => {
+                    let fts = if fms.is_empty() {
+                        "never"
+                    } else {
+                        format_epoch_ns_local(fms[fms.len() - 1u64].batch.committed_at_unix_ns)
+                    }
+                    let fcontact_ns = match read_stream_contact_ns(repo_dir, full_sid) {
+                        .Some(ts) => ts
+                        .None => if fms.is_empty() { 0i64 } else { fms[fms.len() - 1u64].batch.committed_at_unix_ns }
+                    }
+                    let fcontact_str = if fcontact_ns > 0i64 { format_epoch_ns_local(fcontact_ns) } else { "never" }
+                    stream_status_lines.push("${full_sid}: last_contact ${fcontact_str}, last_snapshot ${fts} (head seq=${fh.sequence})")
+                }
+                _ => {}
+            }
+        } else if !options.stream_filters.is_empty() {
+            stream_status_lines.push("${full_sid}: MISSING (no full T3 snapshot stream in repository)")
+        }
+    }
+    for msid in missing_requested_streams {
+        stream_status_lines.push("${msid}: MISSING (no stream in repository)")
+        gap_status_lines.push("Missing expected stream: ${msid}")
     }
 
     save_cursor(output_dir, cursor)?

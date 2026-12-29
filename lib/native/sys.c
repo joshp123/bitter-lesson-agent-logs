@@ -1419,8 +1419,10 @@ uint64_t bl_chunk_idx_open(const uint8_t *path_s, size_t path_n) {
 
     const char *init_sql =
         "PRAGMA journal_mode = WAL;"
-        "PRAGMA synchronous = NORMAL;"
-        "PRAGMA cache_size = -16384;";
+        "PRAGMA synchronous = OFF;"
+        "PRAGMA wal_autocheckpoint = 16384;"
+        "PRAGMA cache_size = -65536;"
+        "PRAGMA temp_store = MEMORY;";
     if (sqlite3_exec(idx->db, init_sql, NULL, NULL, NULL) != SQLITE_OK) {
         sqlite3_close(idx->db);
         free(idx);
@@ -1669,7 +1671,10 @@ void bl_chunk_idx_close(uint64_t handle) {
     if (!idx) return;
     if (idx->stmt_get) sqlite3_finalize(idx->stmt_get);
     if (idx->stmt_put) sqlite3_finalize(idx->stmt_put);
-    if (idx->db) sqlite3_close(idx->db);
+    if (idx->db) {
+        (void)sqlite3_exec(idx->db, "PRAGMA wal_checkpoint(TRUNCATE);", NULL, NULL, NULL);
+        sqlite3_close(idx->db);
+    }
     free(idx);
 }
 

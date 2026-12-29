@@ -28,7 +28,7 @@ priv fn print_out_or_warn(s: str) needs { std.sys.Stdio } {
 }
 
 priv fn usage_text() -> str {
-    "bitter-logs (Blood v0.0.25) - composable lossless agent log archive primitives\n\nCommands:\n  init        --repo DIR\n  capture     --repo DIR --stream ID --root NAME=PATH [--root ...] [--pack-mb N] [--window-log N] [--min-free-mb N] [--max-spool-mb N] [--no-sqlite-deltas] [--telemetry-jsonl FILE]\n              or: capture --config-pb FILE\n  replicate   --from DIR --to DIR|ssh://DEST/REPO [--to ...] [--remote-bin BIN] [--ssh-port N] [--stream ID] [--prune-spool] [--min-targets N] [--repair] [--telemetry-jsonl FILE]\n  serve-stdio --repo DIR\n  read        --repo DIR --list\n  read        --repo DIR --stream ID [--seq N] --out DIR [--overwrite] [--allow-gaps] [--skip-sqlite-check] [--telemetry-jsonl FILE]\n  read        --repo DIR --stream ID [--seq N] --file RELPATH [--allow-gaps] [--skip-sqlite-check]\n  verify      --repo DIR [--stream ID] [--telemetry-jsonl FILE]\n  project     --repo DIR --out DIR [--stream ID]... [--human-label LABEL] [--timezone IANA] [--compress-tool-output] [--telemetry-jsonl FILE]\n"
+    "bitter-logs (Blood v0.0.25) - composable lossless agent log archive primitives\n\nCommands:\n  init        --repo DIR\n  capture     --repo DIR --stream ID --root NAME=PATH [--root ...] [--pack-mb N] [--window-log N] [--min-free-mb N] [--max-spool-mb N] [--stream-to DIR|ssh://DEST/REPO] [--remote-bin BIN] [--ssh-port N] [--fallback-spool] [--no-sqlite-deltas] [--telemetry-jsonl FILE]\n              or: capture --config-pb FILE [--stream-to DIR|ssh://DEST/REPO] [--remote-bin BIN] [--ssh-port N] [--fallback-spool]\n  replicate   --from DIR --to DIR|ssh://DEST/REPO [--to ...] [--remote-bin BIN] [--ssh-port N] [--stream ID] [--prune-spool] [--min-targets N] [--repair] [--telemetry-jsonl FILE]\n  serve-stdio --repo DIR\n  read        --repo DIR --list\n  read        --repo DIR --stream ID [--seq N] --out DIR [--overwrite] [--allow-gaps] [--skip-sqlite-check] [--telemetry-jsonl FILE]\n  read        --repo DIR --stream ID [--seq N] --file RELPATH [--allow-gaps] [--skip-sqlite-check]\n  verify      --repo DIR [--stream ID] [--telemetry-jsonl FILE]\n  project     --repo DIR --out DIR [--stream ID]... [--human-label LABEL] [--timezone IANA] [--compress-tool-output] [--telemetry-jsonl FILE]\n"
 }
 
 priv fn cmd_init(args: [str]) -> u8 needs { bitter_logs.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
@@ -104,7 +104,7 @@ priv fn parse_target_spec(spec: str, remote_bin: str, port: u32) -> Option<bitte
     })
 }
 
-priv fn cmd_capture(args: [str]) -> u8 needs { bitter_logs.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn cmd_capture(args: [str]) -> u8 needs { bitter_logs.Native, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     let config_pb = ""
     let repo_dir = ""
     let stream_id = ""
@@ -116,6 +116,10 @@ priv fn cmd_capture(args: [str]) -> u8 needs { bitter_logs.Native, std.sys.Fs, s
     let max_spool_mb: u64 = 0
     let sqlite_deltas = true
     let telemetry_jsonl = ""
+    let stream_to_raw = ""
+    let remote_bin = "bitter-logs"
+    let ssh_port: u32 = 0u32
+    let fallback_spool = false
 
     let i: u64 = 1
     while i < args.len {
@@ -171,6 +175,22 @@ priv fn cmd_capture(args: [str]) -> u8 needs { bitter_logs.Native, std.sys.Fs, s
             }
             max_spool_mb = mb
             i += 2
+        } else if a == "--stream-to" && i + 1 < args.len {
+            stream_to_raw = args[i + 1].clone()
+            i += 2
+        } else if a == "--remote-bin" && i + 1 < args.len {
+            remote_bin = args[i + 1].clone()
+            i += 2
+        } else if a == "--ssh-port" && i + 1 < args.len {
+            let .Some(p) = parse_u64_flag(args[i + 1]) else {
+                write_err("error: invalid --ssh-port\n")
+                return 2u8
+            }
+            ssh_port = p.to_u32()
+            i += 2
+        } else if a == "--fallback-spool" {
+            fallback_spool = true
+            i += 1
         } else if a == "--no-sqlite-deltas" {
             sqlite_deltas = false
             i += 1
@@ -216,7 +236,15 @@ priv fn cmd_capture(args: [str]) -> u8 needs { bitter_logs.Native, std.sys.Fs, s
         }
     }
 
-    let (commit_res, report) = bitter_logs.run_capture_with_report(cfg)
+    let (commit_res, report) = if stream_to_raw.is_empty() {
+        bitter_logs.run_capture_with_report(cfg)
+    } else {
+        let .Some(stream_target) = parse_target_spec(stream_to_raw, remote_bin, ssh_port) else {
+            write_err("error: invalid --stream-to target URI: ${stream_to_raw}\n")
+            return 2u8
+        }
+        bitter_logs.run_capture_streaming_with_report(cfg, stream_target, fallback_spool)
+    }
     if cfg.telemetry.enabled {
         emit_telemetry_best_effort(report, cfg.telemetry.jsonl_path)
     }
@@ -336,7 +364,7 @@ priv fn cmd_replicate(args: [str]) -> u8 needs { bitter_logs.Native, std.sys.Fs,
     0u8
 }
 
-priv fn cmd_serve_stdio(args: [str]) -> u8 needs { bitter_logs.Native, std.sys.Fs, std.sys.Stdio } {
+priv fn cmd_serve_stdio(args: [str]) -> u8 needs { bitter_logs.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let repo_dir = ""
     let i: u64 = 1
     while i < args.len {
@@ -521,7 +549,7 @@ priv fn cmd_verify(args: [str]) -> u8 needs { bitter_logs.Native, std.sys.Fs, st
         }
     }
     emit_telemetry_best_effort(report, telemetry_jsonl)
-    print_out_or_warn("verify OK: streams=${summary.streams_verified} manifests=${summary.manifests_verified} packs=${summary.packs_verified} files=${summary.files_verified} sqlite_dbs=${summary.sqlite_dbs_verified} gaps=${summary.gaps_observed}\n")
+    print_out_or_warn("verify OK: streams=${summary.streams_verified} manifests=${summary.manifests_verified} packs=${summary.packs_verified} files=${summary.files_verified} sqlite_dbs=${summary.sqlite_dbs_verified} head_gaps=${summary.head_gaps} historical_gaps=${summary.gaps_observed}\n")
     0u8
 }
 

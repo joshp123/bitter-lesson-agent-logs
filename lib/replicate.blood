@@ -95,7 +95,7 @@ priv fn read_exact_from_child(
 priv fn handle_rpc_request(
     repo_dir: str,
     req: RpcRequest,
-) -> RpcResponse needs { Native, std.sys.Fs } {
+) -> RpcResponse needs { Native, std.sys.Fs, std.sys.Clock } {
     match req.kind {
         .Hello => {
             if req.min_proto_ver > RPC_PROTO_VERSION
@@ -133,6 +133,7 @@ priv fn handle_rpc_request(
                     Error { message, .. } => return RpcResponse { ok: false, error: message }
                 }
             }
+            record_stream_contact(repo_dir, req.stream_id, std.sys.Clock.wall().ns)
             RpcResponse {
                 ok: true,
                 writer_epoch: head.writer_epoch,
@@ -150,6 +151,7 @@ priv fn handle_rpc_request(
                 if !has {
                     missing.push(pid.clone())
                 } else {
+                    refresh_staged_pack_if_present(repo_dir, pid)
                     let ino = store_pack_inode_key(repo_dir, pid) catch {
                         Error { message, .. } => return RpcResponse { ok: false, error: message }
                     }
@@ -162,6 +164,7 @@ priv fn handle_rpc_request(
             let _ = store_put_pack(repo_dir, req.pack_id, req.payload.view_of()) catch {
                 Error { message, .. } => return RpcResponse { ok: false, error: message }
             }
+            let _ = (try mark_staged_pack(repo_dir, req.pack_id)).is_ok()
             let ino = store_pack_inode_key(repo_dir, req.pack_id) catch {
                 Error { message, .. } => return RpcResponse { ok: false, error: message }
             }
@@ -174,6 +177,7 @@ priv fn handle_rpc_request(
             let res = store_commit_manifest(repo_dir, req.payload.view_of(), true) catch {
                 Error { message, .. } => return RpcResponse { ok: false, error: message }
             }
+            record_stream_contact(repo_dir, req.stream_id, std.sys.Clock.wall().ns)
             RpcResponse {
                 ok: true,
                 already_committed: res.already_committed,
@@ -187,7 +191,7 @@ priv fn handle_rpc_request(
 
 pub fn run_serve_stdio(
     repo_dir: str,
-) needs { Native, std.sys.Fs, std.sys.Stdio } fails { Error } {
+) needs { Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Error } {
     verify_repo_exists(repo_dir)?
     let _ = store_repo_id(repo_dir)?
     // Hold shared receive lease across the session so concurrent `capture` orphan GC
@@ -1077,4 +1081,404 @@ pub fn replicate_to_targets_with_mode(
     }
 
     (total, finish_telemetry(telemetry))
+}
+
+// Persistent pack/manifest streaming sink used by `capture --stream-to` so sealed
+// 32 MiB packs drain directly to the hub mid-file with ~0 local pack disk usage
+// (eliminating head-of-line blocking on oversized `.jsonl.zst` and multi-GiB SQLite DBs).
+pub struct StreamSink {
+    pub active: bool
+    pub is_ssh: bool
+    pub local_dst: str
+    pub repo_id: str
+    pub packs_identity: str
+    pub confirmed: Set<str>
+    pub ssh_carry: std.bytes.Bytes
+    pub ssh_child: Vec<std.sys.IoChild>
+}
+
+pub fn stream_sink_disabled() -> StreamSink {
+    StreamSink {
+        active: false,
+        is_ssh: false,
+        local_dst: "",
+        repo_id: "",
+        packs_identity: "",
+        confirmed: Set.new(),
+        ssh_carry: std.bytes.Bytes.new(),
+        ssh_child: Vec.new_linear<std.sys.IoChild>(),
+    }
+}
+
+priv fn stream_sink_ssh_rpc(
+    mut sink: StreamSink,
+    req: RpcRequest,
+    mut telemetry: TelemetryRun,
+) -> RpcResponse fails { Error } {
+    let child = sink.ssh_child.pop_linear() catch {
+        NotFound { .. } => fail error(.Remote, "streaming SSH session is not open")
+    }
+    let res: Result<RpcResponse, Error> = try child_rpc(mut child, mut sink.ssh_carry, req, mut telemetry)
+    sink.ssh_child.push_linear(move child)
+    match res {
+        .Ok(resp) => resp
+        .Err(err) => fail err
+    }
+}
+
+pub fn stream_sink_open(
+    src_repo: str,
+    target: ReplicationTarget,
+    mut telemetry: TelemetryRun,
+) -> StreamSink needs { Native, std.sys.Fs, std.sys.Process } fails { Error } {
+    verify_repo_exists(src_repo)?
+    let src_repo_id = store_repo_id(src_repo)?
+    let src_packs_id = store_packs_identity(src_repo)?
+    match target {
+        .None => stream_sink_disabled()
+        .LocalDir { path } => {
+            verify_repo_exists(path)?
+            let dst_repo_id = store_repo_id(path)?
+            if dst_repo_id == src_repo_id {
+                fail error(.InvalidConfig, "refusing to stream capture onto itself (matching REPO_ID ${src_repo_id})")
+            }
+            let dst_packs_id = store_packs_identity(path)?
+            if storage_identities_overlap(dst_packs_id, src_packs_id) {
+                fail error(.InvalidConfig, "refusing to stream capture onto target sharing packs/, manifests/, or streams/ directory")
+            }
+            StreamSink {
+                active: true,
+                is_ssh: false,
+                local_dst: path.clone(),
+                repo_id: dst_repo_id,
+                packs_identity: dst_packs_id,
+                confirmed: Set.new(),
+                ssh_carry: std.bytes.Bytes.new(),
+                ssh_child: Vec.new_linear<std.sys.IoChild>(),
+            }
+        }
+        .Ssh { target: ssh } => {
+            let cmd = std.sys.command("ssh")
+            if ssh.port > 0u32 {
+                cmd.args.push("-p")
+                cmd.args.push("${ssh.port}")
+            }
+            cmd.args.push("-o")
+            cmd.args.push("BatchMode=yes")
+            cmd.args.push("-o")
+            cmd.args.push("ConnectTimeout=10")
+            cmd.args.push("-o")
+            cmd.args.push("ServerAliveInterval=15")
+            cmd.args.push("-o")
+            cmd.args.push("ServerAliveCountMax=3")
+            cmd.args.push(ssh.destination.clone())
+            cmd.args.push("${posix_shell_quote(ssh.remote_bin)} serve-stdio --repo ${posix_shell_quote(ssh.remote_repo)}")
+
+            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+                std.sys.IoError { path, .. } => fail error(.Io, "failed to spawn ssh for streaming capture: ${path}")
+            }
+            let carry = std.bytes.Bytes.new()
+            let hello_res: Result<RpcResponse, Error> = try child_rpc(
+                mut child,
+                mut carry,
+                RpcRequest {
+                    kind: .Hello,
+                    min_proto_ver: RPC_PROTO_VERSION,
+                    max_proto_ver: RPC_PROTO_VERSION,
+                    max_window_log: 27u32,
+                },
+                mut telemetry,
+            )
+            let hello = match hello_res {
+                .Ok(h) => h
+                .Err(err) => {
+                    child.abort()
+                    fail err
+                }
+            }
+            if !hello.ok {
+                child.abort()
+                fail error(.Remote, "streaming remote HELLO failed: ${hello.error}")
+            }
+            if hello.repo_id == src_repo_id {
+                child.abort()
+                fail error(.InvalidConfig, "refusing to stream capture onto itself over SSH (matching REPO_ID)")
+            }
+            if storage_identities_overlap(hello.packs_identity, src_packs_id) {
+                child.abort()
+                fail error(.InvalidConfig, "refusing to stream capture onto target sharing packs/, manifests/, or streams/ identity")
+            }
+            let childs = Vec.new_linear<std.sys.IoChild>()
+            childs.push_linear(move child)
+            StreamSink {
+                active: true,
+                is_ssh: true,
+                local_dst: "",
+                repo_id: hello.repo_id,
+                packs_identity: hello.packs_identity,
+                confirmed: Set.new(),
+                ssh_carry: carry,
+                ssh_child: childs,
+            }
+        }
+    }
+}
+
+pub fn stream_sink_has_pack(
+    mut sink: StreamSink,
+    pack_id: str,
+    mut telemetry: TelemetryRun,
+) -> bool needs { Native, std.sys.Fs } fails { Error } {
+    if !sink.active {
+        return false
+    }
+    if sink.confirmed.contains(pack_id) {
+        return true
+    }
+    if !sink.is_ssh {
+        let (has_ok, checked_bytes) = store_has_verified_pack_counted(sink.local_dst, pack_id)?
+        telemetry.logical_bytes_read += checked_bytes
+        if has_ok {
+            refresh_staged_pack_if_present(sink.local_dst, pack_id)
+            let _ = sink.confirmed.insert(pack_id.clone())
+        }
+        return has_ok
+    }
+    let pids: Vec<str> = [pack_id.clone()]
+    let inv = stream_sink_ssh_rpc(
+        mut sink,
+        RpcRequest {
+            kind: .Inventory,
+            pack_ids: pids,
+        },
+        mut telemetry,
+    )?
+    if !inv.ok {
+        fail error(.Remote, "streaming remote INVENTORY failed: ${inv.error}")
+    }
+    if inv.missing_pack_ids.is_empty() {
+        let _ = sink.confirmed.insert(pack_id.clone())
+        return true
+    }
+    false
+}
+
+pub fn stream_sink_put_pack(
+    mut sink: StreamSink,
+    pack_id: str,
+    pack_bytes: [u8],
+    mut telemetry: TelemetryRun,
+) -> bool needs { Native, std.sys.Fs } fails { Error } {
+    if !sink.active {
+        return false
+    }
+    if stream_sink_has_pack(mut sink, pack_id, mut telemetry)? {
+        return false
+    }
+    if !sink.is_ssh {
+        let _ = store_put_pack(sink.local_dst, pack_id, pack_bytes)?
+        mark_staged_pack(sink.local_dst, pack_id)?
+        let _ = sink.confirmed.insert(pack_id.clone())
+        return true
+    }
+    let payload = Vec.with_capacity<u8>(pack_bytes.len)
+    for b in pack_bytes {
+        payload.push(b)
+    }
+    let put = stream_sink_ssh_rpc(
+        mut sink,
+        RpcRequest {
+            kind: .PutPack,
+            pack_id: pack_id.clone(),
+            payload: payload,
+        },
+        mut telemetry,
+    )?
+    if !put.ok {
+        fail error(.Remote, "streaming remote PUT_PACK failed for ${pack_id}: ${put.error}")
+    }
+    let _ = sink.confirmed.insert(pack_id.clone())
+    true
+}
+
+pub fn stream_sink_commit_manifest(
+    mut sink: StreamSink,
+    stream_id: str,
+    manifest_bytes: [u8],
+    expected_seq: u64,
+    expected_digest: str,
+    mut telemetry: TelemetryRun,
+) needs { Native, std.sys.Fs, std.sys.Clock } fails { Error } {
+    if !sink.active {
+        return
+    }
+    if !sink.is_ssh {
+        let res = store_commit_manifest(sink.local_dst, manifest_bytes, true)?
+        if res.sequence != expected_seq || res.committed_digest != expected_digest {
+            fail error(.BrokenManifestChain, "streaming local commit receipt disagrees with manifest seq ${expected_seq}")
+        }
+        record_stream_contact(sink.local_dst, stream_id, std.sys.Clock.wall().ns)
+        return
+    }
+    let payload = Vec.with_capacity<u8>(manifest_bytes.len)
+    for b in manifest_bytes {
+        payload.push(b)
+    }
+    let cm = stream_sink_ssh_rpc(
+        mut sink,
+        RpcRequest {
+            kind: .CommitManifest,
+            stream_id: stream_id.clone(),
+            payload: payload,
+        },
+        mut telemetry,
+    )?
+    if !cm.ok {
+        fail error(.Remote, "streaming remote COMMIT_MANIFEST failed: ${cm.error}")
+    }
+    if cm.head_sequence != expected_seq || cm.committed_digest != expected_digest {
+        fail error(.BrokenManifestChain, "streaming remote commit receipt disagrees with manifest seq ${expected_seq}")
+    }
+}
+
+// Reconciles remote HEAD with local HEAD before starting a streaming capture:
+// 1. Finishes any interrupted `.pending_stream_commit.pb` if the hub already committed it,
+//    or clears it safely if the hub never received the commit.
+// 2. Uploads any local-ahead manifests committed during an earlier offline spool run
+//    and prunes their local packs once the hub confirms them.
+pub fn stream_sink_sync_pending_prefix(
+    mut sink: StreamSink,
+    src_repo: str,
+    stream_id: str,
+    mut telemetry: TelemetryRun,
+) needs { Native, std.sys.Fs, std.sys.Clock } fails { Error } {
+    if !sink.active {
+        return
+    }
+    let (dst_seq, dst_digest) = if !sink.is_ssh {
+        let dh = reconcile_interrupted_stream_head(sink.local_dst, stream_id)?
+        record_stream_contact(sink.local_dst, stream_id, std.sys.Clock.wall().ns)
+        (dh.sequence, dh.digest)
+    } else {
+        let gh = stream_sink_ssh_rpc(
+            mut sink,
+            RpcRequest {
+                kind: .GetHead,
+                stream_id: stream_id.clone(),
+                check_required_packs: false,
+            },
+            mut telemetry,
+        )?
+        if !gh.ok {
+            fail error(.Remote, "streaming remote GET_HEAD failed: ${gh.error}")
+        }
+        (gh.head_sequence, gh.head_digest)
+    }
+
+    let pending_path = "${stream_dir(src_repo, stream_id)}/.pending_stream_commit.pb"
+    let has_pending_commit = std.sys.Fs.exists(pending_path) catch { std.sys.IoError { .. } => false }
+    if has_pending_commit {
+        let local_head = read_stream_head(src_repo, stream_id)?
+        let pbytes = std.sys.Fs.read(pending_path) catch {
+            std.sys.IoError { path, .. } => fail error(.Io, "read pending stream commit failed: ${path}")
+        }
+        let pdigest = blake3_hex(pbytes.view_of())
+        let pbatch = decode_commit_batch(pbytes.view_of()) catch {
+            proto.Error { .. } => fail error(.Protocol, "corrupt .pending_stream_commit.pb")
+        }
+        if dst_seq == local_head.sequence + 1u64 && pbatch.sequence == dst_seq && pdigest == dst_digest {
+            // Hub committed right before a crash/disconnect: promote staged packs
+            // confirmed on hub and finish local manifest commit cleanly.
+            let staged_now = load_staged_remote_packs(src_repo)?
+            let promoted: Vec<str> = []
+            for pid in staged_now.items_view() {
+                if stream_sink_has_pack(mut sink, pid, mut telemetry)? {
+                    promoted.push(pid.clone())
+                }
+            }
+            for e in pbatch.entries {
+                for c in e.chunks {
+                    if is_valid_hex_id(c.pack_id) {
+                        promoted.push(c.pack_id.clone())
+                    }
+                }
+                for seg in e.sqlite_segments {
+                    if is_valid_hex_id(seg.pack_id) {
+                        promoted.push(seg.pack_id.clone())
+                    }
+                }
+            }
+            if !promoted.is_empty() {
+                record_confirmed_pruned_packs(src_repo, promoted.view_of())?
+                clear_staged_remote_packs(src_repo, promoted.view_of())?
+            }
+            let _ = store_commit_manifest_unlocked(src_repo, pbytes.view_of(), false)?
+            let _rm = (try std.sys.Fs.remove(pending_path)).is_ok()
+        } else if dst_seq <= local_head.sequence {
+            // Hub never committed it: clear marker and reuse staged packs on retry.
+            let _rm = (try std.sys.Fs.remove(pending_path)).is_ok()
+        } else {
+            fail error(.BrokenManifestChain, "remote stream ${stream_id} seq=${dst_seq} disagrees with pending local commit seq=${pbatch.sequence}")
+        }
+    }
+
+    let manifests = list_stream_manifests(src_repo, stream_id)?
+    check_dst_head_matches_source(stream_id, manifests.view_of(), dst_seq, dst_digest)?
+
+    let pending: Vec<ManifestRecord> = []
+    for m in manifests {
+        if m.sequence > dst_seq {
+            pending.push(m.clone())
+        }
+    }
+    if pending.is_empty() {
+        return
+    }
+    let needed = store_collect_manifest_pack_ids(src_repo, pending.view_of())?
+    let local_to_prune: Vec<str> = []
+    for pid in needed {
+        let ppath = pack_file_path(src_repo, pid)
+        let has_local = std.sys.Fs.exists(ppath) catch { std.sys.IoError { .. } => false }
+        if !stream_sink_has_pack(mut sink, pid, mut telemetry)? {
+            if !has_local {
+                fail error(.MissingReferencedPack, "pending pack ${pid} missing both locally and on streaming hub")
+            }
+            let pbytes = std.sys.Fs.read(ppath) catch {
+                std.sys.IoError { path, .. } => fail error(.Io, "read pending pack failed: ${path}")
+            }
+            telemetry.logical_bytes_read += pbytes.len()
+            let _ = stream_sink_put_pack(mut sink, pid, pbytes.view_of(), mut telemetry)?
+        }
+        if has_local {
+            local_to_prune.push(pid.clone())
+        }
+    }
+    for m in pending {
+        let mbytes = std.sys.Fs.read(m.path) catch {
+            std.sys.IoError { path, .. } => fail error(.Io, "read pending manifest failed: ${path}")
+        }
+        stream_sink_commit_manifest(mut sink, stream_id, mbytes.view_of(), m.sequence, m.digest, mut telemetry)?
+    }
+    if !local_to_prune.is_empty() {
+        let pruned = prune_local_spool_packs(src_repo, local_to_prune.view_of())?
+        telemetry.packs_pruned += pruned
+    }
+}
+
+pub fn stream_sink_close(move sink: StreamSink, ok: bool) needs { std.sys.Process } fails { Error } {
+    let failed = false
+    sink.ssh_child.drain_with { move child =>
+        if ok {
+            child.close_stdin()
+            let exit_res = try child.wait()
+            if !(exit_res is .Ok(.Code { code: 0u8 })) {
+                failed = true
+            }
+        } else {
+            child.abort()
+        }
+    }
+    if failed {
+        fail error(.Remote, "streaming ssh serve-stdio exited non-zero")
+    }
 }

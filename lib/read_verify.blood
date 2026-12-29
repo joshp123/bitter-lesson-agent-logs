@@ -12,6 +12,7 @@ pub struct VerifySummary {
     pub files_verified: u64
     pub sqlite_dbs_verified: u64
     pub gaps_observed: u64
+    pub head_gaps: u64 = 0u64
 }
 
 priv fn validate_rel_path(rel: str) fails { Error } {
@@ -1510,6 +1511,7 @@ pub fn verify_repository(
                     "HEAD (${head.writer_epoch}:${head.sequence}:${head.digest}) does not match latest manifest (${last_ep}:${last_seq}:${last_digest})",
                 )
             }
+            summary.head_gaps += manifests[manifests.len() - 1u64].batch.gaps.len()
         }
         summary.streams_verified += 1
     }

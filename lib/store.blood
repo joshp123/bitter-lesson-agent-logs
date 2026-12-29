@@ -862,8 +862,9 @@ pub fn open_chunk_index(
         }
     } else {
         // Purge any stale dedup index entries referencing a local pack that disappeared
-        // without ever being confirmed pruned after multi-target replication!
+        // without ever being confirmed pruned or staged remotely!
         let confirmed_pruned = load_confirmed_pruned_packs(repo_dir)?
+        let staged_remote = load_staged_remote_packs(repo_dir)?
         let out_len = Vec.filled<u64>(1, 0u64)
         let lh = Native.chunk_idx_list_packs_open(h, mut out_len.items.slice_mut(0, 1))
         if lh != 0u64 {
@@ -874,7 +875,7 @@ pub fn open_chunk_index(
                 if (try std.text.from_utf8(buf)).ok() is .Some(txt) {
                     for line in txt.split("\n") {
                         let pid = line.trim()
-                        if is_valid_hex_id(pid) && !confirmed_pruned.contains(pid) {
+                        if is_valid_hex_id(pid) && !confirmed_pruned.contains(pid) && !staged_remote.contains(pid) {
                             let ex = std.sys.Fs.exists(pack_file_path(repo_dir, pid)) catch {
                                 std.sys.IoError { .. } => false
                             }
@@ -1920,6 +1921,210 @@ pub fn record_confirmed_pruned_packs(
     write_private_durable("${packs_dir}/.confirmed_pruned", out.view_of())?
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(packs_dir)) catch {
         std.sys.IoError { path, .. } => fail error(.Io, "sync packs dir failed: ${path}")
+    }
+}
+
+pub const STAGING_PACK_TTL_NS: i64 = 86_400_000_000_000i64
+
+// Tracks pack IDs uploaded directly to a streaming hub before manifest commit.
+// Kept strictly separate from `.confirmed_pruned` so an offline capture never
+// trusts an uncommitted remote pack, while online retries verify via INVENTORY
+// and reuse confirmed chunks with zero prefix re-upload.
+pub fn load_staged_remote_packs(
+    repo_dir: str,
+) -> Set<str> needs { std.sys.Fs } fails { Error } {
+    let out: Set<str> = Set.new()
+    let log_path = "${repo_dir}/packs/.staged_remote"
+    let exists = std.sys.Fs.exists(log_path) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "exists staged_remote failed: ${path}")
+    }
+    if !exists {
+        return out
+    }
+    let txt = std.sys.Fs.read_text(log_path) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "read staged_remote failed: ${path}")
+        std.Malformed { .. } => fail error(.CorruptHead, "corrupt .staged_remote log")
+    }
+    for line in txt.split("\n") {
+        let pid = line.trim()
+        if is_valid_hex_id(pid) {
+            let _ = out.insert(pid.clone())
+        }
+    }
+    out
+}
+
+pub fn record_staged_remote_packs(
+    repo_dir: str,
+    pack_ids: [str],
+) needs { Native, std.sys.Fs } fails { Error } {
+    if pack_ids.is_empty() {
+        return
+    }
+    let existing = load_staged_remote_packs(repo_dir)?
+    let changed = false
+    for pid in pack_ids {
+        if is_valid_hex_id(pid) && existing.insert(pid.clone()) {
+            changed = true
+        }
+    }
+    if !changed {
+        return
+    }
+    let sorted: Vec<str> = []
+    for pid in existing.items_view() {
+        sorted.push(pid.clone())
+    }
+    sorted.sort()
+    let out = std.bytes.Bytes.new()
+    for pid in sorted {
+        out.push_str(pid)
+        out.push_str("\n")
+    }
+    let packs_dir = "${repo_dir}/packs"
+    make_private_dir(packs_dir)?
+    write_private_durable("${packs_dir}/.staged_remote", out.view_of())?
+}
+
+pub fn clear_staged_remote_packs(
+    repo_dir: str,
+    pack_ids: [str],
+) needs { Native, std.sys.Fs } fails { Error } {
+    if pack_ids.is_empty() {
+        return
+    }
+    let existing = load_staged_remote_packs(repo_dir)?
+    let changed = false
+    for pid in pack_ids {
+        if existing.remove(pid) {
+            changed = true
+        }
+    }
+    if !changed {
+        return
+    }
+    let sorted: Vec<str> = []
+    for pid in existing.items_view() {
+        sorted.push(pid.clone())
+    }
+    sorted.sort()
+    let out = std.bytes.Bytes.new()
+    for pid in sorted {
+        out.push_str(pid)
+        out.push_str("\n")
+    }
+    let packs_dir = "${repo_dir}/packs"
+    make_private_dir(packs_dir)?
+    write_private_durable("${packs_dir}/.staged_remote", out.view_of())?
+}
+
+// Records the latest successful source contact timestamp (`streams/<id>/.last_contact`)
+// separately from last content change so observability distinguishes healthy idle
+// machines from missing or stalled collectors.
+pub fn record_stream_contact(
+    repo_dir: str,
+    stream_id: str,
+    now_wall_ns: i64,
+) needs { Native, std.sys.Fs } {
+    if !is_valid_stream_id(stream_id) || now_wall_ns <= 0i64 {
+        return
+    }
+    let sdir = stream_dir(repo_dir, stream_id)
+    let exists = std.sys.Fs.exists(sdir) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return
+    }
+    let _ = (try write_private_durable("${sdir}/.last_contact", std.bytes.of_str("${now_wall_ns}\n").view_of())).is_ok()
+}
+
+pub fn read_stream_contact_ns(
+    repo_dir: str,
+    stream_id: str,
+) -> Option<i64> needs { std.sys.Fs } {
+    if !is_valid_stream_id(stream_id) {
+        return .None
+    }
+    let p = "${stream_dir(repo_dir, stream_id)}/.last_contact"
+    let raw = (try std.sys.Fs.read_text(p)).ok()
+    let .Some(txt) = raw else {
+        return .None
+    }
+    let parsed = (try std.num.parse_i64(txt.trim())).ok()
+    match parsed {
+        .Some(v) if v > 0i64 => .Some(v)
+        _ => .None
+    }
+}
+
+// Marks a pack received via streaming/remote PUT_PACK as staged so background
+// orphan GC on the receiver preserves it across mid-upload disconnects for up
+// to 24 hours, allowing interrupted large-file/DB uploads to reuse confirmed
+// chunks on retry without re-uploading the prefix.
+pub fn mark_staged_pack(
+    repo_dir: str,
+    pack_id: str,
+) needs { Native, std.sys.Fs } fails { Error } {
+    if !is_valid_hex_id(pack_id) {
+        return
+    }
+    let sdir = "${repo_dir}/packs/.staged"
+    make_private_dir(sdir)?
+    write_private_durable("${sdir}/${pack_id}", std.bytes.of_str("1\n").view_of())?
+}
+
+pub fn refresh_staged_pack_if_present(
+    repo_dir: str,
+    pack_id: str,
+) needs { Native, std.sys.Fs } {
+    if !is_valid_hex_id(pack_id) {
+        return
+    }
+    let mp = "${repo_dir}/packs/.staged/${pack_id}"
+    let ex = std.sys.Fs.exists(mp) catch { std.sys.IoError { .. } => false }
+    if ex {
+        let _ = (try write_private_durable(mp, std.bytes.of_str("1\n").view_of())).is_ok()
+    }
+}
+
+pub fn is_staged_pack_protected(
+    repo_dir: str,
+    pack_id: str,
+    now_wall_ns: i64,
+) -> bool needs { std.sys.Fs } {
+    if !is_valid_hex_id(pack_id) {
+        return false
+    }
+    let mp = "${repo_dir}/packs/.staged/${pack_id}"
+    let st = std.sys.Fs.lstat(mp) catch { std.sys.IoError { .. } => return false }
+    if !(st.kind is .File) {
+        return false
+    }
+    if now_wall_ns <= st.modified.ns {
+        return true
+    }
+    (now_wall_ns - st.modified.ns) < STAGING_PACK_TTL_NS
+}
+
+pub fn sweep_staged_pack_markers(
+    repo_dir: str,
+    ref_set: Set<str>,
+    now_wall_ns: i64,
+) needs { std.sys.Fs } {
+    let sdir = "${repo_dir}/packs/.staged"
+    let entries = std.sys.Fs.list(sdir) catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if !is_valid_hex_id(e.name) {
+            continue
+        }
+        let mp = "${sdir}/${e.name}"
+        if ref_set.contains(e.name) {
+            let _ = (try std.sys.Fs.remove(mp)).is_ok()
+            continue
+        }
+        let st = std.sys.Fs.lstat(mp) catch { std.sys.IoError { .. } => continue }
+        if (st.kind is .File) && now_wall_ns > st.modified.ns && (now_wall_ns - st.modified.ns) >= STAGING_PACK_TTL_NS {
+            let _ = (try std.sys.Fs.remove(mp)).is_ok()
+        }
     }
 }
 
