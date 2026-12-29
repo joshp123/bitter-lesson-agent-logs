@@ -899,6 +899,41 @@ priv fn validate_generation_entries_no_symlink_escape(entries: [FileEntry]) fail
     }
 }
 
+priv fn validate_generation_paths_no_symlink_escape(running_kinds: Map<str, bool>) fails { Error } {
+    let seen_lower_paths: Set<str> = Set.new()
+    let symlink_paths: Set<str> = Set.new()
+    let all_paths: Vec<str> = []
+    running_kinds.for_each { rel_path, is_sym =>
+        validate_rel_path(rel_path)?
+        if !seen_lower_paths.insert(ascii_lowercase(rel_path)) {
+            fail error(.UnsafeRelativePath, "case-colliding relative path in generation: ${rel_path}")
+        }
+        if is_sym {
+            let _ = symlink_paths.insert(rel_path.clone())
+        }
+        all_paths.push(rel_path.clone())
+    }
+    if symlink_paths.is_empty() {
+        return
+    }
+    for rel_path in all_paths {
+        let parts = rel_path.split("/")
+        if parts.len() <= 1u64 {
+            continue
+        }
+        let anc = ""
+        for i in 0u64..(parts.len() - 1u64) {
+            anc = if anc.is_empty() { parts[i].clone() } else { "${anc}/${parts[i]}" }
+            if symlink_paths.contains(anc) {
+                fail error(
+                    .UnsafeRelativePath,
+                    "entry ${rel_path} descends through symlink ${anc} in the same generation",
+                )
+            }
+        }
+    }
+}
+
 priv fn select_generation_state(
     repo_dir: str,
     stream_id: str,
@@ -907,16 +942,16 @@ priv fn select_generation_state(
     verify_repo_exists(repo_dir)?
     let head = read_stream_head(repo_dir, stream_id)?
     verify_stream_manifest_chain(repo_dir, stream_id, head)?
-    let manifests = list_stream_manifests(repo_dir, stream_id)?
-    if manifests.is_empty() {
+    let files = list_stream_manifest_files(repo_dir, stream_id)?
+    if files.is_empty() {
         fail error(.NotFound, "no manifests found for stream ${stream_id}")
     }
     let chosen_idx: u64 = match sequence_opt {
-        .None => manifests.len() - 1
+        .None => files.len() - 1
         .Some(want) => {
             let found: Option<u64> = .None
-            for i in 0u64..manifests.len() {
-                if manifests[i].sequence == want {
+            for i in 0u64..files.len() {
+                if files[i].sequence == want {
                     found = .Some(i)
                     break
                 }
@@ -928,12 +963,40 @@ priv fn select_generation_state(
         }
     }
 
-    let prefix: Vec<ManifestRecord> = []
+    let mat_map: Map<str, FileEntry> = Map.new()
+    let target_opt: Option<ManifestRecord> = .None
     for i in 0u64..(chosen_idx + 1u64) {
-        validate_required_features(manifests[i].batch.required_features)?
-        prefix.push(manifests[i].clone())
+        let f = files[i]
+        let raw = std.sys.Fs.read(f.path) catch {
+            std.sys.IoError { path, .. } => fail error(.Io, "read manifest failed: ${path}")
+        }
+        let batch = decode_commit_batch(raw.view_of()) catch {
+            proto.Error { .. } => fail error(.Protocol, "failed to decode manifest: ${f.path}")
+        }
+        validate_required_features(batch.required_features)?
+        if !batch.is_delta {
+            mat_map.clear()
+        } else {
+            for dp in batch.deleted_paths {
+                let _ = mat_map.remove(dp)
+            }
+        }
+        for e in batch.entries {
+            mat_map.insert(e.rel_path.clone(), e.clone())
+        }
+        if i == chosen_idx {
+            target_opt = .Some(ManifestRecord {
+                writer_epoch: f.writer_epoch,
+                sequence: f.sequence,
+                path: f.path.clone(),
+                digest: blake3_hex(raw.view_of()),
+                batch: batch,
+            })
+        }
     }
-    let mat_map = materialize_entries_from_manifests(prefix.view_of())
+    let .Some(target_manifest) = target_opt else {
+        fail error(.NotFound, "target manifest missing for stream ${stream_id}")
+    }
     let sorted_keys: Vec<str> = []
     mat_map.for_each { k, _v => sorted_keys.push(k.clone()) }
     sorted_keys.sort()
@@ -947,7 +1010,7 @@ priv fn select_generation_state(
     validate_generation_entries_no_symlink_escape(entries.view_of())?
 
     GenerationState {
-        target_manifest: manifests[chosen_idx].clone(),
+        target_manifest: target_manifest,
         entries: entries,
     }
 }
@@ -1515,12 +1578,12 @@ pub fn verify_repository(
     for stream_id in streams {
         let head = read_stream_head(repo_dir, stream_id)?
         verify_stream_manifest_chain(repo_dir, stream_id, head)?
-        let manifests = list_stream_manifests(repo_dir, stream_id)?
+        let files = list_stream_manifest_files(repo_dir, stream_id)?
         if head.sequence == 0u64 {
-            if !manifests.is_empty() {
+            if !files.is_empty() {
                 fail error(.BrokenManifestChain, "manifests present while HEAD is empty for ${stream_id}")
             }
-        } else if manifests.is_empty() {
+        } else if files.is_empty() {
             fail error(.BrokenManifestChain, "HEAD points to seq ${head.sequence} but no manifests exist for ${stream_id}")
         }
 
@@ -1529,27 +1592,37 @@ pub fn verify_repository(
         let last_ep: u64 = 0
         let last_seq: u64 = 0
         let last_digest = ""
-        let running_state: Map<str, FileEntry> = Map.new()
+        let last_gaps: u64 = 0
+        let running_kinds: Map<str, bool> = Map.new()
 
-        for m in manifests {
-            validate_required_features(m.batch.required_features)?
-            if m.sequence != expected_seq || m.batch.prev_batch_digest != prev_digest {
-                fail error(.BrokenManifestChain, "manifest chain broken at seq ${m.sequence}")
+        for f in files {
+            let raw = std.sys.Fs.read(f.path) catch {
+                std.sys.IoError { path, .. } => fail error(.Io, "read manifest failed: ${path}")
             }
-            if !m.batch.is_delta {
-                running_state.clear()
+            let batch = decode_commit_batch(raw.view_of()) catch {
+                proto.Error { .. } => fail error(.Protocol, "failed to decode manifest: ${f.path}")
+            }
+            let digest = blake3_hex(raw.view_of())
+            validate_required_features(batch.required_features)?
+            if f.sequence != expected_seq || batch.prev_batch_digest != prev_digest {
+                fail error(.BrokenManifestChain, "manifest chain broken at seq ${f.sequence}")
+            }
+            if !batch.is_delta {
+                running_kinds.clear()
             } else {
-                for dp in m.batch.deleted_paths {
-                    let _ = running_state.remove(dp)
+                for dp in batch.deleted_paths {
+                    let _ = running_kinds.remove(dp)
                 }
             }
-            for e in m.batch.entries {
-                running_state.insert(e.rel_path.clone(), e.clone())
+            let batch_seen_paths: Set<str> = Set.new()
+            for e in batch.entries {
+                if !batch_seen_paths.insert(e.rel_path.clone()) {
+                    fail error(.UnsafeRelativePath, "duplicate relative path in generation: ${e.rel_path}")
+                }
+                running_kinds.insert(e.rel_path.clone(), e.kind is .Symlink)
             }
-            let cur_entries: Vec<FileEntry> = []
-            running_state.for_each { _k, v => cur_entries.push(v.clone()) }
-            validate_generation_entries_no_symlink_escape(cur_entries.view_of())?
-            for e in m.batch.entries {
+            validate_generation_paths_no_symlink_escape(running_kinds)?
+            for e in batch.entries {
                 match e.kind {
                     .RegularFile => {
                         verify_regular_file_streaming(
@@ -1576,12 +1649,14 @@ pub fn verify_repository(
                 }
                 summary.files_verified += 1
             }
-            summary.gaps_observed += m.batch.gaps.len()
+            let gcount = batch.gaps.len()
+            summary.gaps_observed += gcount
+            last_gaps = gcount
             summary.manifests_verified += 1
-            prev_digest = m.digest.clone()
-            last_ep = m.writer_epoch
-            last_seq = m.sequence
-            last_digest = m.digest.clone()
+            prev_digest = digest.clone()
+            last_ep = f.writer_epoch
+            last_seq = f.sequence
+            last_digest = digest
             expected_seq += 1
         }
 
@@ -1593,7 +1668,7 @@ pub fn verify_repository(
                     "HEAD (${head.writer_epoch}:${head.sequence}:${head.digest}) does not match latest manifest (${last_ep}:${last_seq}:${last_digest})",
                 )
             }
-            summary.head_gaps += manifests[manifests.len() - 1u64].batch.gaps.len()
+            summary.head_gaps += last_gaps
         }
         summary.streams_verified += 1
     }

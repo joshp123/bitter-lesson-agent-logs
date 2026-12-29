@@ -489,6 +489,67 @@ pub fn encode_commit_batch(b: CommitBatch) -> Vec<u8> {
     w.finish()
 }
 
+pub struct CommitBatchHeader {
+    pub format_version: u32 = 0u32
+    pub required_features: u64 = 0
+    pub stream_id: str = ""
+    pub writer_epoch: u64 = 0
+    pub sequence: u64 = 0
+    pub prev_batch_digest: str = ""
+    pub expected_parent_digest: str = ""
+    pub batch_id: str = ""
+    pub committed_at_unix_ns: i64 = 0
+    pub is_delta: bool = false
+}
+
+// Fast header-only CommitBatch decoder for manifest-chain verification and crash
+// reconciliation: validates framing and extracts chain metadata without allocating
+// hundreds of thousands of `FileEntry` / `ChunkRef` structs.
+pub fn decode_commit_batch_header(data: [u8]) -> CommitBatchHeader fails { proto.Error } {
+    let r = proto.Reader.new(data, proto_opts())?
+    let format_version: u32 = 0u32
+    let required_features: u64 = 0
+    let stream_id = ""
+    let writer_epoch: u64 = 0
+    let sequence: u64 = 0
+    let prev_batch_digest = ""
+    let expected_parent_digest = ""
+    let batch_id = ""
+    let committed_at_unix_ns: i64 = 0
+    let is_delta = false
+    let unk = proto.UnknownFields.empty()
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => format_version = r.uint32(data, f)?
+            2u32 => required_features = r.uint64(data, f)?
+            3u32 => stream_id = r.string(data, f)?
+            4u32 => writer_epoch = r.uint64(data, f)?
+            5u32 => sequence = r.uint64(data, f)?
+            6u32 => prev_batch_digest = r.string(data, f)?
+            7u32 => expected_parent_digest = r.string(data, f)?
+            8u32 => batch_id = r.string(data, f)?
+            9u32 => committed_at_unix_ns = r.int64(data, f)?
+            10u32 | 11u32 | 13u32 => {
+                let _ = r.bytes_view(data, f)?
+            }
+            12u32 => is_delta = r.bool(data, f)?
+            _ => r.keep_unknown(data, f, mut unk)?
+        }
+    }
+    CommitBatchHeader {
+        format_version: format_version,
+        required_features: required_features,
+        stream_id: stream_id,
+        writer_epoch: writer_epoch,
+        sequence: sequence,
+        prev_batch_digest: prev_batch_digest,
+        expected_parent_digest: expected_parent_digest,
+        batch_id: batch_id,
+        committed_at_unix_ns: committed_at_unix_ns,
+        is_delta: is_delta,
+    }
+}
+
 pub fn decode_commit_batch(data: [u8]) -> CommitBatch fails { proto.Error } {
     let r = proto.Reader.new(data, proto_opts())?
     let format_version: u32 = 0u32

@@ -1533,16 +1533,24 @@ priv struct SqliteProjectCtx {
 }
 
 priv fn find_cached_prev_entry(
-    manifests: Vec<ManifestRecord>,
+    mfiles: [ManifestFileRef],
     meta: SqliteCacheMeta,
     rel_path: str,
-) -> Option<FileEntry> {
-    for m in manifests {
-        if m.sequence == meta.entry_seq {
-            if m.digest != meta.manifest_digest {
+) -> Option<FileEntry> needs { std.sys.Fs } {
+    for f in mfiles {
+        if f.sequence == meta.entry_seq {
+            let raw = (try std.sys.Fs.read(f.path)).ok()
+            let .Some(mraw) = raw else {
                 return .None
             }
-            for e in m.batch.entries {
+            if blake3_hex(mraw.view_of()) != meta.manifest_digest {
+                return .None
+            }
+            let batch_opt = (try decode_commit_batch(mraw.view_of())).ok()
+            let .Some(batch) = batch_opt else {
+                return .None
+            }
+            for e in batch.entries {
                 if e.rel_path == rel_path && (e.kind is .SqliteSnapshot) {
                     return .Some(e.clone())
                 }
@@ -1556,7 +1564,7 @@ priv fn find_cached_prev_entry(
 priv fn project_one_sqlite_entry(
     ctx: SqliteProjectCtx,
     entry: FileEntry,
-    manifests: Vec<ManifestRecord>,
+    mfiles: [ManifestFileRef],
     masker: SecretMasker,
     mut pack_cache: Map<str, Vec<u8>>,
     mut telemetry: TelemetryRun,
@@ -1604,7 +1612,7 @@ priv fn project_one_sqlite_entry(
                     let actual_b3 = blake3_file_streaming(cache_db, mut telemetry)
                     if actual_b3 is .Some(b3) {
                         if b3 == meta.cache_blake3 {
-                            if find_cached_prev_entry(manifests, meta, entry.rel_path) is .Some(prev_entry) {
+                            if find_cached_prev_entry(mfiles, meta, entry.rel_path) is .Some(prev_entry) {
                                 let patch_res = try patch_sqlite_snapshot_in_place(
                                     ctx.repo_dir,
                                     prev_entry,
@@ -1857,7 +1865,7 @@ pub fn run_project_with_options(
     for stream_id in streams {
         let head = read_stream_head(repo_dir, stream_id)?
         verify_stream_manifest_chain(repo_dir, stream_id, head)?
-        let manifests = list_stream_manifests(repo_dir, stream_id)?
+        let mfiles = list_stream_manifest_files(repo_dir, stream_id)?
         let last_seq: u64 = 0
         let new_last_digest = ""
         if cursor.lookup(stream_id) is .Some(c) {
@@ -1868,9 +1876,12 @@ pub fn run_project_with_options(
                         "projection cursor for stream ${stream_id} (seq=${c.last_sequence}) exceeds repository HEAD (seq=${head.sequence}); repository history mismatch",
                     )
                 }
-                let matched_digest = for m in manifests {
-                    if m.sequence == c.last_sequence {
-                        if m.digest != c.last_digest {
+                let matched_digest = for f in mfiles {
+                    if f.sequence == c.last_sequence {
+                        let craw = std.sys.Fs.read(f.path) catch {
+                            std.sys.IoError { path, .. } => fail error(.Io, "read cursor manifest failed: ${path}")
+                        }
+                        if blake3_hex(craw.view_of()) != c.last_digest {
                             fail error(
                                 .BrokenManifestChain,
                                 "projection cursor digest for stream ${stream_id} seq=${c.last_sequence} disagrees with repository history; use a separate --out directory per repository",
@@ -1894,34 +1905,49 @@ pub fn run_project_with_options(
         let new_last_seq = last_seq
         let latest_env_entries: Map<str, FileEntry> = Map.new()
         let resolved_env_ids: Map<str, str> = Map.new()
+        let has_tip = false
+        let tip_committed_at_ns: i64 = 0
+        let tip_gaps: Vec<UnresolvedGap> = []
 
-        for m in manifests {
-            if m.sequence > head.sequence {
+        for f in mfiles {
+            if f.sequence > head.sequence {
                 continue
             }
-            for e in m.batch.entries {
+            let mraw = std.sys.Fs.read(f.path) catch {
+                std.sys.IoError { path, .. } => fail error(.Io, "read manifest failed: ${path}")
+            }
+            let mbatch = decode_commit_batch(mraw.view_of()) catch {
+                proto.Error { .. } => fail error(.Protocol, "failed to decode manifest: ${f.path}")
+            }
+            let mdigest = blake3_hex(mraw.view_of())
+            if f.sequence == head.sequence {
+                has_tip = true
+                tip_committed_at_ns = mbatch.committed_at_unix_ns
+                tip_gaps = mbatch.gaps.clone()
+            }
+            for e in mbatch.entries {
                 if (e.kind is .RegularFile) && (e.rel_path == "environment-id" || e.rel_path.ends_with("/environment-id")) {
                     let ed = rel_path_dir(e.rel_path)
                     latest_env_entries.insert(ed.clone(), e.clone())
                     let _ = resolved_env_ids.remove(ed)
                 }
             }
-            for del_p in m.batch.deleted_paths {
+            for del_p in mbatch.deleted_paths {
                 if del_p == "environment-id" || del_p.ends_with("/environment-id") {
                     let ed = rel_path_dir(del_p)
                     let _ = latest_env_entries.remove(ed.clone())
                     let _ = resolved_env_ids.remove(ed)
                 }
             }
-            if m.sequence <= last_seq {
+            if f.sequence <= last_seq {
                 continue
             }
-            validate_required_features(m.batch.required_features)?
+            validate_required_features(mbatch.required_features)?
             // When both `foo.jsonl` and `foo.jsonl.zst` exist in the same batch,
             // project only the newer one to `foo.txt` (matching Go agent-history-projection).
             let winner_rel_by_stem: Map<str, str> = Map.new()
             let winner_mtime_by_stem: Map<str, i64> = Map.new()
-            for ce in m.batch.entries {
+            for ce in mbatch.entries {
                 if (ce.kind is .RegularFile) && is_projectable_session_log(ce.rel_path) {
                     let stem = session_base_stem(ce.rel_path)
                     let take = match winner_mtime_by_stem.lookup(stem) {
@@ -1934,7 +1960,7 @@ pub fn run_project_with_options(
                     }
                 }
             }
-            for e in m.batch.entries {
+            for e in mbatch.entries {
                 if e.kind is .SqliteSnapshot {
                     let db_dir = rel_path_dir(e.rel_path)
                     let fallback_env = match resolved_env_ids.lookup(db_dir) {
@@ -1967,14 +1993,14 @@ pub fn run_project_with_options(
                             repo_dir: repo_dir.clone(),
                             repo_id: repo_id.clone(),
                             stream_id: stream_id.clone(),
-                            sequence: m.sequence,
-                            manifest_digest: m.digest.clone(),
+                            sequence: f.sequence,
+                            manifest_digest: mdigest.clone(),
                             output_dir: output_dir.clone(),
                             human_label: human_label.clone(),
                             fallback_env_id: fallback_env,
                         },
                         e,
-                        manifests,
+                        mfiles.view_of(),
                         masker,
                         mut pack_cache,
                         mut telemetry,
@@ -2094,8 +2120,8 @@ pub fn run_project_with_options(
                 }
             }
             summary.batches_processed += 1
-            new_last_seq = m.sequence
-            new_last_digest = m.digest.clone()
+            new_last_seq = f.sequence
+            new_last_digest = mdigest
         }
 
         if new_last_seq > last_seq {
@@ -2109,11 +2135,10 @@ pub fn run_project_with_options(
             )
             summary.streams_processed += 1
         }
-        let committed_str = if manifests.is_empty() {
+        let committed_str = if !has_tip {
             "never"
         } else {
-            let tip = manifests[manifests.len() - 1u64]
-            for g in tip.batch.gaps {
+            for g in tip_gaps {
                 let (mgp, _) = mask_secrets(masker, g.rel_path)
                 let gts = if g.observed_at_unix_ns > 0i64 {
                     format_epoch_ns_local(g.observed_at_unix_ns)
@@ -2122,31 +2147,43 @@ pub fn run_project_with_options(
                 }
                 gap_status_lines.push("Active capture gap: ${stream_id}/${mgp}: ${g.reason} (observed ${gts})")
             }
-            format_epoch_ns_local(tip.batch.committed_at_unix_ns)
+            format_epoch_ns_local(tip_committed_at_ns)
         }
         let contact_ns = match read_stream_contact_ns(repo_dir, stream_id) {
             .Some(ts) => ts
-            .None => if manifests.is_empty() { 0i64 } else { manifests[manifests.len() - 1u64].batch.committed_at_unix_ns }
+            .None => if !has_tip { 0i64 } else { tip_committed_at_ns }
         }
         let contact_str = if contact_ns > 0i64 { format_epoch_ns_local(contact_ns) } else { "never" }
-        let active_gap_cnt = if manifests.is_empty() { 0u64 } else { manifests[manifests.len() - 1u64].batch.gaps.len() }
+        let active_gap_cnt = if !has_tip { 0u64 } else { tip_gaps.len() }
         stream_status_lines.push(
             "${stream_id}: last_contact ${contact_str}, last_change ${committed_str} (head seq=${head.sequence}, projected_seq=${new_last_seq}, gaps=${active_gap_cnt})",
         )
         let full_sid = "${stream_id}-t3-full"
         if all_stream_set.contains(full_sid) {
             let fhead_res = try read_stream_head(repo_dir, full_sid)
-            let fms_res = try list_stream_manifests(repo_dir, full_sid)
-            match (fhead_res, fms_res) {
-                (.Ok(fh), .Ok(fms)) => {
-                    let fts = if fms.is_empty() {
+            let ffiles_res = try list_stream_manifest_files(repo_dir, full_sid)
+            match (fhead_res, ffiles_res) {
+                (.Ok(fh), .Ok(ffiles)) => {
+                    let fcommitted_ns: i64 = if ffiles.is_empty() {
+                        0i64
+                    } else {
+                        let last_f = ffiles[ffiles.len() - 1u64]
+                        match try std.sys.Fs.read(last_f.path) {
+                            .Ok(fraw) => match try decode_commit_batch_header(fraw.view_of()) {
+                                .Ok(fhdr) => fhdr.committed_at_unix_ns
+                                .Err(_) => 0i64
+                            }
+                            .Err(_) => 0i64
+                        }
+                    }
+                    let fts = if fcommitted_ns <= 0i64 {
                         "never"
                     } else {
-                        format_epoch_ns_local(fms[fms.len() - 1u64].batch.committed_at_unix_ns)
+                        format_epoch_ns_local(fcommitted_ns)
                     }
                     let fcontact_ns = match read_stream_contact_ns(repo_dir, full_sid) {
                         .Some(ts) => ts
-                        .None => if fms.is_empty() { 0i64 } else { fms[fms.len() - 1u64].batch.committed_at_unix_ns }
+                        .None => fcommitted_ns
                     }
                     let fcontact_str = if fcontact_ns > 0i64 { format_epoch_ns_local(fcontact_ns) } else { "never" }
                     stream_status_lines.push("${full_sid}: last_contact ${fcontact_str}, last_snapshot ${fts} (head seq=${fh.sequence})")
