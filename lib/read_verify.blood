@@ -286,8 +286,132 @@ priv fn verify_regular_file_streaming(
     }
 }
 
+// Pack-grouped single-pass cryptographic verification (and optional pwrite restore)
+// for segmented SQLite snapshots. Reads and decompresses every referenced pack
+// AT MOST ONCE (preventing O(segments x packs) cache thrashing on 25+ GiB DBs
+// where deduplicated pages like zero-pages appear across thousands of segments).
+pub fn process_segmented_sqlite_single_pass(
+    repo_dir: str,
+    entry: FileEntry,
+    write_pages: bool,
+    out_fd: i64,
+    mut verified_packs: Set<str>,
+    mut packs_verified_count: u64,
+    mut pack_cache: Map<str, Vec<u8>>,
+    mut bytes_read: u64,
+) needs { Native, std.sys.Fs } fails { Error } {
+    let page_size = entry.sqlite_page_size.to_u64()
+    if page_size < 512u64 || page_size > 65536u64 {
+        fail error(.Sqlite, "invalid sqlite_page_size ${page_size}")
+    }
+    let snap_hash = std.hash.Blake3.new()
+    snap_hash.update(std.bytes.of_str("bitter-logs/sqlite-segments/v1\0").view_of())
+
+    let pack_idx_map: Map<str, u64> = Map.new()
+    let pack_ids: Vec<str> = []
+    let pack_hashers: Vec<std.hash.Blake3> = []
+    let pack_refs: Vec<Vec<(u64, u64)>> = []
+
+    // Pass 1: Decode segment-index chunks in order (typically a few consecutive packs),
+    // verify the 2-level logical snapshot digest, and group page work items by pack_id.
+    for seg_ref in entry.sqlite_segments {
+        if !pack_cache.contains(seg_ref.pack_id) {
+            if pack_cache.len() >= 4u64 {
+                pack_cache.clear()
+            }
+            let pbytes = std.sys.Fs.read(pack_file_path(repo_dir, seg_ref.pack_id)) catch {
+                std.sys.IoError { path, .. } => fail error(.MissingReferencedPack, "missing segment pack: ${path}")
+            }
+            bytes_read += pbytes.len()
+            let (_footer, raw) = verify_pack_full_returning_payload(pbytes.view_of(), seg_ref.pack_id)?
+            if verified_packs.insert(seg_ref.pack_id.clone()) {
+                packs_verified_count += 1
+            }
+            pack_cache.insert(seg_ref.pack_id.clone(), raw)
+        }
+        let .Some(seg_pack) = pack_cache.get_view(seg_ref.pack_id) else {
+            fail error(.CorruptPack, "segment pack missing from cache")
+        }
+        if seg_ref.pack_offset + seg_ref.raw_length > seg_pack.len() {
+            fail error(.ChunkMismatch, "segment chunk bounds exceed pack")
+        }
+        let seg_slice = seg_pack.view_of()[seg_ref.pack_offset..seg_ref.pack_offset + seg_ref.raw_length]
+        if blake3_hex(seg_slice) != seg_ref.chunk_id {
+            fail error(.ChunkMismatch, "segment chunk BLAKE3 mismatch")
+        }
+        let seg = decode_sqlite_page_segment(seg_slice) catch {
+            proto.Error { .. } => fail error(.CorruptPack, "corrupt SqlitePageSegment chunk")
+        }
+        let lh = std.hash.Blake3.new()
+        for sp in seg.pages {
+            if sp.page_no >= entry.sqlite_page_count || sp.raw_length != page_size {
+                fail error(.Sqlite, "sqlite page ${sp.page_no} out of range")
+            }
+            lh.update(std.bytes.of_str("${sp.page_no}:${sp.chunk_id}\n").view_of())
+            let pidx = match pack_idx_map.lookup(sp.pack_id) {
+                .Some(idx) => idx
+                .None => {
+                    let ni = pack_ids.len()
+                    pack_idx_map.insert(sp.pack_id.clone(), ni)
+                    pack_ids.push(sp.pack_id.clone())
+                    pack_hashers.push(std.hash.Blake3.new())
+                    pack_refs.push([])
+                    ni
+                }
+            }
+            pack_hashers[pidx].update(std.bytes.of_str("${sp.pack_offset}:${sp.raw_length}:${sp.chunk_id}\n").view_of())
+            pack_refs[pidx].push((sp.page_no, sp.pack_offset))
+        }
+        let seg_dig = std.enc.hex_32(lh.finish())
+        snap_hash.update(std.bytes.of_str("${seg.segment_index}:${seg_dig}\n").view_of())
+    }
+    if std.enc.hex_32(snap_hash.finish()) != entry.full_blake3 {
+        fail error(.FileDigestMismatch, "sqlite snapshot logical digest mismatch on ${entry.rel_path}")
+    }
+    pack_cache.clear()
+
+    // Pass 2: Read, cryptographically verify, and decompress EACH unique page pack
+    // EXACTLY ONCE; verify every referenced page's offset/length/BLAKE3 against the
+    // verified pack footer (and pwrite directly to dst when restoring).
+    for pidx in 0u64..pack_ids.len() {
+        let pid = pack_ids[pidx]
+        let pbytes = std.sys.Fs.read(pack_file_path(repo_dir, pid)) catch {
+            std.sys.IoError { path, .. } => fail error(.MissingReferencedPack, "missing sqlite pack: ${path}")
+        }
+        bytes_read += pbytes.len()
+        let (footer, raw) = verify_pack_full_returning_payload(pbytes.view_of(), pid)?
+        if verified_packs.insert(pid.clone()) {
+            packs_verified_count += 1
+        }
+        let off_to_chunk: Map<u64, (u64, str)> = Map.new()
+        for fc in footer.chunks {
+            off_to_chunk.insert(fc.offset, (fc.length, fc.chunk_id.clone()))
+        }
+        let actual_h = std.hash.Blake3.new()
+        for pr in pack_refs[pidx] {
+            let pno = pr.0
+            let poff = pr.1
+            let .Some(cmeta) = off_to_chunk.get_view(poff) else {
+                fail error(.ChunkMismatch, "sqlite page offset ${poff} missing from pack ${pid} footer")
+            }
+            if cmeta.0 != page_size || poff + page_size > raw.len() {
+                fail error(.ChunkMismatch, "sqlite page length/bounds mismatch at offset ${poff} in pack ${pid}")
+            }
+            actual_h.update(std.bytes.of_str("${poff}:${cmeta.0}:${cmeta.1}\n").view_of())
+            if write_pages {
+                out_file_pwrite(out_fd, pno * page_size, raw.view_of()[poff..poff + page_size])?
+            }
+        }
+        if std.enc.hex_32(actual_h.finish()) != std.enc.hex_32(pack_hashers[pidx].finish()) {
+            fail error(.ChunkMismatch, "sqlite page BLAKE3 mismatch in pack ${pid} for ${entry.rel_path}")
+        }
+        pack_refs[pidx].clear()
+    }
+}
+
 // Streams a SQLite snapshot directly to `dst_path` via pwrite + F_FULLFSYNC/fsync
-// so even 25+ GiB (6.85M-page) databases restore in bounded RAM (<128 MiB).
+// so even 25+ GiB (6.85M-page) databases restore in bounded RAM (<256 MiB) and
+// read every pack at most once.
 // Supports both segmented (`sqlite_segments`) and legacy flat (`sqlite_pages`) entries.
 pub fn reconstruct_sqlite_snapshot_to_file(
     repo_dir: str,
@@ -305,37 +429,23 @@ pub fn reconstruct_sqlite_snapshot_to_file(
     let closed = false
 
     let write_res = try {
-        let snap_hash = std.hash.Blake3.new()
         if !entry.sqlite_segments.is_empty() {
-            snap_hash.update(std.bytes.of_str("bitter-logs/sqlite-segments/v1\0").view_of())
-            for seg_ref in entry.sqlite_segments {
-                let seg_bytes = load_chunk_bytes_from_repo(repo_dir, seg_ref, mut pack_cache, mut telemetry)?
-                let seg = decode_sqlite_page_segment(seg_bytes.view_of()) catch {
-                    proto.Error { .. } => fail error(.CorruptPack, "corrupt SqlitePageSegment chunk")
-                }
-                let lh = std.hash.Blake3.new()
-                for sp in seg.pages {
-                    if sp.page_no >= entry.sqlite_page_count || sp.raw_length != page_size {
-                        fail error(.Sqlite, "sqlite page ${sp.page_no} out of range")
-                    }
-                    load_verified_pack(repo_dir, sp.pack_id, mut pack_cache, mut telemetry)?
-                    let .Some(raw_pack) = pack_cache.get_view(sp.pack_id) else {
-                        fail error(.CorruptPack, "sqlite pack missing from cache")
-                    }
-                    if sp.pack_offset + sp.raw_length > raw_pack.len() {
-                        fail error(.ChunkMismatch, "sqlite page exceeds pack payload")
-                    }
-                    let slice = raw_pack.view_of()[sp.pack_offset..sp.pack_offset + sp.raw_length]
-                    if blake3_hex(slice) != sp.chunk_id {
-                        fail error(.ChunkMismatch, "sqlite page BLAKE3 mismatch on page ${sp.page_no}")
-                    }
-                    out_file_pwrite(fd, sp.page_no * page_size, slice)?
-                    lh.update(std.bytes.of_str("${sp.page_no}:${sp.chunk_id}\n").view_of())
-                }
-                let seg_dig = std.enc.hex_32(lh.finish())
-                snap_hash.update(std.bytes.of_str("${seg.segment_index}:${seg_dig}\n").view_of())
-            }
+            let dummy_vp: Set<str> = Set.new()
+            let dummy_cnt: u64 = 0
+            let br = telemetry.logical_bytes_read
+            process_segmented_sqlite_single_pass(
+                repo_dir,
+                entry,
+                true,
+                fd,
+                mut dummy_vp,
+                mut dummy_cnt,
+                mut pack_cache,
+                mut br,
+            )?
+            telemetry.logical_bytes_read = br
         } else {
+            let snap_hash = std.hash.Blake3.new()
             snap_hash.update(std.bytes.of_str("bitter-logs/sqlite-snapshot/v1\0").view_of())
             for sp in entry.sqlite_pages {
                 if sp.page_no >= entry.sqlite_page_count || sp.raw_length != page_size {
@@ -355,10 +465,10 @@ pub fn reconstruct_sqlite_snapshot_to_file(
                 out_file_pwrite(fd, sp.page_no * page_size, slice)?
                 snap_hash.update(std.bytes.of_str("${sp.page_no}:${sp.chunk_id}\n").view_of())
             }
-        }
-        let digest = std.enc.hex_32(snap_hash.finish())
-        if digest != entry.full_blake3 {
-            fail error(.FileDigestMismatch, "sqlite snapshot logical digest mismatch on ${entry.rel_path}")
+            let digest = std.enc.hex_32(snap_hash.finish())
+            if digest != entry.full_blake3 {
+                fail error(.FileDigestMismatch, "sqlite snapshot logical digest mismatch on ${entry.rel_path}")
+            }
         }
         out_file_sync_close(fd)?
         closed = true
@@ -685,7 +795,7 @@ pub fn sqlite_snapshot_might_be_t3(
     found_threads && found_messages
 }
 
-// Streaming cryptographic verification of a SQLite snapshot with zero full-DB RAM allocation.
+// Streaming cryptographic verification of a SQLite snapshot with pack-grouped single-pass I/O.
 priv fn verify_sqlite_snapshot_streaming(
     repo_dir: str,
     entry: FileEntry,
@@ -698,76 +808,48 @@ priv fn verify_sqlite_snapshot_streaming(
     if page_size < 512u64 || page_size > 65536u64 {
         fail error(.Sqlite, "invalid sqlite_page_size ${page_size}")
     }
-    let snap_hash = std.hash.Blake3.new()
     if !entry.sqlite_segments.is_empty() {
-        snap_hash.update(std.bytes.of_str("bitter-logs/sqlite-segments/v1\0").view_of())
-        for seg_ref in entry.sqlite_segments {
-            verify_pack_into_cache(
-                repo_dir,
-                seg_ref.pack_id,
-                mut verified_packs,
-                mut pack_cache,
-                mut summary,
-                mut telemetry,
-            )?
-            let seg_bytes = load_chunk_bytes_from_repo(repo_dir, seg_ref, mut pack_cache, mut telemetry)?
-            let seg = decode_sqlite_page_segment(seg_bytes.view_of()) catch {
-                proto.Error { .. } => fail error(.CorruptPack, "corrupt SqlitePageSegment chunk")
-            }
-            let lh = std.hash.Blake3.new()
-            for sp in seg.pages {
-                if sp.page_no >= entry.sqlite_page_count || sp.raw_length != page_size {
-                    fail error(.Sqlite, "sqlite page ${sp.page_no} out of range")
-                }
-                verify_pack_into_cache(
-                    repo_dir,
-                    sp.pack_id,
-                    mut verified_packs,
-                    mut pack_cache,
-                    mut summary,
-                    mut telemetry,
-                )?
-                let .Some(raw_pack) = pack_cache.get_view(sp.pack_id) else {
-                    fail error(.CorruptPack, "sqlite pack missing from cache")
-                }
-                if sp.pack_offset + sp.raw_length > raw_pack.len() {
-                    fail error(.ChunkMismatch, "sqlite page exceeds pack payload")
-                }
-                let slice = raw_pack.view_of()[sp.pack_offset..sp.pack_offset + sp.raw_length]
-                if blake3_hex(slice) != sp.chunk_id {
-                    fail error(.ChunkMismatch, "sqlite page BLAKE3 mismatch on page ${sp.page_no}")
-                }
-                lh.update(std.bytes.of_str("${sp.page_no}:${sp.chunk_id}\n").view_of())
-            }
-            let seg_dig = std.enc.hex_32(lh.finish())
-            snap_hash.update(std.bytes.of_str("${seg.segment_index}:${seg_dig}\n").view_of())
+        let pv = summary.packs_verified
+        let br = telemetry.logical_bytes_read
+        process_segmented_sqlite_single_pass(
+            repo_dir,
+            entry,
+            false,
+            0i64,
+            mut verified_packs,
+            mut pv,
+            mut pack_cache,
+            mut br,
+        )?
+        summary.packs_verified = pv
+        telemetry.logical_bytes_read = br
+        return
+    }
+    let snap_hash = std.hash.Blake3.new()
+    snap_hash.update(std.bytes.of_str("bitter-logs/sqlite-snapshot/v1\0").view_of())
+    for sp in entry.sqlite_pages {
+        if sp.page_no >= entry.sqlite_page_count || sp.raw_length != page_size {
+            fail error(.Sqlite, "sqlite page ${sp.page_no} out of range")
         }
-    } else {
-        snap_hash.update(std.bytes.of_str("bitter-logs/sqlite-snapshot/v1\0").view_of())
-        for sp in entry.sqlite_pages {
-            if sp.page_no >= entry.sqlite_page_count || sp.raw_length != page_size {
-                fail error(.Sqlite, "sqlite page ${sp.page_no} out of range")
-            }
-            verify_pack_into_cache(
-                repo_dir,
-                sp.pack_id,
-                mut verified_packs,
-                mut pack_cache,
-                mut summary,
-                mut telemetry,
-            )?
-            let .Some(raw_pack) = pack_cache.get_view(sp.pack_id) else {
-                fail error(.CorruptPack, "sqlite pack missing from cache")
-            }
-            if sp.pack_offset + sp.raw_length > raw_pack.len() {
-                fail error(.ChunkMismatch, "sqlite page exceeds pack payload")
-            }
-            let slice = raw_pack.view_of()[sp.pack_offset..sp.pack_offset + sp.raw_length]
-            if blake3_hex(slice) != sp.chunk_id {
-                fail error(.ChunkMismatch, "sqlite page BLAKE3 mismatch on page ${sp.page_no}")
-            }
-            snap_hash.update(std.bytes.of_str("${sp.page_no}:${sp.chunk_id}\n").view_of())
+        verify_pack_into_cache(
+            repo_dir,
+            sp.pack_id,
+            mut verified_packs,
+            mut pack_cache,
+            mut summary,
+            mut telemetry,
+        )?
+        let .Some(raw_pack) = pack_cache.get_view(sp.pack_id) else {
+            fail error(.CorruptPack, "sqlite pack missing from cache")
         }
+        if sp.pack_offset + sp.raw_length > raw_pack.len() {
+            fail error(.ChunkMismatch, "sqlite page exceeds pack payload")
+        }
+        let slice = raw_pack.view_of()[sp.pack_offset..sp.pack_offset + sp.raw_length]
+        if blake3_hex(slice) != sp.chunk_id {
+            fail error(.ChunkMismatch, "sqlite page BLAKE3 mismatch on page ${sp.page_no}")
+        }
+        snap_hash.update(std.bytes.of_str("${sp.page_no}:${sp.chunk_id}\n").view_of())
     }
     let digest = std.enc.hex_32(snap_hash.finish())
     if digest != entry.full_blake3 {
