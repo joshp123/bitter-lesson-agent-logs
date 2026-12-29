@@ -1134,6 +1134,46 @@ priv fn decode_segment_from_repo_pack(
     }
 }
 
+pub struct PackOrderItem {
+    pub idx: u64
+    pub pack_id: str
+    pub offset: u64
+}
+
+// Orders manifest entries by `(first_pack_id, first_pack_offset)` so batch verification,
+// projection, and extraction touch each 32 MiB pack once in locality order instead of
+// thrashing the 4-pack cache across fresh-first packs re-sorted by `rel_path`.
+pub fn sort_entry_indices_by_pack(entries: [FileEntry]) -> Vec<u64> {
+    let items: Vec<PackOrderItem> = Vec.with_capacity<PackOrderItem>(entries.len)
+    for i in 0u64..entries.len {
+        let e = entries[i]
+        let (pid, off) = if !e.chunks.is_empty() {
+            (e.chunks[0].pack_id.clone(), e.chunks[0].pack_offset)
+        } else if !e.sqlite_segments.is_empty() {
+            (e.sqlite_segments[0].pack_id.clone(), e.sqlite_segments[0].pack_offset)
+        } else if !e.sqlite_pages.is_empty() {
+            (e.sqlite_pages[0].pack_id.clone(), e.sqlite_pages[0].pack_offset)
+        } else {
+            ("", 0u64)
+        }
+        items.push(PackOrderItem { idx: i, pack_id: pid, offset: off })
+    }
+    items.sort_by { a, b =>
+        if a.pack_id < b.pack_id { .Less }
+        else if a.pack_id > b.pack_id { .Greater }
+        else if a.offset < b.offset { .Less }
+        else if a.offset > b.offset { .Greater }
+        else if a.idx < b.idx { .Less }
+        else if a.idx > b.idx { .Greater }
+        else { .Equal }
+    }
+    let out: Vec<u64> = Vec.with_capacity<u64>(items.len())
+    for it in items {
+        out.push(it.idx)
+    }
+    out
+}
+
 priv fn verify_entry_content_against_packs(
     repo_dir: str,
     entry: FileEntry,
@@ -1148,22 +1188,23 @@ priv fn verify_entry_content_against_packs(
                 if ch.logical_offset != expected_off {
                     fail error(.ChunkMismatch, "non-contiguous logical_offset in ${entry.rel_path}")
                 }
-                if verified_packs.insert(ch.pack_id.clone()) {
-                    if !store_has_verified_pack(repo_dir, ch.pack_id)? {
-                        fail error(.MissingReferencedPack, "missing or corrupt referenced pack ${ch.pack_id}")
-                    }
-                }
                 if !pack_cache.contains(ch.pack_id) {
                     if pack_cache.len() >= 4u64 {
                         pack_cache.clear()
                     }
                     let pbytes = std.sys.Fs.read(pack_file_path(repo_dir, ch.pack_id)) catch {
-                        std.sys.IoError { path, .. } => fail error(.MissingReferencedPack, "missing pack: ${path}")
+                        std.sys.IoError { path, .. } => fail error(.MissingReferencedPack, "missing or corrupt referenced pack ${ch.pack_id}: ${path}")
                     }
-                    let parsed = parse_and_verify_pack_envelope(pbytes.view_of())?
+                    let parsed = parse_and_verify_pack_envelope(pbytes.view_of()) catch {
+                        Error { .. } => fail error(.MissingReferencedPack, "missing or corrupt referenced pack ${ch.pack_id}")
+                    }
+                    if parsed.footer.pack_id != ch.pack_id {
+                        fail error(.MissingReferencedPack, "missing or corrupt referenced pack ${ch.pack_id}")
+                    }
                     let raw = decompress_pack_payload(pbytes.view_of(), parsed)?
                     pack_cache.insert(ch.pack_id.clone(), raw)
                 }
+                let _ = verified_packs.insert(ch.pack_id.clone())
                 let .Some(raw_pack) = pack_cache.get_view(ch.pack_id) else {
                     fail error(.CorruptPack, "pack missing from cache")
                 }
@@ -1393,9 +1434,11 @@ pub fn store_verify_manifest_packs(
     let pack_cache: Map<str, Vec<u8>> = Map.new()
 
     // 1. Verify all new/changed entries in `batch` end-to-end (pack + chunk + full_blake3),
+    //    grouped by `(first_pack_id, first_pack_offset)` to avoid pack-cache thrashing,
     //    populating `verified_packs` with every direct AND indirect SQLite page pack ID.
-    for entry in batch.entries {
-        verify_entry_content_against_packs(repo_dir, entry, mut verified_packs, mut pack_cache)?
+    let order = sort_entry_indices_by_pack(batch.entries.view_of())
+    for oi in order {
+        verify_entry_content_against_packs(repo_dir, batch.entries[oi], mut verified_packs, mut pack_cache)?
     }
 
     // 2. Stat-only existence + expected-size check on ALL historical packs (direct + indirect

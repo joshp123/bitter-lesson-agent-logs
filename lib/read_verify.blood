@@ -1622,7 +1622,9 @@ pub fn verify_repository(
                 running_kinds.insert(e.rel_path.clone(), e.kind is .Symlink)
             }
             validate_generation_paths_no_symlink_escape(running_kinds)?
-            for e in batch.entries {
+            let order = sort_entry_indices_by_pack(batch.entries.view_of())
+            for oi in order {
+                let e = batch.entries[oi]
                 match e.kind {
                     .RegularFile => {
                         verify_regular_file_streaming(

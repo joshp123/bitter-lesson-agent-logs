@@ -1960,7 +1960,9 @@ pub fn run_project_with_options(
                     }
                 }
             }
-            for e in mbatch.entries {
+            let order = sort_entry_indices_by_pack(mbatch.entries.view_of())
+            for oi in order {
+                let e = mbatch.entries[oi]
                 if e.kind is .SqliteSnapshot {
                     let db_dir = rel_path_dir(e.rel_path)
                     let fallback_env = match resolved_env_ids.lookup(db_dir) {
