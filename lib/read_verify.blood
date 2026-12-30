@@ -1461,7 +1461,7 @@ pub fn read_file_bytes(
     stream_id: str,
     sequence_opt: Option<u64>,
     rel_path: str,
-) -> (Vec<u8>, TelemetryReport) needs { Native, std.sys.Fs, std.sys.Clock } fails { Error } {
+) -> (Vec<u8>, TelemetryReport) needs { Native, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { Error } {
     read_file_bytes_with_policy(repo_dir, stream_id, sequence_opt, rel_path, ExtractPolicy {})?
 }
 
@@ -1471,7 +1471,7 @@ pub fn read_file_bytes_options(
     sequence_opt: Option<u64>,
     rel_path: str,
     allow_gaps: bool,
-) -> (Vec<u8>, TelemetryReport) needs { Native, std.sys.Fs, std.sys.Clock } fails { Error } {
+) -> (Vec<u8>, TelemetryReport) needs { Native, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { Error } {
     read_file_bytes_with_policy(
         repo_dir,
         stream_id,
@@ -1487,7 +1487,7 @@ pub fn read_file_bytes_with_policy(
     sequence_opt: Option<u64>,
     rel_path: str,
     policy: ExtractPolicy,
-) -> (Vec<u8>, TelemetryReport) needs { Native, std.sys.Fs, std.sys.Clock } fails { Error } {
+) -> (Vec<u8>, TelemetryReport) needs { Native, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { Error } {
     let telemetry = start_telemetry("read-file")
     let state = select_generation_state(repo_dir, stream_id, sequence_opt)?
     let gap_count = state.target_manifest.batch.gaps.len()
@@ -1508,15 +1508,20 @@ pub fn read_file_bytes_with_policy(
                 return (bytes, finish_telemetry(telemetry))
             }
             if entry.kind is .SqliteSnapshot {
-                // Stage to private repo tmp and verify SQLite PRAGMA integrity_check
-                // BEFORE emitting raw bytes to stdout (unless `--skip-sqlite-check` is passed
-                // for databases requiring app-defined SQL functions/extensions)!
-                let tmp_dir = "${repo_dir}/tmp"
-                make_private_dir(tmp_dir)?
-                let tmp_db = "${tmp_dir}/read-file-${std.sys.Clock.now()}.sqlite"
-                defer {
-                    let _ = (try std.sys.Fs.remove(tmp_db)).is_ok()
+                // Stage inside a private directory under $TMPDIR (or /tmp) so reading a
+                // SQLite snapshot NEVER requires write permission to `--repo` (e.g. a
+                // read-only NAS mount or snapshot). Verify PRAGMA integrity_check before
+                // returning bytes unless `--skip-sqlite-check` is passed.
+                let base_tmp = match std.sys.Env.var_non_empty("TMPDIR") {
+                    .Some(v) => v
+                    .None => "/tmp"
                 }
+                let stage_seed = "${std.sys.Clock.now()}:${rel_path}:${host_identity_key()}"
+                let stage_hash = blake3_hex(std.bytes.of_str(stage_seed).view_of())[0..16]
+                let tmp_dir = "${base_tmp}/bitter-logs-read-${stage_hash}"
+                make_private_dir(tmp_dir)?
+                defer remove_tree_best_effort(tmp_dir)
+                let tmp_db = "${tmp_dir}/snapshot.sqlite"
                 let _written = reconstruct_sqlite_snapshot_to_file(
                     repo_dir,
                     entry,

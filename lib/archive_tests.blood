@@ -3995,3 +3995,34 @@ test "companion codex-full observability, DB snapshot gap surfacing, and unreada
         assert(!st2.contains("Failed files: none."))
     }
 }
+
+test "read_file_bytes reads a SqliteSnapshot from a strictly read-only repository using TMPDIR" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-ro-read-")?
+        defer tmp.close_quiet()
+
+        let base = tmp.path()
+        let src = "${base}/src"
+        let repo = "${base}/repo"
+        std.sys.Fs.make_dir_all(src)?
+        let db_path = "${src}/sample.sqlite"
+        sqlite_exec_sql(db_path, "CREATE TABLE t(x TEXT); INSERT INTO t VALUES ('ok');")?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "ro",
+            repo_dir: repo.clone(),
+            roots: [RootSpec { name: "db", path: src.clone() }],
+        })?
+
+        // Lock repo and repo/tmp read-only (0500), mirroring a read-only NAS/snapshot mount.
+        restore_mode("${repo}/tmp", 0o500u32)?
+        restore_mode(repo, 0o500u32)?
+        defer {
+            let _ = try restore_mode(repo, 0o700u32)
+            let _ = try restore_mode("${repo}/tmp", 0o700u32)
+        }
+
+        let (bytes, tel) = read_file_bytes(repo, "ro", .None, "db/sample.sqlite")?
+        assert(bytes.len() >= 4096u64)
+        assert(tel.files_captured == 1u64)
+    }
+}

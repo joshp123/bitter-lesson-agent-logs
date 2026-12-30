@@ -389,7 +389,7 @@ priv fn cmd_serve_stdio(args: [str]) -> u8 needs { bitter_logs.Native, std.sys.F
     0u8
 }
 
-priv fn cmd_read(args: [str]) -> u8 needs { bitter_logs.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn cmd_read(args: [str]) -> u8 needs { bitter_logs.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
     let repo_dir = ""
     let stream_id = ""
     let seq_opt: Option<u64> = .None
