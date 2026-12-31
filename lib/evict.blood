@@ -1,0 +1,858 @@
+namespace bitter_logs
+
+// Fail-closed local cache eviction for verified, dual-archived files.
+//
+// Design invariants:
+// 1. Live backup health MUST pass before inspecting or touching any local file:
+//    fresh status report, `Failed files: none.`, fresh passing NAS restore drill,
+//    `green-streak >= min_streak_hours` with `ready=yes`, 0 gaps across all streams,
+//    and fresh NAS follower replication with `nas_seq > 0`.
+// 2. Durability barrier is the asynchronous follower (NAS archive at `seq <= confirmed_nas_seq`),
+//    never just the ingest leader. Every candidate's packs MUST be verified intact on the archive.
+// 3. Per-file cryptographic identity check: streaming BLAKE3 + exact byte size match against
+//    the confirmed archive entry, plus pre-hash, post-hash, and pre-unlink `lstat` race guards.
+// 4. Local eviction is a cache drop, NEVER a log tombstone: every evicted `FileEntry` is
+//    durably written and fsynced into `<spool>/streams/<stream>/evicted_entries.pb` under
+//    `acquire_stream_lock` BEFORE unlinking the local file, so subsequent captures keep
+//    the file alive at archive HEAD, on the NAS, and in server search projections.
+// 5. Scope 1 covers strictly whitelisted Antigravity subtrees under idle conversations:
+//    - `<brain>/<conv>/.tempmediaStorage/**` when conversation idle >= `media_idle_days`
+//    - `<brain>/<conv>/.system_generated/(logs|steps|tasks)/**` when file & conversation
+//      idle >= `logs_idle_days` (never touching `messages/`, `subagents/`, `swarm/`,
+//      `worktrees/`, `conversations/*.db`, or user artifacts).
+
+@derive(Copy, Eq, Show)
+pub struct EvictHealthGate {
+    pub min_streak_hours: u64 = 72u64
+    pub max_status_age_sec: u64 = 3600u64
+    pub max_stream_contact_age_sec: u64 = 7200u64
+    pub max_drill_age_sec: u64 = 129_600u64
+    pub max_nas_sync_age_sec: u64 = 43_200u64
+}
+
+pub struct EvictOptions {
+    pub spool_repo: str
+    pub stream_id: str
+    pub roots: Vec<RootSpec> = []
+    pub archive_source: ReplicationTarget = .None
+    pub status_file: str = ""
+    pub health_gate: EvictHealthGate = EvictHealthGate {}
+    pub media_idle_days: u64 = 2u64
+    pub logs_idle_days: u64 = 14u64
+    pub apply: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct VerifiedHealth {
+    pub confirmed_nas_seq: u64
+    pub hub_seq: u64
+    pub streak_hours_tenths: u64
+    pub status_age_sec: u64
+    pub drill_age_sec: u64
+}
+
+@derive(Eq, Show)
+pub struct EvictSummary {
+    pub dry_run: bool
+    pub confirmed_nas_seq: u64
+    pub candidates_scanned: u64
+    pub eligible_files: u64
+    pub eligible_bytes: u64
+    pub media_eligible_files: u64
+    pub media_eligible_bytes: u64
+    pub logs_eligible_files: u64
+    pub logs_eligible_bytes: u64
+    pub evicted_files: u64
+    pub evicted_bytes: u64
+    pub skipped_not_in_nas: u64
+    pub skipped_hash_mismatch: u64
+    pub skipped_modified: u64
+}
+
+priv struct EvictCandidate {
+    rel_path: str
+    abs_path: str
+    is_media: bool
+    size_bytes: u64
+    inode: u64
+    mtime_ns: i64
+    ctime_ns: i64
+}
+
+priv struct VerifiedEvictItem {
+    cand: EvictCandidate
+    entry: FileEntry
+}
+
+priv fn parse_i64_digits(s: str) -> Option<i64> {
+    if s.is_empty() {
+        return .None
+    }
+    let bs = std.bytes.of_str(s)
+    for b in bs.view_of() {
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+    }
+    let res: Option<i64> = try std.num.parse_i64(s)
+    res
+}
+
+// Parses `YYYY-MM-DD HH:MM:SS+HH:MM`, `YYYY-MM-DD HH:MM:SS-HH:MM`, `YYYY-MM-DDTHH:MM:SSZ`,
+// or `YYYY-MM-DD HH:MM:SS+HHMM` into exact Unix epoch seconds.
+pub fn parse_rfc3339_unix_seconds(ts_raw: str) -> Option<i64> {
+    let ts = ts_raw.trim()
+    if ts.len() < 20u64 {
+        return .None
+    }
+    let sep_date_time = ts.byte(10u64)
+    if ts.byte(4u64) != 45u8
+        || ts.byte(7u64) != 45u8
+        || (sep_date_time != 32u8 && sep_date_time != 84u8)
+        || ts.byte(13u64) != 58u8
+        || ts.byte(16u64) != 58u8
+    {
+        return .None
+    }
+    let .Some(year) = parse_i64_digits(ts[0..4]) else { return .None }
+    let .Some(month) = parse_i64_digits(ts[5..7]) else { return .None }
+    let .Some(day) = parse_i64_digits(ts[8..10]) else { return .None }
+    let .Some(hour) = parse_i64_digits(ts[11..13]) else { return .None }
+    let .Some(minute) = parse_i64_digits(ts[14..16]) else { return .None }
+    let .Some(second) = parse_i64_digits(ts[17..19]) else { return .None }
+    if month < 1i64 || month > 12i64 || day < 1i64 || day > 31i64
+        || hour > 23i64 || minute > 59i64 || second > 60i64
+    {
+        return .None
+    }
+
+    let tz = ts[19..ts.len()]
+    let offset_sec: i64 = if tz == "Z" || tz == "z" {
+        0i64
+    } else if tz.len() == 6u64 && (tz.byte(0u64) == 43u8 || tz.byte(0u64) == 45u8) && tz.byte(3u64) == 58u8 {
+        let sign: i64 = if tz.byte(0u64) == 43u8 { 1i64 } else { -1i64 }
+        let .Some(oh) = parse_i64_digits(tz[1..3]) else { return .None }
+        let .Some(om) = parse_i64_digits(tz[4..6]) else { return .None }
+        if oh > 23i64 || om > 59i64 {
+            return .None
+        }
+        sign * (oh * 3600i64 + om * 60i64)
+    } else if tz.len() == 5u64 && (tz.byte(0u64) == 43u8 || tz.byte(0u64) == 45u8) {
+        let sign: i64 = if tz.byte(0u64) == 43u8 { 1i64 } else { -1i64 }
+        let .Some(oh) = parse_i64_digits(tz[1..3]) else { return .None }
+        let .Some(om) = parse_i64_digits(tz[3..5]) else { return .None }
+        if oh > 23i64 || om > 59i64 {
+            return .None
+        }
+        sign * (oh * 3600i64 + om * 60i64)
+    } else {
+        return .None
+    }
+
+    let y0 = if month <= 2i64 { year - 1i64 } else { year }
+    let era = if y0 >= 0i64 { y0 / 400i64 } else { (y0 - 399i64) / 400i64 }
+    let yoe = y0 - era * 400i64
+    let mp = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + day - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    let days = era * 146097i64 + doe - 719468i64
+    let local_sec = days * 86400i64 + hour * 3600i64 + minute * 60i64 + second
+    .Some(local_sec - offset_sec)
+}
+
+priv fn parse_decimal_tenths(s: str) -> Option<u64> {
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let dot_res = try trimmed.find(".")
+    match dot_res {
+        .Ok(dot) => {
+            let whole_s = trimmed[0..dot]
+            let frac_s = trimmed[dot + 1u64..trimmed.len()]
+            let whole: Option<u64> = try std.num.parse_u64(whole_s)
+            let .Some(w) = whole else { return .None }
+            if frac_s.is_empty() {
+                return .None
+            }
+            let d0 = frac_s.byte(0u64)
+            if d0 < 48u8 || d0 > 57u8 {
+                return .None
+            }
+            for i in 0u64..frac_s.len() {
+                let b = frac_s.byte(i)
+                if b < 48u8 || b > 57u8 {
+                    return .None
+                }
+            }
+            .Some(w * 10u64 + (d0 - 48u8).to_u64())
+        }
+        .Err(_) => {
+            let whole: Option<u64> = try std.num.parse_u64(trimmed)
+            match whole {
+                .Some(w) => .Some(w * 10u64)
+                .None => .None
+            }
+        }
+    }
+}
+
+priv fn parse_kv_u64(line: str, key_eq: str) -> Option<u64> {
+    let idx_res = try line.find(key_eq)
+    let .Ok(idx) = idx_res else { return .None }
+    let start = idx + key_eq.len()
+    let end = start
+    while end < line.len() {
+        let b = line.byte(end)
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        end += 1u64
+    }
+    if end == start {
+        return .None
+    }
+    let out: Option<u64> = try std.num.parse_u64(line[start..end])
+    out
+}
+
+priv fn extract_timestamp_prefix(rest: str) -> Option<str> {
+    let t = rest.trim()
+    if t.len() < 20u64 {
+        return .None
+    }
+    let end = 19u64
+    while end < t.len() {
+        let b = t.byte(end)
+        if b == 32u8 || b == 44u8 || b == 40u8 || b == 41u8 {
+            break
+        }
+        end += 1u64
+    }
+    .Some(t[0..end].clone())
+}
+
+// Fail-closed health gate parser for hub `status.txt`.
+// Refuses eviction unless EVERY backup/NAS/restore/streak signal is present, fresh, and green.
+pub fn verify_health_status_text(
+    status_text: str,
+    stream_id: str,
+    now_wall_ns: i64,
+    gate: EvictHealthGate,
+) -> VerifiedHealth fails { Error } {
+    if !is_valid_stream_id(stream_id) {
+        fail error(.InvalidConfig, "invalid stream_id: ${stream_id}")
+    }
+    let now_sec = now_wall_ns / 1_000_000_000i64
+    let status_ts: Option<i64> = .None
+    let drill_ts: Option<i64> = .None
+    let nas_sync_ts: Option<i64> = .None
+    let failed_files_none = false
+    let streak_tenths: Option<u64> = .None
+    let streak_ready = false
+    let saw_target_stream = false
+    let target_contact_ts: Option<i64> = .None
+    let target_hub_seq: u64 = 0
+    let target_nas_seq: u64 = 0
+    let saw_target_nas = false
+
+    for raw_line in status_text.split("\n") {
+        let line = raw_line.trim()
+        if line.is_empty() {
+            continue
+        }
+        if line.starts_with("bitter-lesson-agent-logs: last run finished ") {
+            let rest = line[44..line.len()]
+            if extract_timestamp_prefix(rest) is .Some(ts_s) {
+                status_ts = parse_rfc3339_unix_seconds(ts_s)
+            }
+            continue
+        }
+        if line.starts_with("Failed files:") {
+            if line == "Failed files: none." {
+                failed_files_none = true
+            } else {
+                fail error(.InvalidConfig, "eviction blocked: status reports failed files (${line})")
+            }
+            continue
+        }
+        if line.starts_with("nas-restore-drill:") {
+            if !line.starts_with("nas-restore-drill: OK ") {
+                fail error(.InvalidConfig, "eviction blocked: NAS restore drill is not OK (${line})")
+            }
+            let rest = line[22..line.len()]
+            if extract_timestamp_prefix(rest) is .Some(ts_s) {
+                drill_ts = parse_rfc3339_unix_seconds(ts_s)
+            }
+            continue
+        }
+        if line.starts_with("green-streak:") {
+            let rest = line[13..line.len()].trim()
+            let h_res = try rest.find("h")
+            if h_res is .Ok(hi) {
+                streak_tenths = parse_decimal_tenths(rest[0..hi])
+            }
+            if line.contains("ready=yes") {
+                streak_ready = true
+            }
+            continue
+        }
+        if line.starts_with("nas-replica: last_sync ") {
+            let rest = line[23..line.len()]
+            if extract_timestamp_prefix(rest) is .Some(ts_s) {
+                nas_sync_ts = parse_rfc3339_unix_seconds(ts_s)
+            }
+            continue
+        }
+        if line.starts_with("nas-replica:") {
+            fail error(.InvalidConfig, "eviction blocked: NAS replica status is unhealthy (${line})")
+        }
+        if line.starts_with("nas-replica/") {
+            let col_res = try line.find(":")
+            let .Ok(col) = col_res else {
+                fail error(.InvalidConfig, "eviction blocked: malformed nas-replica line (${line})")
+            }
+            let sid = line[12..col]
+            let .Some(hseq) = parse_kv_u64(line, "hub_seq=") else {
+                fail error(.InvalidConfig, "eviction blocked: missing hub_seq on ${line}")
+            }
+            let .Some(nseq) = parse_kv_u64(line, "nas_seq=") else {
+                fail error(.InvalidConfig, "eviction blocked: missing nas_seq on ${line}")
+            }
+            if nseq == 0u64 {
+                fail error(.InvalidConfig, "eviction blocked: NAS replica for ${sid} has nas_seq=0")
+            }
+            if parse_kv_u64(line, "hub_at_sync=") is .Some(hat) {
+                if nseq < hat {
+                    fail error(.InvalidConfig, "eviction blocked: NAS replica for ${sid} lagged behind hub_at_sync (${nseq} < ${hat})")
+                }
+            }
+            if sid == stream_id {
+                saw_target_nas = true
+                target_hub_seq = hseq
+                target_nas_seq = nseq
+            }
+            continue
+        }
+        if line.contains(": last_contact ") {
+            let col_res = try line.find(":")
+            let .Ok(col) = col_res else { continue }
+            let sid = line[0..col]
+            let .Some(g) = parse_kv_u64(line, "gaps=") else {
+                fail error(.InvalidConfig, "eviction blocked: missing gaps= field for stream ${sid}")
+            }
+            if g != 0u64 {
+                fail error(.InvalidConfig, "eviction blocked: stream ${sid} has unresolved gaps=${g}")
+            }
+            if sid == stream_id {
+                saw_target_stream = true
+                if (try line.find("last_contact ")) is .Ok(lc_idx) {
+                    let lc_rest = line[lc_idx + 13u64..line.len()]
+                    if extract_timestamp_prefix(lc_rest) is .Some(lc_s) {
+                        target_contact_ts = parse_rfc3339_unix_seconds(lc_s)
+                    }
+                }
+            }
+            continue
+        }
+    }
+
+    let .Some(st_s) = status_ts else {
+        fail error(.InvalidConfig, "eviction blocked: missing or malformed hub status timestamp")
+    }
+    if now_sec < st_s - 300i64 {
+        fail error(.InvalidConfig, "eviction blocked: hub status timestamp is in the future")
+    }
+    let st_age = if now_sec > st_s { (now_sec - st_s).to_u64() } else { 0u64 }
+    if st_age > gate.max_status_age_sec {
+        fail error(.InvalidConfig, "eviction blocked: hub status is stale (${st_age}s > ${gate.max_status_age_sec}s)")
+    }
+    if !failed_files_none {
+        fail error(.InvalidConfig, "eviction blocked: missing 'Failed files: none.' confirmation")
+    }
+    let .Some(dr_s) = drill_ts else {
+        fail error(.InvalidConfig, "eviction blocked: missing passing NAS restore drill timestamp")
+    }
+    if now_sec < dr_s - 300i64 {
+        fail error(.InvalidConfig, "eviction blocked: NAS restore drill timestamp is in the future")
+    }
+    let dr_age = if now_sec > dr_s { (now_sec - dr_s).to_u64() } else { 0u64 }
+    if dr_age > gate.max_drill_age_sec {
+        fail error(.InvalidConfig, "eviction blocked: NAS restore drill is stale (${dr_age}s > ${gate.max_drill_age_sec}s)")
+    }
+    let .Some(ns_s) = nas_sync_ts else {
+        fail error(.InvalidConfig, "eviction blocked: missing NAS sync timestamp")
+    }
+    if now_sec < ns_s - 300i64 {
+        fail error(.InvalidConfig, "eviction blocked: NAS sync timestamp is in the future")
+    }
+    let ns_age = if now_sec > ns_s { (now_sec - ns_s).to_u64() } else { 0u64 }
+    if ns_age > gate.max_nas_sync_age_sec {
+        fail error(.InvalidConfig, "eviction blocked: NAS sync is stale (${ns_age}s > ${gate.max_nas_sync_age_sec}s)")
+    }
+    let .Some(s_tenths) = streak_tenths else {
+        fail error(.InvalidConfig, "eviction blocked: missing green-streak duration")
+    }
+    let need_tenths = gate.min_streak_hours * 10u64
+    if !streak_ready || s_tenths < need_tenths {
+        fail error(
+            .InvalidConfig,
+            "eviction blocked: green streak not ready (${s_tenths / 10u64}.${s_tenths % 10u64}h < ${gate.min_streak_hours}h, ready=${streak_ready})",
+        )
+    }
+    if !saw_target_stream {
+        fail error(.InvalidConfig, "eviction blocked: target stream ${stream_id} missing from status report")
+    }
+    let .Some(tc_s) = target_contact_ts else {
+        fail error(.InvalidConfig, "eviction blocked: target stream ${stream_id} missing last_contact timestamp")
+    }
+    if now_sec < tc_s - 300i64 {
+        fail error(.InvalidConfig, "eviction blocked: target stream ${stream_id} last_contact is in the future")
+    }
+    let tc_age = if now_sec > tc_s { (now_sec - tc_s).to_u64() } else { 0u64 }
+    if tc_age > gate.max_stream_contact_age_sec {
+        fail error(.InvalidConfig, "eviction blocked: target stream ${stream_id} last_contact is stale (${tc_age}s > ${gate.max_stream_contact_age_sec}s)")
+    }
+    if !saw_target_nas || target_nas_seq == 0u64 {
+        fail error(.InvalidConfig, "eviction blocked: NAS replica sequence missing or zero for ${stream_id}")
+    }
+
+    VerifiedHealth {
+        confirmed_nas_seq: target_nas_seq,
+        hub_seq: target_hub_seq,
+        streak_hours_tenths: s_tenths,
+        status_age_sec: st_age,
+        drill_age_sec: dr_age,
+    }
+}
+
+priv fn antigravity_conversations_root_name(brain_root_name: str) -> Option<str> {
+    if !brain_root_name.starts_with("antigravity-") {
+        return .None
+    }
+    if brain_root_name.ends_with("-brain") {
+        let pfx = brain_root_name[0..brain_root_name.len() - 6u64]
+        return .Some("${pfx}-conversations")
+    }
+    let marker = "-brain-"
+    if (try brain_root_name.find(marker)) is .Ok(idx) {
+        let pfx = brain_root_name[0..idx]
+        let sfx = brain_root_name[idx + marker.len()..brain_root_name.len()]
+        if !sfx.is_empty() {
+            return .Some("${pfx}-conversations-${sfx}")
+        }
+    }
+    .None
+}
+
+priv fn max_tree_mtime_ns(dir_path: str) -> i64 needs { std.sys.Fs } {
+    let best: i64 = 0i64
+    let entries = std.sys.Fs.list(dir_path) catch { std.sys.IoError { .. } => return 0i64 }
+    for e in entries {
+        let p = "${dir_path}/${e.name}"
+        let st = std.sys.Fs.lstat(p) catch { std.sys.IoError { .. } => continue }
+        match st.kind {
+            .File => {
+                if st.modified.ns > best {
+                    best = st.modified.ns
+                }
+            }
+            .Dir => {
+                let sub = max_tree_mtime_ns(p)
+                if sub > best {
+                    best = sub
+                }
+            }
+            _ => {}
+        }
+    }
+    best
+}
+
+priv fn collect_regular_files_under(
+    abs_dir: str,
+    rel_prefix: str,
+    is_media: bool,
+    cutoff_ns: i64,
+    mut out: Vec<EvictCandidate>,
+) needs { Native, std.sys.Fs } {
+    let entries = std.sys.Fs.list(abs_dir) catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        let abs_p = "${abs_dir}/${e.name}"
+        let rel_p = "${rel_prefix}/${e.name}"
+        let st = std.sys.Fs.lstat(abs_p) catch { std.sys.IoError { .. } => continue }
+        match st.kind {
+            .Dir => collect_regular_files_under(abs_p, rel_p, is_media, cutoff_ns, mut out)
+            .File => {
+                if st.modified.ns <= cutoff_ns {
+                    let ct = file_ctime_ns(abs_p)
+                    out.push(EvictCandidate {
+                        rel_path: rel_p,
+                        abs_path: abs_p,
+                        is_media: is_media,
+                        size_bytes: st.len,
+                        inode: st.inode,
+                        mtime_ns: st.modified.ns,
+                        ctime_ns: ct,
+                    })
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn collect_antigravity_candidates(
+    roots: [RootSpec],
+    media_idle_days: u64,
+    logs_idle_days: u64,
+    now_wall_ns: i64,
+) -> Vec<EvictCandidate> needs { Native, std.sys.Fs } {
+    let root_paths: Map<str, str> = Map.new()
+    for r in roots {
+        root_paths.insert(r.name.clone(), r.path.clone())
+    }
+    let day_ns: i64 = 86_400_000_000_000i64
+    let media_cutoff_ns = now_wall_ns - (media_idle_days.to_i64() * day_ns)
+    let logs_cutoff_ns = now_wall_ns - (logs_idle_days.to_i64() * day_ns)
+    let out: Vec<EvictCandidate> = []
+
+    for r in roots {
+        let .Some(conv_root_name) = antigravity_conversations_root_name(r.name) else {
+            continue
+        }
+        let conv_dir_opt = root_paths.lookup(conv_root_name)
+        let conv_entries = std.sys.Fs.list(r.path) catch { std.sys.IoError { .. } => continue }
+        for ce in conv_entries {
+            if !is_valid_segment(ce.name) {
+                continue
+            }
+            let conv_abs = "${r.path}/${ce.name}"
+            let cst = std.sys.Fs.lstat(conv_abs) catch { std.sys.IoError { .. } => continue }
+            if !(cst.kind is .Dir) {
+                continue
+            }
+            // Compute conservative conversation last-active timestamp across sibling `.db`,
+            // `.db-wal`, and every file under `<brain>/<conv-id>`.
+            let last_active_ns = max_tree_mtime_ns(conv_abs)
+            if conv_dir_opt is .Some(cdir) {
+                let db_p = "${cdir}/${ce.name}.db"
+                if (try std.sys.Fs.lstat(db_p)).ok() is .Some(dst) {
+                    if dst.modified.ns > last_active_ns {
+                        last_active_ns = dst.modified.ns
+                    }
+                }
+                let wal_p = "${cdir}/${ce.name}.db-wal"
+                if (try std.sys.Fs.lstat(wal_p)).ok() is .Some(wst) {
+                    if wst.modified.ns > last_active_ns {
+                        last_active_ns = wst.modified.ns
+                    }
+                }
+            }
+            if last_active_ns <= 0i64 || last_active_ns > now_wall_ns {
+                continue
+            }
+
+            if media_idle_days > 0u64 && last_active_ns <= media_cutoff_ns {
+                let tm_abs = "${conv_abs}/.tempmediaStorage"
+                if (try std.sys.Fs.lstat(tm_abs)).ok() is .Some(tst) {
+                    if tst.kind is .Dir {
+                        collect_regular_files_under(
+                            tm_abs,
+                            "${r.name}/${ce.name}/.tempmediaStorage",
+                            true,
+                            media_cutoff_ns,
+                            mut out,
+                        )
+                    }
+                }
+            }
+
+            if logs_idle_days > 0u64 && last_active_ns <= logs_cutoff_ns {
+                let sg_abs = "${conv_abs}/.system_generated"
+                if (try std.sys.Fs.lstat(sg_abs)).ok() is .Some(sst) {
+                    if sst.kind is .Dir {
+                        let allowed: [str; 3] = ["logs", "steps", "tasks"]
+                        for sub in allowed {
+                            let sub_abs = "${sg_abs}/${sub}"
+                            if (try std.sys.Fs.lstat(sub_abs)).ok() is .Some(sub_st) {
+                                if sub_st.kind is .Dir {
+                                    collect_regular_files_under(
+                                        sub_abs,
+                                        "${r.name}/${ce.name}/.system_generated/${sub}",
+                                        false,
+                                        logs_cutoff_ns,
+                                        mut out,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out.sort_by { a, b =>
+        if a.rel_path < b.rel_path { .Less }
+        else if a.rel_path > b.rel_path { .Greater }
+        else { .Equal }
+    }
+    out
+}
+
+priv fn stream_file_blake3(abs_path: str, expected_len: u64) -> Option<str> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(abs_path, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let hasher = std.hash.Blake3.new()
+    let pos: u64 = 0u64
+    let win: u64 = 4_194_304u64
+    while pos < expected_len {
+        let want = if expected_len - pos < win { expected_len - pos } else { win }
+        let chunk = std.sys.Fs.read_exact_at(fd, pos, want) catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if chunk.len() != want {
+            return .None
+        }
+        hasher.update(chunk.view_of())
+        pos += want
+    }
+    .Some(std.enc.hex_32(hasher.finish()))
+}
+
+priv fn verify_archive_entries_local(
+    archive_repo: str,
+    stream_id: str,
+    confirmed_nas_seq: u64,
+    wanted_paths: Set<str>,
+) -> Map<str, FileEntry> needs { Native, std.sys.Fs } fails { Error } {
+    let (_mh, raw_map) = materialize_filtered_entries_at_seq(
+        archive_repo,
+        stream_id,
+        confirmed_nas_seq,
+        wanted_paths,
+    )?
+    let verified_packs: Set<str> = Set.new()
+    let verified: Map<str, FileEntry> = Map.new()
+    raw_map.for_each { k, fe =>
+        let all_ok = for ch in fe.chunks {
+            if !verified_packs.contains(ch.pack_id) {
+                let has = store_has_verified_pack(archive_repo, ch.pack_id) catch {
+                    Error { .. } => break false
+                }
+                if !has {
+                    break false
+                }
+                let _ = verified_packs.insert(ch.pack_id.clone())
+            }
+        } else {
+            true
+        }
+        if all_ok {
+            verified.insert(k.clone(), fe.clone())
+        }
+    }
+    verified
+}
+
+pub fn run_evict(
+    options: EvictOptions,
+) -> (EvictSummary, TelemetryReport) needs { Native, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+    let telemetry = start_telemetry("evict")
+    if !is_valid_stream_id(options.stream_id) {
+        fail error(.InvalidConfig, "invalid stream_id: ${options.stream_id}")
+    }
+    if options.spool_repo.is_empty() || options.status_file.is_empty() {
+        fail error(.InvalidConfig, "evict requires --spool and --status-file")
+    }
+    verify_repo_exists(options.spool_repo)?
+
+    let now_wall_ns = std.sys.Clock.wall().ns
+    let status_txt = std.sys.Fs.read_text(options.status_file) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "eviction blocked: failed to read status file ${path}")
+        std.Malformed { .. } => fail error(.InvalidConfig, "eviction blocked: status file is not utf-8")
+    }
+    let health = verify_health_status_text(status_txt, options.stream_id, now_wall_ns, options.health_gate)?
+
+    let candidates = collect_antigravity_candidates(
+        options.roots.view_of(),
+        options.media_idle_days,
+        options.logs_idle_days,
+        now_wall_ns,
+    )
+    let summary = EvictSummary {
+        dry_run: !options.apply,
+        confirmed_nas_seq: health.confirmed_nas_seq,
+        candidates_scanned: candidates.len(),
+        eligible_files: 0u64,
+        eligible_bytes: 0u64,
+        media_eligible_files: 0u64,
+        media_eligible_bytes: 0u64,
+        logs_eligible_files: 0u64,
+        logs_eligible_bytes: 0u64,
+        evicted_files: 0u64,
+        evicted_bytes: 0u64,
+        skipped_not_in_nas: 0u64,
+        skipped_hash_mismatch: 0u64,
+        skipped_modified: 0u64,
+    }
+    if candidates.is_empty() {
+        return (summary, finish_telemetry(telemetry))
+    }
+
+    let wanted_set: Set<str> = Set.new()
+    let wanted_list: Vec<str> = []
+    for c in candidates {
+        if wanted_set.insert(c.rel_path.clone()) {
+            wanted_list.push(c.rel_path.clone())
+        }
+    }
+
+    let archived_map: Map<str, FileEntry> = match options.archive_source {
+        .LocalDir { path } => verify_archive_entries_local(path, options.stream_id, health.confirmed_nas_seq, wanted_set)?
+        .Ssh { target } => {
+            let (_mh, m) = fetch_remote_entries_at_seq_ssh(target, options.stream_id, health.confirmed_nas_seq, wanted_list.view_of())?
+            m
+        }
+        .None => fail error(.InvalidConfig, "evict requires --archive-repo DIR or ssh://DEST/REPO")
+    }
+
+    let verified_items: Vec<VerifiedEvictItem> = []
+    for c in candidates {
+        let .Some(fe) = archived_map.lookup(c.rel_path) else {
+            summary.skipped_not_in_nas += 1
+            continue
+        }
+        if !(fe.kind is .RegularFile) {
+            summary.skipped_not_in_nas += 1
+            continue
+        }
+        let st1 = std.sys.Fs.lstat(c.abs_path) catch {
+            std.sys.IoError { .. } => {
+                summary.skipped_modified += 1
+                continue
+            }
+        }
+        let ct1 = file_ctime_ns(c.abs_path)
+        if !(st1.kind is .File)
+            || st1.inode != c.inode
+            || st1.len != c.size_bytes
+            || st1.modified.ns != c.mtime_ns
+            || ct1 != c.ctime_ns
+            || st1.len != fe.size_bytes
+        {
+            summary.skipped_modified += 1
+            continue
+        }
+        let .Some(digest) = stream_file_blake3(c.abs_path, st1.len) else {
+            summary.skipped_modified += 1
+            continue
+        }
+        telemetry.logical_bytes_read += st1.len
+        if digest != fe.full_blake3 {
+            summary.skipped_hash_mismatch += 1
+            continue
+        }
+        let st2 = std.sys.Fs.lstat(c.abs_path) catch {
+            std.sys.IoError { .. } => {
+                summary.skipped_modified += 1
+                continue
+            }
+        }
+        let ct2 = file_ctime_ns(c.abs_path)
+        if !(st2.kind is .File)
+            || st2.inode != st1.inode
+            || st2.len != st1.len
+            || st2.modified.ns != st1.modified.ns
+            || ct2 != ct1
+        {
+            summary.skipped_modified += 1
+            continue
+        }
+        summary.eligible_files += 1
+        summary.eligible_bytes += st1.len
+        if c.is_media {
+            summary.media_eligible_files += 1
+            summary.media_eligible_bytes += st1.len
+        } else {
+            summary.logs_eligible_files += 1
+            summary.logs_eligible_bytes += st1.len
+        }
+        verified_items.push(VerifiedEvictItem { cand: c.clone(), entry: fe })
+    }
+
+    if !options.apply || verified_items.is_empty() {
+        return (summary, finish_telemetry(telemetry))
+    }
+
+    // Hold the stream writer lock so `capture` can NEVER race between recording
+    // `evicted_entries.pb` and unlinking the verified local files.
+    let slock = acquire_stream_lock(options.spool_repo, options.stream_id)?
+    defer release_stream_lock(slock)
+
+    let evicted_map = load_evicted_entries(options.spool_repo, options.stream_id)?
+    let archive_packs: Vec<str> = []
+    let seen_packs: Set<str> = Set.new()
+    for vi in verified_items {
+        for ch in vi.entry.chunks {
+            if seen_packs.insert(ch.pack_id.clone()) {
+                archive_packs.push(ch.pack_id.clone())
+            }
+        }
+        evicted_map.insert(
+            vi.cand.rel_path.clone(),
+            EvictedEntryRecord {
+                entry: vi.entry.clone(),
+                confirmed_archive_seq: health.confirmed_nas_seq,
+                evicted_at_unix_ns: now_wall_ns,
+            },
+        )
+    }
+    if !archive_packs.is_empty() {
+        record_confirmed_pruned_packs(options.spool_repo, archive_packs.view_of())?
+    }
+    // Durably persist `evicted_entries.pb` BEFORE unlinking any local file!
+    save_evicted_entries(options.spool_repo, options.stream_id, evicted_map)?
+
+    let needs_resave = false
+    for vi in verified_items {
+        let st_final = std.sys.Fs.lstat(vi.cand.abs_path) catch {
+            std.sys.IoError { .. } => {
+                let _ = evicted_map.remove(vi.cand.rel_path)
+                needs_resave = true
+                summary.skipped_modified += 1
+                continue
+            }
+        }
+        let ct_final = file_ctime_ns(vi.cand.abs_path)
+        if !(st_final.kind is .File)
+            || st_final.inode != vi.cand.inode
+            || st_final.len != vi.cand.size_bytes
+            || st_final.modified.ns != vi.cand.mtime_ns
+            || ct_final != vi.cand.ctime_ns
+        {
+            let _ = evicted_map.remove(vi.cand.rel_path)
+            needs_resave = true
+            summary.skipped_modified += 1
+            continue
+        }
+        std.sys.Fs.remove(vi.cand.abs_path) catch {
+            std.sys.IoError { .. } => {
+                let _ = evicted_map.remove(vi.cand.rel_path)
+                needs_resave = true
+                summary.skipped_modified += 1
+                continue
+            }
+        }
+        summary.evicted_files += 1
+        summary.evicted_bytes += vi.cand.size_bytes
+    }
+    if needs_resave {
+        save_evicted_entries(options.spool_repo, options.stream_id, evicted_map)?
+    }
+
+    (summary, finish_telemetry(telemetry))
+}

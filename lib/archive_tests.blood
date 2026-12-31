@@ -4026,3 +4026,469 @@ test "read_file_bytes reads a SqliteSnapshot from a strictly read-only repositor
         assert(tel.files_captured == 1u64)
     }
 }
+
+priv fn set_file_mtime_old(path: str, stamp: str) needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command("touch")
+    cmd.args.push("-t")
+    cmd.args.push(stamp.clone())
+    cmd.args.push(path.clone())
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail error(.Io, "touch failed for ${path}")
+        std.sys.Nonzero { .. } => fail error(.Io, "touch returned non-zero for ${path}")
+    }
+}
+
+priv fn make_test_status_txt(
+    now_ns: i64,
+    stream_id: str,
+    hub_seq: u64,
+    nas_seq: u64,
+    streak_str: str,
+    ready_str: str,
+    failed_line: str,
+    drill_ok: bool,
+    gaps: u64,
+    hub_at_sync: u64,
+) -> str needs { Native } {
+    let now_s = format_epoch_ns_local(now_ns)
+    let drill_line = if drill_ok {
+        "nas-restore-drill: OK ${now_s} (dbs=2, files=6, took=10s)"
+    } else {
+        "nas-restore-drill: FAILED ${now_s} (corrupt)"
+    }
+    "bitter-lesson-agent-logs: last run finished ${now_s}, took 3s.\n${stream_id}: last_contact ${now_s}, last_change ${now_s} (head seq=${hub_seq}, projected_seq=${hub_seq}, gaps=${gaps})\nFiles projected in the last run: 1 (withheld: 0, secrets masked: 0).\n${failed_line}\nnas-replica: last_sync ${now_s}\nnas-replica/${stream_id}: hub_seq=${hub_seq} nas_seq=${nas_seq} lag=0 started_at=${now_s} hub_at_sync=${hub_at_sync}\n${drill_line}\ngreen-streak: ${streak_str}h since 2026-01-01T00:00:00Z (target 72.0h, ready=${ready_str})\n"
+}
+
+test "spool manifest pruning and compact SQLite chunk-index pruning keep local state bounded across online and offline captures" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-spool-bound-")?
+        defer tmp.close_quiet()
+
+        let base = tmp.path()
+        let src = "${base}/src"
+        let spool = "${base}/spool"
+        let hub = "${base}/hub"
+        let fresh = "${base}/fresh"
+        std.sys.Fs.make_dir_all(src)?
+        init_repo(spool)?
+        init_repo(hub)?
+        init_repo(fresh)?
+
+        // 1. Online streaming captures with `--prune-spool-manifests` keep 0 local manifests
+        //    and advance `.spool_manifest_floor` cleanly while hub retains full chain 1..3.
+        for n in 1u64..=3u64 {
+            std.sys.Fs.write_durable("${src}/chat_${n}.jsonl", std.bytes.of_str("{\"turn\":${n}}\n").view_of(), .Stable)?
+            let (cres, _) = run_capture_streaming_with_report(
+                ArchiveConfig {
+                    stream_id: "mac",
+                    repo_dir: spool.clone(),
+                    roots: [RootSpec { name: "logs", path: src.clone() }],
+                    prune_spool_manifests: true,
+                },
+                .LocalDir { path: hub.clone() },
+                true,
+            )
+            let c = cres?
+            assert(c.sequence == n)
+        }
+        assert(list_stream_manifest_files(spool, "mac")?.is_empty())
+        let fl3 = read_spool_manifest_floor(spool, "mac")?
+        assert(fl3 is .Some(StreamHead { sequence: 3u64, .. }))
+        let h_spool = read_stream_head(spool, "mac")?
+        verify_stream_manifest_chain(spool, "mac", h_spool)?
+        let (v_hub, _) = verify_repository(hub, "mac")?
+        assert(v_hub.manifests_verified == 3u64)
+
+        // 2. Offline capture adds seq=4 locally, then replicate --prune-spool --prune-spool-manifests
+        //    ships seq=4 to hub and prunes it locally.
+        std.sys.Fs.write_durable("${src}/chat_4.jsonl", std.bytes.of_str("{\"turn\":4}\n").view_of(), .Stable)?
+        let (c4, _) = run_capture(ArchiveConfig {
+            stream_id: "mac",
+            repo_dir: spool.clone(),
+            roots: [RootSpec { name: "logs", path: src.clone() }],
+            prune_spool_manifests: true,
+        })?
+        assert(c4.sequence == 4u64)
+        assert(list_stream_manifest_files(spool, "mac")?.len() == 1u64)
+
+        // Replicating a pruned spool to an empty destination MUST fail closed.
+        let bad_rep = try replicate_to_targets_with_mode(
+            spool,
+            [.LocalDir { path: fresh.clone() }],
+            "mac",
+            ReplicateMode { prune_spool: false, prune_spool_manifests: false, repair_all: false, min_targets: 1u64 },
+        )
+        assert(bad_rep.is_err())
+
+        let (rep_ok, _) = replicate_to_targets_with_mode(
+            spool,
+            [.LocalDir { path: hub.clone() }],
+            "mac",
+            ReplicateMode { prune_spool: true, prune_spool_manifests: true, repair_all: false, min_targets: 1u64 },
+        )?
+        assert(rep_ok.manifests_committed == 1u64)
+        assert(list_stream_manifest_files(spool, "mac")?.is_empty())
+        let (v_hub4, _) = verify_repository(hub, "mac")?
+        assert(v_hub4.manifests_verified == 4u64)
+
+        // 3. Pure SQLite DB stream automatically prunes dead prior-generation packs from chunks.sqlite.
+        let db_src = "${base}/dbsrc"
+        let db_spool = "${base}/dbspool"
+        let db_hub = "${base}/dbhub"
+        std.sys.Fs.make_dir_all(db_src)?
+        init_repo(db_spool)?
+        init_repo(db_hub)?
+        let db_p = "${db_src}/state.sqlite"
+        sqlite_exec_sql(db_p, "CREATE TABLE kv(k INTEGER PRIMARY KEY, v TEXT); INSERT INTO kv VALUES (1, 'gen1-aaaa');")?
+        let (dc1, _) = run_capture_streaming_with_report(
+            ArchiveConfig {
+                stream_id: "mac-db",
+                repo_dir: db_spool.clone(),
+                roots: [RootSpec { name: "db", path: db_p.clone() }],
+                prune_spool_manifests: true,
+            },
+            .LocalDir { path: db_hub.clone() },
+            true,
+        )
+        let _ = dc1?
+        let idx_db = "${db_spool}/streams/mac-db/chunks.sqlite"
+        let packs_gen1 = sqlite_query_int(idx_db, "SELECT count(*) FROM chunk_packs;")?
+        assert(packs_gen1 >= 1i64)
+        // Rewrite every row and vacuum so every page changes into a new pack.
+        sqlite_exec_sql(db_p, "UPDATE kv SET v = 'gen2-completely-different-payload-zzzz'; VACUUM;")?
+        let (dc2, _) = run_capture_streaming_with_report(
+            ArchiveConfig {
+                stream_id: "mac-db",
+                repo_dir: db_spool.clone(),
+                roots: [RootSpec { name: "db", path: db_p.clone() }],
+                prune_spool_manifests: true,
+            },
+            .LocalDir { path: db_hub.clone() },
+            true,
+        )
+        let _ = dc2?
+        let stale_packs = sqlite_query_int(idx_db, "SELECT count(*) FROM chunk_packs WHERE last_seq < 2;")?
+        assert(stale_packs == 0i64)
+        let (_, _) = verify_repository(db_hub, "mac-db")?
+    }
+}
+
+test "evict fails closed on unhealthy status, unconfirmed NAS seq, active threads, protected paths, and modified files" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-evict-failclosed-")?
+        defer tmp.close_quiet()
+
+        let base = tmp.path()
+        let brain = "${base}/brain"
+        let convs = "${base}/conversations"
+        let spool = "${base}/spool"
+        let hub = "${base}/hub"
+        let nas = "${base}/nas"
+        let status_p = "${base}/status.txt"
+        std.sys.Fs.make_dir_all("${brain}/conv-old/.tempmediaStorage")?
+        std.sys.Fs.make_dir_all("${brain}/conv-old/.system_generated/logs")?
+        std.sys.Fs.make_dir_all("${brain}/conv-old/.system_generated/messages")?
+        std.sys.Fs.make_dir_all("${brain}/conv-active/.tempmediaStorage")?
+        std.sys.Fs.make_dir_all(convs)?
+        init_repo(spool)?
+        init_repo(hub)?
+        init_repo(nas)?
+
+        let old_media = "${brain}/conv-old/.tempmediaStorage/frame.jpg"
+        let old_log = "${brain}/conv-old/.system_generated/logs/transcript_full.jsonl"
+        let old_msg = "${brain}/conv-old/.system_generated/messages/undelivered.json"
+        let old_art = "${brain}/conv-old/plan.md"
+        let old_db = "${convs}/conv-old.db"
+        let act_media = "${brain}/conv-active/.tempmediaStorage/recent_thread_frame.jpg"
+        let act_db = "${convs}/conv-active.db"
+
+        std.sys.Fs.write_durable(old_media, std.bytes.of_str("JPEG-BYTES-OLD-MEDIA-12345").view_of(), .Stable)?
+        std.sys.Fs.write_durable(old_log, std.bytes.of_str("{\"role\":\"user\",\"text\":\"find-me-after-evict\"}\n").view_of(), .Stable)?
+        std.sys.Fs.write_durable(old_msg, std.bytes.of_str("{\"msg\":\"keep-protected\"}\n").view_of(), .Stable)?
+        std.sys.Fs.write_durable(old_art, std.bytes.of_str("# User artifact\n").view_of(), .Stable)?
+        sqlite_exec_sql(old_db, "CREATE TABLE steps(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO steps VALUES (1, 'old');")?
+        std.sys.Fs.write_durable(act_media, std.bytes.of_str("ACTIVE-CONV-MEDIA-KEEP").view_of(), .Stable)?
+        sqlite_exec_sql(act_db, "CREATE TABLE steps(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO steps VALUES (1, 'act');")?
+
+        // Backdate conv-old files + DB to 2020; backdate act_media ONLY (act_db stays fresh now!).
+        set_file_mtime_old(old_media, "202001010000")?
+        set_file_mtime_old(old_log, "202001010000")?
+        set_file_mtime_old(old_msg, "202001010000")?
+        set_file_mtime_old(old_art, "202001010000")?
+        set_file_mtime_old(old_db, "202001010000")?
+        set_file_mtime_old(act_media, "202001010000")?
+
+        let roots: Vec<RootSpec> = [
+            RootSpec { name: "antigravity-t3-brain", path: brain.clone() },
+            RootSpec { name: "antigravity-t3-conversations", path: convs.clone() },
+        ]
+        let (c1, _) = run_capture_streaming_with_report(
+            ArchiveConfig { stream_id: "mac", repo_dir: spool.clone(), roots: roots.clone() },
+            .LocalDir { path: hub.clone() },
+            true,
+        )
+        let _ = c1?
+        let (_, _) = replicate_to_targets(hub, [.LocalDir { path: nas.clone() }], "mac", false)?
+
+        // Add a 2nd old file captured to hub (seq=2) ONLY, NOT yet replicated to NAS (nas_seq=1)!
+        let unrep_media = "${brain}/conv-old/.tempmediaStorage/not_on_nas.jpg"
+        std.sys.Fs.write_durable(unrep_media, std.bytes.of_str("ONLY-ON-HUB-NOT-NAS").view_of(), .Stable)?
+        set_file_mtime_old(unrep_media, "202001010000")?
+        let (c2, _) = run_capture_streaming_with_report(
+            ArchiveConfig { stream_id: "mac", repo_dir: spool.clone(), roots: roots.clone() },
+            .LocalDir { path: hub.clone() },
+            true,
+        )
+        let _ = c2?
+
+        let now_ns = std.sys.Clock.wall().ns
+        let base_opts = EvictOptions {
+            spool_repo: spool.clone(),
+            stream_id: "mac",
+            roots: roots.clone(),
+            archive_source: .LocalDir { path: nas.clone() },
+            status_file: status_p.clone(),
+            apply: true,
+        }
+
+        // Fail-closed 1: streak < 72h (71.9h)
+        std.sys.Fs.write_durable(status_p, std.bytes.of_str(make_test_status_txt(now_ns, "mac", 2, 1, "71.9", "no", "Failed files: none.", true, 0, 1)).view_of(), .Stable)?
+        assert((try run_evict(base_opts)).is_err())
+
+        // Fail-closed 2: failed NAS restore drill
+        std.sys.Fs.write_durable(status_p, std.bytes.of_str(make_test_status_txt(now_ns, "mac", 2, 1, "80.0", "yes", "Failed files: none.", false, 0, 1)).view_of(), .Stable)?
+        assert((try run_evict(base_opts)).is_err())
+
+        // Fail-closed 3: Failed files != none
+        std.sys.Fs.write_durable(status_p, std.bytes.of_str(make_test_status_txt(now_ns, "mac", 2, 1, "80.0", "yes", "Failed files: x/y", true, 0, 1)).view_of(), .Stable)?
+        assert((try run_evict(base_opts)).is_err())
+
+        // Fail-closed 4: gaps=1 on stream
+        std.sys.Fs.write_durable(status_p, std.bytes.of_str(make_test_status_txt(now_ns, "mac", 2, 1, "80.0", "yes", "Failed files: none.", true, 1, 1)).view_of(), .Stable)?
+        assert((try run_evict(base_opts)).is_err())
+
+        // Fail-closed 5: stale status.txt (2h old)
+        std.sys.Fs.write_durable(status_p, std.bytes.of_str(make_test_status_txt(now_ns - 7200_000_000_000i64, "mac", 2, 1, "80.0", "yes", "Failed files: none.", true, 0, 1)).view_of(), .Stable)?
+        assert((try run_evict(base_opts)).is_err())
+
+        // Fail-closed 6: NAS lag behind hub_at_sync
+        std.sys.Fs.write_durable(status_p, std.bytes.of_str(make_test_status_txt(now_ns, "mac", 2, 1, "80.0", "yes", "Failed files: none.", true, 0, 2)).view_of(), .Stable)?
+        assert((try run_evict(base_opts)).is_err())
+
+        // Fail-closed 7: target stream last_contact stale (3h old while status.txt itself is fresh)
+        let stale_contact_s = format_epoch_ns_local(now_ns - 10_800_000_000_000i64)
+        let fresh_s = format_epoch_ns_local(now_ns)
+        let stale_stream_status = "bitter-lesson-agent-logs: last run finished ${fresh_s}, took 3s.\nmac: last_contact ${stale_contact_s}, last_change ${stale_contact_s} (head seq=2, projected_seq=2, gaps=0)\nFiles projected in the last run: 1 (withheld: 0, secrets masked: 0).\nFailed files: none.\nnas-replica: last_sync ${fresh_s}\nnas-replica/mac: hub_seq=2 nas_seq=1 lag=1 started_at=${fresh_s} hub_at_sync=1\nnas-restore-drill: OK ${fresh_s} (dbs=2, files=6, took=10s)\ngreen-streak: 80.0h since 2026-01-01T00:00:00Z (target 72.0h, ready=yes)\n"
+        std.sys.Fs.write_durable(status_p, std.bytes.of_str(stale_stream_status).view_of(), .Stable)?
+        assert((try run_evict(base_opts)).is_err())
+
+        // Mutate old_media on disk after backup (and backdate again so size/age still look old) -> hash mismatch MUST skip it!
+        std.sys.Fs.write_durable(old_media, std.bytes.of_str("JPEG-BYTES-MUTATED-!!12345").view_of(), .Stable)?
+        set_file_mtime_old(old_media, "202001010000")?
+
+        // Now write a valid healthy status at nas_seq=1:
+        // - old_log IS on NAS at seq=1 and unchanged -> evicted!
+        // - unrep_media is only on hub seq=2 (not NAS seq=1) -> skipped_not_in_nas == 1, stays on disk!
+        // - old_media hash changed locally -> skipped_hash_mismatch == 1, stays on disk!
+        // - act_media belongs to active conv-active -> NOT a candidate, stays on disk!
+        // - old_msg, old_art, old_db -> protected, stay on disk!
+        std.sys.Fs.write_durable(status_p, std.bytes.of_str(make_test_status_txt(now_ns, "mac", 2, 1, "75.5", "yes", "Failed files: none.", true, 0, 1)).view_of(), .Stable)?
+        let (ev_sum, _) = run_evict(base_opts)?
+        assert(ev_sum.evicted_files == 1u64)
+        assert(ev_sum.skipped_not_in_nas == 1u64)
+        assert(ev_sum.skipped_hash_mismatch == 1u64)
+        assert(!std.sys.Fs.exists(old_log)?)
+        assert(std.sys.Fs.exists(unrep_media)?)
+        assert(std.sys.Fs.exists(old_media)?)
+        assert(std.sys.Fs.exists(act_media)?)
+        assert(std.sys.Fs.exists(old_msg)?)
+        assert(std.sys.Fs.exists(old_art)?)
+        assert(std.sys.Fs.exists(old_db)?)
+    }
+}
+
+test "eviction keeps archive HEAD, search projection, full checkpoints, and NAS restore intact and un-evicts on restore" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-evict-e2e-")?
+        defer tmp.close_quiet()
+
+        let base = tmp.path()
+        let brain = "${base}/brain"
+        let convs = "${base}/conversations"
+        let spool = "${base}/spool"
+        let hub = "${base}/hub"
+        let nas = "${base}/nas"
+        let proj = "${base}/proj"
+        let status_p = "${base}/status.txt"
+        std.sys.Fs.make_dir_all("${brain}/c1/.tempmediaStorage")?
+        std.sys.Fs.make_dir_all("${brain}/c1/.system_generated/logs")?
+        std.sys.Fs.make_dir_all("${brain}/c1/.system_generated/steps/7")?
+        std.sys.Fs.make_dir_all(convs)?
+        init_repo(spool)?
+        init_repo(hub)?
+        init_repo(nas)?
+
+        let media_p = "${brain}/c1/.tempmediaStorage/media_demo.jpg"
+        let tr_p = "${brain}/c1/.system_generated/logs/transcript_full.jsonl"
+        let step_p = "${brain}/c1/.system_generated/steps/7/output.txt"
+        let db_p = "${convs}/c1.db"
+        let media_bytes = "FAKE-JPEG-ARCHIVE-PAYLOAD-9876543210"
+        let tr_bytes = "{\"type\":\"USER_INPUT\",\"step_index\":1,\"created_at\":\"2026-12-28T10:00:00Z\",\"text\":\"unique_evict_search_sentinel_42\"}\n"
+        let step_bytes = "spilled command output line 1\nspilled command output line 2\n"
+
+        std.sys.Fs.write_durable(media_p, std.bytes.of_str(media_bytes).view_of(), .Stable)?
+        std.sys.Fs.write_durable(tr_p, std.bytes.of_str(tr_bytes).view_of(), .Stable)?
+        std.sys.Fs.write_durable(step_p, std.bytes.of_str(step_bytes).view_of(), .Stable)?
+        sqlite_exec_sql(db_p, "CREATE TABLE t(x TEXT); INSERT INTO t VALUES ('c1');")?
+        set_file_mtime_old(media_p, "202001010000")?
+        set_file_mtime_old(tr_p, "202001010000")?
+        set_file_mtime_old(step_p, "202001010000")?
+        set_file_mtime_old(db_p, "202001010000")?
+
+        let roots: Vec<RootSpec> = [
+            RootSpec { name: "antigravity-t3-brain", path: brain.clone() },
+            RootSpec { name: "antigravity-t3-conversations", path: convs.clone() },
+        ]
+        let cfg = ArchiveConfig {
+            stream_id: "mac",
+            repo_dir: spool.clone(),
+            roots: roots.clone(),
+            prune_spool_manifests: true,
+        }
+        let (c1, _) = run_capture_streaming_with_report(cfg, .LocalDir { path: hub.clone() }, true)
+        let _ = c1?
+        let (_, _) = replicate_to_targets(hub, [.LocalDir { path: nas.clone() }], "mac", false)?
+        let (_, _) = run_project_with_options(
+            hub,
+            proj,
+            ProjectOptions { stream_filters: ["mac"], human_label: "user", timezone: "UTC", compress_tool_output: true },
+        )?
+
+        let now_ns = std.sys.Clock.wall().ns
+        std.sys.Fs.write_durable(status_p, std.bytes.of_str(make_test_status_txt(now_ns, "mac", 1, 1, "74.0", "yes", "Failed files: none.", true, 0, 1)).view_of(), .Stable)?
+
+        // 1. Dry-run reports 3 eligible files and deletes nothing.
+        let (dry, _) = run_evict(EvictOptions {
+            spool_repo: spool.clone(),
+            stream_id: "mac",
+            roots: roots.clone(),
+            archive_source: .LocalDir { path: nas.clone() },
+            status_file: status_p.clone(),
+            apply: false,
+        })?
+        assert(dry.dry_run)
+        assert(dry.eligible_files == 3u64)
+        assert(dry.evicted_files == 0u64)
+        assert(std.sys.Fs.exists(media_p)?)
+        assert(std.sys.Fs.exists(tr_p)?)
+        assert(std.sys.Fs.exists(step_p)?)
+
+        // 2. Apply evicts all 3 verified files and leaves conversations/c1.db untouched.
+        let (app, _) = run_evict(EvictOptions {
+            spool_repo: spool.clone(),
+            stream_id: "mac",
+            roots: roots.clone(),
+            archive_source: .LocalDir { path: nas.clone() },
+            status_file: status_p.clone(),
+            apply: true,
+        })?
+        assert(!app.dry_run)
+        assert(app.evicted_files == 3u64)
+        assert(!std.sys.Fs.exists(media_p)?)
+        assert(!std.sys.Fs.exists(tr_p)?)
+        assert(!std.sys.Fs.exists(step_p)?)
+        assert(std.sys.Fs.exists(db_p)?)
+
+        // 3. Immediate no-op capture emits 0 new manifests (no delete tombstones!).
+        let (c_noop, _) = run_capture_streaming_with_report(cfg, .LocalDir { path: hub.clone() }, true)
+        let cn = c_noop?
+        assert(cn.already_committed)
+        assert(cn.sequence == 1u64)
+
+        // 4. Add a new conversation, run delta capture -> replicate to NAS -> re-project search:
+        //    evicted files MUST stay present in hub HEAD, NAS HEAD, and projected search tree!
+        std.sys.Fs.make_dir_all("${brain}/c2/.system_generated/logs")?
+        std.sys.Fs.write_durable("${brain}/c2/.system_generated/logs/transcript_full.jsonl", std.bytes.of_str("{\"type\":\"USER_INPUT\",\"step_index\":1,\"created_at\":\"2026-12-29T10:00:00Z\",\"text\":\"second_conv_msg\"}\n").view_of(), .Stable)?
+        let (c2, _) = run_capture_streaming_with_report(cfg, .LocalDir { path: hub.clone() }, true)
+        let c2_ok = c2?
+        assert(c2_ok.sequence == 2u64)
+        let (_, _) = replicate_to_targets(hub, [.LocalDir { path: nas.clone() }], "mac", false)?
+        let (_, _) = run_project_with_options(
+            hub,
+            proj,
+            ProjectOptions { stream_filters: ["mac"], human_label: "user", timezone: "UTC", compress_tool_output: true },
+        )?
+
+        let proj_c1 = "${proj}/conversation/mac/antigravity-t3-brain/c1/system_generated/logs/transcript_full.txt"
+        assert(std.sys.Fs.exists(proj_c1)?)
+        assert(std.sys.Fs.read_text(proj_c1)?.contains("unique_evict_search_sentinel_42"))
+
+        // 5. Force a full checkpoint (delete `latest_stats.tsv` + add another file) -> evicted files
+        //    MUST still be carried forward verbatim at HEAD and restorable bit-for-bit off the NAS!
+        std.sys.Fs.remove("${spool}/streams/mac/latest_stats.tsv")?
+        std.sys.Fs.write_durable("${brain}/c2/note.md", std.bytes.of_str("trigger full checkpoint\n").view_of(), .Stable)?
+        let (c3, _) = run_capture_streaming_with_report(cfg, .LocalDir { path: hub.clone() }, true)
+        let c3_ok = c3?
+        assert(c3_ok.sequence == 3u64)
+        let (_, _) = replicate_to_targets(hub, [.LocalDir { path: nas.clone() }], "mac", false)?
+        let (_, _) = verify_repository(hub, "mac")?
+        let (_, _) = verify_repository(nas, "mac")?
+
+        let (restored_media, _) = read_file_bytes(nas, "mac", .None, "antigravity-t3-brain/c1/.tempmediaStorage/media_demo.jpg")?
+        assert(std.text.from_utf8(restored_media)? == media_bytes)
+        let (restored_tr, _) = read_file_bytes(nas, "mac", .None, "antigravity-t3-brain/c1/.system_generated/logs/transcript_full.jsonl")?
+        assert(std.text.from_utf8(restored_tr)? == tr_bytes)
+        let (restored_step, _) = read_file_bytes(nas, "mac", .None, "antigravity-t3-brain/c1/.system_generated/steps/7/output.txt")?
+        assert(std.text.from_utf8(restored_step)? == step_bytes)
+
+        // 6. Re-materialize restored media back onto local disk -> next capture clears it from evicted_entries.pb!
+        std.sys.Fs.make_dir_all("${brain}/c1/.tempmediaStorage")?
+        std.sys.Fs.write_durable(media_p, std.bytes.of_str(media_bytes).view_of(), .Stable)?
+        let (c4, _) = run_capture_streaming_with_report(cfg, .LocalDir { path: hub.clone() }, true)
+        let _ = c4?
+        let rem_evicted = load_evicted_entries(spool, "mac")?
+        assert(!rem_evicted.contains("antigravity-t3-brain/c1/.tempmediaStorage/media_demo.jpg"))
+        assert(rem_evicted.contains("antigravity-t3-brain/c1/.system_generated/logs/transcript_full.jsonl"))
+    }
+}
+
+test "legacy v2 chunks.sqlite migrates losslessly in-place to compact v3 with verified MAC hits" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-v2-mig-")?
+        defer tmp.close_quiet()
+
+        let base = tmp.path()
+        let repo = "${base}/spool"
+        let src = "${base}/src"
+        std.sys.Fs.make_dir_all(src)?
+        init_repo(repo)?
+
+        let payload = "legacy-v2-chunk-payload-survives-in-place-migration-without-reupload"
+        let cid = blake3_hex(std.bytes.of_str(payload).view_of())
+        let pid = blake3_hex(std.bytes.of_str("legacy-v2-confirmed-pack-id").view_of())
+        let mac = blake3_hex(std.bytes.of_str("bitter-logs/chunk-idx-row/v1\0${cid}\0${pid}\00\0${payload.len()}").view_of())
+
+        std.sys.Fs.make_dir_all("${repo}/streams/mig")?
+        record_confirmed_pruned_packs(repo, [pid.clone()])?
+        let db_p = "${repo}/streams/mig/chunks.sqlite"
+        sqlite_exec_sql(
+            db_p,
+            "CREATE TABLE chunks (chunk_id BLOB PRIMARY KEY, pack_id BLOB NOT NULL, pack_offset INTEGER NOT NULL, raw_length INTEGER NOT NULL, row_mac BLOB NOT NULL) WITHOUT ROWID; INSERT INTO chunks VALUES (X'${cid}', X'${pid}', 0, ${payload.len()}, X'${mac}');",
+        )?
+
+        std.sys.Fs.write_durable("${src}/same.txt", std.bytes.of_str(payload).view_of(), .Stable)?
+        let (cap, rep) = run_capture_with_report(ArchiveConfig {
+            stream_id: "mig",
+            repo_dir: repo.clone(),
+            roots: [RootSpec { name: "data", path: src.clone() }],
+        })
+        let _ = cap?
+        assert(rep.chunks_deduped == 1u64)
+        assert(rep.packs_sealed == 0u64)
+        assert(rep.physical_pack_bytes_written == 0u64)
+        assert(sqlite_query_int(db_p, "SELECT count(*) FROM chunk_packs;")? == 1i64)
+        assert(sqlite_query_int(db_p, "SELECT count(*) FROM chunks;")? == 1i64)
+    }
+}
+
+

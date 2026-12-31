@@ -64,6 +64,8 @@ pub struct ArchiveConfig {
     pub telemetry: TelemetryPolicy = TelemetryPolicy {}
     pub sqlite_page_deltas: bool = true
     pub prune_spool_after_replicate: bool = false
+    pub prune_spool_manifests: bool = false
+    pub max_chunk_index_rows: u64 = 0
     pub required_targets: Vec<ReplicationTarget> = []
     pub projection: ProjectionPolicy = ProjectionPolicy {}
     pub unknown_fields: proto.UnknownFields = proto.UnknownFields.empty()

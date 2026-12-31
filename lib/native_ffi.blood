@@ -104,6 +104,9 @@ pub extern service Native {
         mac: [u8],
     ) -> i32 = "bl_chunk_idx_put"
     fn chunk_idx_delete_chunk(handle: u64, cid: [u8]) -> i32 = "bl_chunk_idx_delete_chunk"
+    fn chunk_idx_touch_pack(handle: u64, pid: [u8], seq: u64) -> i32 = "bl_chunk_idx_touch_pack"
+    fn chunk_idx_prune_packs_below(handle: u64, min_seq: u64) -> i64 = "bl_chunk_idx_prune_packs_below"
+    fn chunk_idx_cap_rows(handle: u64, max_rows: u64) -> i64 = "bl_chunk_idx_cap_rows"
     fn chunk_idx_commit(handle: u64) -> i32 = "bl_chunk_idx_commit"
     fn chunk_idx_count(handle: u64) -> i64 = "bl_chunk_idx_count"
     fn chunk_idx_delete_pack(handle: u64, pid: [u8]) -> i32 = "bl_chunk_idx_delete_pack"

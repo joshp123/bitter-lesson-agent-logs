@@ -206,35 +206,92 @@ priv fn verify_seen_receipts_match_expected(
     }
 }
 
-// Verifies the COMPLETE manifest chain for `stream_id` from sequence 1..head.sequence:
-// contiguous sequence numbers, valid prev_batch_digest links, exact HEAD match, and
-// exact consistency with all durable commit receipts under `streams/<id>/seen/`.
-// Streams one manifest header at a time in O(1) RAM.
+pub fn spool_manifest_floor_path(repo_dir: str, stream_id: str) -> str {
+    "${stream_dir(repo_dir, stream_id)}/.spool_manifest_floor"
+}
+
+pub fn read_spool_manifest_floor(
+    repo_dir: str,
+    stream_id: str,
+) -> Option<StreamHead> needs { std.sys.Fs } fails { Error } {
+    if !is_valid_stream_id(stream_id) {
+        fail error(.InvalidConfig, "invalid stream_id: ${stream_id}")
+    }
+    let p = spool_manifest_floor_path(repo_dir, stream_id)
+    let exists = std.sys.Fs.exists(p) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "exists spool_manifest_floor failed: ${path}")
+    }
+    if !exists {
+        return .None
+    }
+    let raw = std.sys.Fs.read_text(p) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "read spool_manifest_floor failed: ${path}")
+        std.Malformed { .. } => fail error(.CorruptHead, "spool_manifest_floor is not utf-8")
+    }
+    let parts = raw.trim().split(":")
+    if parts.len() != 3u64 {
+        fail error(.CorruptHead, "corrupt spool_manifest_floor (expected ep:seq:digest)")
+    }
+    let ep = std.num.parse_u64(parts[0]) catch {
+        std.Malformed { .. } => fail error(.CorruptHead, "malformed epoch in spool_manifest_floor")
+        std.Overflow { .. } => fail error(.CorruptHead, "epoch overflow in spool_manifest_floor")
+    }
+    let seq = std.num.parse_u64(parts[1]) catch {
+        std.Malformed { .. } => fail error(.CorruptHead, "malformed seq in spool_manifest_floor")
+        std.Overflow { .. } => fail error(.CorruptHead, "seq overflow in spool_manifest_floor")
+    }
+    let dig = parts[2].clone()
+    if seq == 0u64 || !is_valid_hex_id(dig) {
+        fail error(.CorruptHead, "invalid spool_manifest_floor values")
+    }
+    .Some(StreamHead { writer_epoch: ep, sequence: seq, digest: dig })
+}
+
+// Verifies the COMPLETE manifest chain for `stream_id` from sequence 1..head.sequence
+// (or from `floor.sequence + 1..head.sequence` on a pruned local spool with a durable
+// `.spool_manifest_floor` anchor): contiguous sequence numbers, valid prev_batch_digest
+// links, exact HEAD match, and exact consistency with all durable commit receipts under
+// `streams/<id>/seen/`. Streams one manifest header at a time in O(1) RAM.
 pub fn verify_stream_manifest_chain(
     repo_dir: str,
     stream_id: str,
     head: StreamHead,
 ) needs { std.sys.Fs } fails { Error } {
     let files = list_stream_manifest_files(repo_dir, stream_id)?
+    let floor = read_spool_manifest_floor(repo_dir, stream_id)?
     let expected: Map<str, str> = Map.new()
     if head.sequence == 0u64 {
-        if !files.is_empty() {
-            fail error(.BrokenManifestChain, "manifests exist while HEAD is empty for ${stream_id}")
+        if !files.is_empty() || floor.is_some() {
+            fail error(.BrokenManifestChain, "manifests or spool floor exist while HEAD is empty for ${stream_id}")
         }
         verify_seen_receipts_match_expected(repo_dir, stream_id, expected)?
         return
-    }
-    if files.len() < head.sequence {
-        fail error(
-            .BrokenManifestChain,
-            "missing manifest(s) in chain for ${stream_id}: expected ${head.sequence}, found ${files.len()}",
-        )
     }
     let prev_digest = ""
     let expected_seq: u64 = 1
     let last_ep: u64 = 0
     let last_seq: u64 = 0
     let last_digest = ""
+    if floor is .Some(fl) {
+        if fl.sequence > head.sequence {
+            fail error(
+                .BrokenManifestChain,
+                "spool manifest floor seq ${fl.sequence} exceeds HEAD seq ${head.sequence} for ${stream_id}",
+            )
+        }
+        prev_digest = fl.digest.clone()
+        expected_seq = fl.sequence + 1u64
+        last_ep = fl.writer_epoch
+        last_seq = fl.sequence
+        last_digest = fl.digest.clone()
+    }
+    let want_files = head.sequence - last_seq
+    if files.len() < want_files {
+        fail error(
+            .BrokenManifestChain,
+            "missing manifest(s) in chain for ${stream_id}: expected ${want_files}, found ${files.len()}",
+        )
+    }
     for f in files {
         let raw = std.sys.Fs.read(f.path) catch {
             std.sys.IoError { path, .. } => fail error(.Io, "read manifest failed: ${path}")
@@ -269,11 +326,12 @@ pub fn verify_stream_manifest_chain(
 pub struct VerifiedStreamSnapshot {
     pub head: StreamHead
     pub manifests: Vec<ManifestMeta>
+    pub manifest_floor: Option<StreamHead> = .None
 }
 
 // Takes one atomic, stream-locked, verified snapshot of `stream_id` strictly bounded
-// to `1..head.sequence` (keeping only lightweight digest-pinned `ManifestMeta` entries
-// in RAM instead of buffering full protobufs across every stream).
+// to `1..head.sequence` (or `floor + 1..head.sequence` on a pruned spool), keeping only
+// lightweight digest-pinned `ManifestMeta` entries in RAM.
 pub fn snapshot_verified_stream(
     repo_dir: str,
     stream_id: str,
@@ -282,29 +340,45 @@ pub fn snapshot_verified_stream(
     defer release_stream_lock(lock_fd)
     let head = read_stream_head(repo_dir, stream_id)?
     let files = list_stream_manifest_files(repo_dir, stream_id)?
+    let floor = read_spool_manifest_floor(repo_dir, stream_id)?
     let expected: Map<str, str> = Map.new()
     let bounded: Vec<ManifestMeta> = []
     if head.sequence == 0u64 {
-        if !files.is_empty() {
-            fail error(.BrokenManifestChain, "manifests exist while HEAD is empty for ${stream_id}")
+        if !files.is_empty() || floor.is_some() {
+            fail error(.BrokenManifestChain, "manifests or spool floor exist while HEAD is empty for ${stream_id}")
         }
         verify_seen_receipts_match_expected(repo_dir, stream_id, expected)?
         return VerifiedStreamSnapshot {
             head: head,
             manifests: bounded,
+            manifest_floor: .None,
         }
-    }
-    if files.len() < head.sequence {
-        fail error(
-            .BrokenManifestChain,
-            "missing manifest(s) in chain for ${stream_id}: expected ${head.sequence}, found ${files.len()}",
-        )
     }
     let prev_digest = ""
     let expected_seq: u64 = 1
     let last_ep: u64 = 0
     let last_seq: u64 = 0
     let last_digest = ""
+    if floor is .Some(fl) {
+        if fl.sequence > head.sequence {
+            fail error(
+                .BrokenManifestChain,
+                "spool manifest floor seq ${fl.sequence} exceeds HEAD seq ${head.sequence} for ${stream_id}",
+            )
+        }
+        prev_digest = fl.digest.clone()
+        expected_seq = fl.sequence + 1u64
+        last_ep = fl.writer_epoch
+        last_seq = fl.sequence
+        last_digest = fl.digest.clone()
+    }
+    let want_files = head.sequence - last_seq
+    if files.len() < want_files {
+        fail error(
+            .BrokenManifestChain,
+            "missing manifest(s) in chain for ${stream_id}: expected ${want_files}, found ${files.len()}",
+        )
+    }
     for f in files {
         let raw = std.sys.Fs.read(f.path) catch {
             std.sys.IoError { path, .. } => fail error(.Io, "read verified manifest failed: ${path}")
@@ -346,6 +420,7 @@ pub fn snapshot_verified_stream(
     VerifiedStreamSnapshot {
         head: head,
         manifests: bounded,
+        manifest_floor: floor,
     }
 }
 
@@ -967,14 +1042,14 @@ pub fn chunk_index_lookup(
     chunk_id: str,
 ) -> Option<ChunkLocation> needs { Native } fails { Error } {
     let pid_buf = Vec.filled<u8>(64, 0u8)
-    let mac_buf = Vec.filled<u8>(64, 0u8)
+    let mac_buf = Vec.filled<u8>(16, 0u8)
     let meta = Vec.filled<u64>(2, 0u64)
     let rc = Native.chunk_idx_get(
         idx.handle,
         std.bytes.of_str(chunk_id).view_of(),
         mut pid_buf.items.slice_mut(0, 64),
         mut meta.items.slice_mut(0, 2),
-        mut mac_buf.items.slice_mut(0, 64),
+        mut mac_buf.items.slice_mut(0, 16),
     )
     if rc == -2 {
         let _ = Native.chunk_idx_delete_chunk(idx.handle, std.bytes.of_str(chunk_id).view_of())
@@ -992,14 +1067,14 @@ pub fn chunk_index_lookup(
             return .None
         }
     }
-    let mac = std.text.from_utf8(mac_buf) catch {
+    let mac16 = std.text.from_utf8(mac_buf) catch {
         std.Malformed { .. } => {
             let _ = Native.chunk_idx_delete_chunk(idx.handle, std.bytes.of_str(chunk_id).view_of())
             return .None
         }
     }
     let expected_mac = chunk_index_row_mac(chunk_id, pid, meta[0], meta[1])
-    if mac != expected_mac {
+    if mac16 != expected_mac[0..16] {
         // Corrupted or tampered dedup index row: discard and let capture write fresh chunk!
         let _ = Native.chunk_idx_delete_chunk(idx.handle, std.bytes.of_str(chunk_id).view_of())
         return .None
@@ -1094,6 +1169,42 @@ pub fn chunk_index_delete_pack(idx: ChunkIndex, pack_id: str) needs { Native } f
     if Native.chunk_idx_delete_pack(idx.handle, std.bytes.of_str(pack_id).view_of()) != 0 {
         fail error(.Sqlite, "chunk index delete pack failed for ${pack_id}")
     }
+}
+
+pub fn chunk_index_touch_packs(idx: ChunkIndex, pack_ids: [str], seq: u64) needs { Native } fails { Error } {
+    if pack_ids.is_empty() {
+        return
+    }
+    if Native.chunk_idx_begin(idx.handle) != 0 {
+        fail error(.Sqlite, "chunk index begin failed")
+    }
+    for pid in pack_ids {
+        if is_valid_hex_id(pid) {
+            let _ = Native.chunk_idx_touch_pack(idx.handle, std.bytes.of_str(pid).view_of(), seq)
+        }
+    }
+    if Native.chunk_idx_commit(idx.handle) != 0 {
+        fail error(.Sqlite, "chunk index commit failed")
+    }
+}
+
+pub fn chunk_index_prune_packs_below(idx: ChunkIndex, min_seq: u64) -> u64 needs { Native } fails { Error } {
+    let rc = Native.chunk_idx_prune_packs_below(idx.handle, min_seq)
+    if rc < 0i64 {
+        fail error(.Sqlite, "chunk index prune packs below ${min_seq} failed")
+    }
+    rc.to_u64()
+}
+
+pub fn chunk_index_cap_rows(idx: ChunkIndex, max_rows: u64) -> u64 needs { Native } fails { Error } {
+    if max_rows == 0u64 {
+        return 0u64
+    }
+    let rc = Native.chunk_idx_cap_rows(idx.handle, max_rows)
+    if rc < 0i64 {
+        fail error(.Sqlite, "chunk index cap rows ${max_rows} failed")
+    }
+    rc.to_u64()
 }
 
 pub fn chunk_index_close(idx: ChunkIndex) needs { Native } {
@@ -2425,6 +2536,217 @@ pub fn list_stream_manifests(
         })
     }
     out
+}
+
+// Prunes confirmed historical local spool manifests (seq <= confirmed_head.sequence)
+// and their matching `seen/` receipts AFTER durably recording `.spool_manifest_floor`.
+// Caller MUST hold `acquire_stream_lock(repo_dir, stream_id)` and have confirmed that
+// `confirmed_head` was durably committed to a remote hub/archive repository.
+pub fn prune_local_spool_manifests_through_unlocked(
+    repo_dir: str,
+    stream_id: str,
+    confirmed_head: StreamHead,
+) -> u64 needs { Native, std.sys.Fs } fails { Error } {
+    if confirmed_head.sequence == 0u64 || !is_valid_hex_id(confirmed_head.digest) {
+        return 0u64
+    }
+    let cur_head = read_stream_head(repo_dir, stream_id)?
+    if confirmed_head.sequence > cur_head.sequence {
+        fail error(
+            .BrokenManifestChain,
+            "refusing to prune manifests past HEAD (${confirmed_head.sequence} > ${cur_head.sequence}) for ${stream_id}",
+        )
+    }
+    verify_stream_manifest_chain(repo_dir, stream_id, cur_head)?
+
+    let files = list_stream_manifest_files(repo_dir, stream_id)?
+    let to_remove: Vec<ManifestFileRef> = []
+    let seen_to_remove: Vec<str> = []
+    let verified_target = false
+    let existing_floor = read_spool_manifest_floor(repo_dir, stream_id)?
+    if existing_floor is .Some(fl) {
+        if fl.sequence == confirmed_head.sequence && fl.digest == confirmed_head.digest {
+            return 0u64
+        }
+        if fl.sequence > confirmed_head.sequence {
+            return 0u64
+        }
+    }
+    for f in files {
+        if f.sequence > confirmed_head.sequence {
+            continue
+        }
+        let raw = std.sys.Fs.read(f.path) catch {
+            std.sys.IoError { path, .. } => fail error(.Io, "read manifest before prune failed: ${path}")
+        }
+        let hdr = decode_commit_batch_header(raw.view_of()) catch {
+            proto.Error { .. } => fail error(.Protocol, "decode manifest before prune failed: ${f.path}")
+        }
+        let dig = blake3_hex(raw.view_of())
+        if f.sequence == confirmed_head.sequence {
+            if f.writer_epoch != confirmed_head.writer_epoch || dig != confirmed_head.digest {
+                fail error(.BrokenManifestChain, "confirmed_head disagrees with local manifest at seq ${f.sequence}")
+            }
+            verified_target = true
+        }
+        to_remove.push(f.clone())
+        seen_to_remove.push(hdr.batch_id)
+    }
+    if !verified_target || to_remove.is_empty() {
+        return 0u64
+    }
+
+    // Durably persist `.spool_manifest_floor` BEFORE unlinking any manifest or seen receipt.
+    let sdir = stream_dir(repo_dir, stream_id)
+    let floor_rec = "${confirmed_head.writer_epoch}:${confirmed_head.sequence}:${confirmed_head.digest}\n"
+    write_private_durable(spool_manifest_floor_path(repo_dir, stream_id), std.bytes.of_str(floor_rec).view_of())?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(sdir)) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "sync stream dir failed: ${path}")
+    }
+
+    let removed: u64 = 0
+    let ep_dirs: Set<str> = Set.new()
+    for f in to_remove {
+        std.sys.Fs.remove(f.path) catch {
+            std.sys.IoError { path, .. } => fail error(.Io, "remove pruned manifest failed: ${path}")
+        }
+        let _ = ep_dirs.insert(manifest_epoch_dir(repo_dir, stream_id, f.writer_epoch))
+        removed += 1
+    }
+    let seen_dir = "${sdir}/seen"
+    for bid in seen_to_remove {
+        let _ = (try std.sys.Fs.remove("${seen_dir}/${bid}")).is_ok()
+    }
+    for ed in ep_dirs.items_view() {
+        let rem = std.sys.Fs.list(ed) catch { std.sys.IoError { .. } => continue }
+        if rem.is_empty() {
+            let _ = (try std.sys.Fs.remove(ed)).is_ok()
+        }
+    }
+    removed
+}
+
+pub fn evicted_entries_file_path(repo_dir: str, stream_id: str) -> str {
+    "${stream_dir(repo_dir, stream_id)}/evicted_entries.pb"
+}
+
+pub fn load_evicted_entries(
+    repo_dir: str,
+    stream_id: str,
+) -> Map<str, EvictedEntryRecord> needs { std.sys.Fs } fails { Error } {
+    let out: Map<str, EvictedEntryRecord> = Map.new()
+    let p = evicted_entries_file_path(repo_dir, stream_id)
+    let exists = std.sys.Fs.exists(p) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "exists evicted_entries failed: ${path}")
+    }
+    if !exists {
+        return out
+    }
+    let raw = std.sys.Fs.read(p) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "read evicted_entries failed: ${path}")
+    }
+    let ledger = decode_evicted_entries_ledger(raw.view_of()) catch {
+        proto.Error { .. } => fail error(.CorruptHead, "corrupt evicted_entries.pb for ${stream_id}")
+    }
+    for rec in ledger.records {
+        if !rec.entry.rel_path.is_empty() {
+            out.insert(rec.entry.rel_path.clone(), rec.clone())
+        }
+    }
+    out
+}
+
+pub fn save_evicted_entries(
+    repo_dir: str,
+    stream_id: str,
+    records: Map<str, EvictedEntryRecord>,
+) needs { Native, std.sys.Fs } fails { Error } {
+    let sdir = stream_dir(repo_dir, stream_id)
+    make_private_dir(sdir)?
+    let p = evicted_entries_file_path(repo_dir, stream_id)
+    if records.is_empty() {
+        let ex = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+        if ex {
+            std.sys.Fs.remove(p) catch {
+                std.sys.IoError { path, .. } => fail error(.Io, "remove empty evicted_entries failed: ${path}")
+            }
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(sdir)) catch {
+                std.sys.IoError { path, .. } => fail error(.Io, "sync stream dir failed: ${path}")
+            }
+        }
+        return
+    }
+    let keys: Vec<str> = []
+    records.for_each { k, _v => keys.push(k.clone()) }
+    keys.sort()
+    let sorted_recs: Vec<EvictedEntryRecord> = []
+    for k in keys {
+        if records.lookup(k) is .Some(r) {
+            sorted_recs.push(r)
+        }
+    }
+    let bytes = encode_evicted_entries_ledger(EvictedEntriesLedger {
+        format_version: FORMAT_VERSION_CURRENT,
+        records: sorted_recs,
+    })
+    write_private_durable(p, bytes.view_of())?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(sdir)) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "sync stream dir failed: ${path}")
+    }
+}
+
+// Streams manifests 1..=target_seq in O(1) RAM and materializes ONLY the `FileEntry`
+// records whose `rel_path` is in `wanted_paths`. Used by read-only archive confirmation
+// (`GetEntries` RPC and local `evict`) so a 200k-file stream never loads all entries into RAM.
+pub fn materialize_filtered_entries_at_seq(
+    repo_dir: str,
+    stream_id: str,
+    target_seq: u64,
+    wanted_paths: Set<str>,
+) -> (StreamHead, Map<str, FileEntry>) needs { std.sys.Fs } fails { Error } {
+    let head = read_stream_head(repo_dir, stream_id)?
+    verify_stream_manifest_chain(repo_dir, stream_id, head)?
+    if read_spool_manifest_floor(repo_dir, stream_id)?.is_some() {
+        fail error(.BrokenManifestChain, "cannot materialize archive entries from pruned local spool for ${stream_id}")
+    }
+    let eff_seq = if target_seq == 0u64 { head.sequence } else { target_seq }
+    if eff_seq == 0u64 || eff_seq > head.sequence {
+        fail error(.NotFound, "requested sequence ${eff_seq} out of range (HEAD=${head.sequence}) for ${stream_id}")
+    }
+    let files = list_stream_manifest_files(repo_dir, stream_id)?
+    let out: Map<str, FileEntry> = Map.new()
+    let mat_ep: u64 = 0
+    let mat_dig = ""
+    for f in files {
+        if f.sequence > eff_seq {
+            break
+        }
+        let raw = std.sys.Fs.read(f.path) catch {
+            std.sys.IoError { path, .. } => fail error(.Io, "read manifest failed: ${path}")
+        }
+        let batch = decode_commit_batch(raw.view_of()) catch {
+            proto.Error { .. } => fail error(.Protocol, "decode manifest failed: ${f.path}")
+        }
+        if !batch.is_delta {
+            out.clear()
+        } else {
+            for dp in batch.deleted_paths {
+                if wanted_paths.contains(dp) {
+                    let _ = out.remove(dp)
+                }
+            }
+        }
+        for e in batch.entries {
+            if wanted_paths.contains(e.rel_path) {
+                out.insert(e.rel_path.clone(), e.clone())
+            }
+        }
+        if f.sequence == eff_seq {
+            mat_ep = f.writer_epoch
+            mat_dig = blake3_hex(raw.view_of())
+        }
+    }
+    (StreamHead { writer_epoch: mat_ep, sequence: eff_seq, digest: mat_dig }, out)
 }
 
 pub fn list_streams(repo_dir: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {

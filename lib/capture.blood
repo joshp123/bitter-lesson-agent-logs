@@ -1340,6 +1340,7 @@ priv fn capture_sqlite_incremental(
     mut staged_remote: Set<str>,
     mut streamed_this_run: Vec<str>,
     mut verified_packs: Set<str>,
+    mut live_sqlite_packs: Set<str>,
     mut spool_bytes: u64,
     mut streamed_bytes: u64,
     mut sealed_this_run: Vec<str>,
@@ -1445,6 +1446,7 @@ priv fn capture_sqlite_incremental(
                     telemetry.sqlite_pages_skipped += 1
                     telemetry.chunks_deduped += 1
                     telemetry.chunks_total += 1
+                    let _ = live_sqlite_packs.insert(loc.pack_id.clone())
                     SqlitePageRef {
                         page_no: pno,
                         pack_id: loc.pack_id,
@@ -2301,24 +2303,33 @@ priv fn run_capture_inner(
     }
 
     let head = issue_writer_epoch_unlocked(config.repo_dir, config.stream_id)?
+    let has_pruned_floor = read_spool_manifest_floor(config.repo_dir, config.stream_id)?.is_some()
     let planned_next_seq = head.sequence + 1u64
-    let planned_emit_delta = head.sequence > 0u64 && (planned_next_seq % 512u64 != 0u64)
+    let planned_emit_delta = head.sequence > 0u64 && (has_pruned_floor || (planned_next_seq % 512u64 != 0u64))
     let fast_delta = false
     let prior_stats: Map<str, PriorStat> = Map.new()
     let prior_map: Map<str, FileEntry> = Map.new()
     let prior_had_gaps = false
     if planned_emit_delta {
-        if load_latest_stats(config.repo_dir, config.stream_id, head) is .Some((ps, hg)) {
+        if load_latest_stats(config.repo_dir, config.stream_id, pre_head) is .Some((ps, hg)) {
             fast_delta = true
             prior_stats = ps
             prior_had_gaps = hg
         }
     }
     if !fast_delta {
-        let (pm, hg) = load_latest_state(config.repo_dir, config.stream_id)?
-        prior_map = pm
-        prior_had_gaps = hg
+        if has_pruned_floor {
+            // Pruned local spool without a matching `latest_stats.tsv`: emit a clean full
+            // checkpoint directly from live disk + carried-forward evicted entries.
+            planned_emit_delta = false
+        } else {
+            let (pm, hg) = load_latest_state(config.repo_dir, config.stream_id)?
+            prior_map = pm
+            prior_had_gaps = hg
+        }
     }
+    let evicted_map = load_evicted_entries(config.repo_dir, config.stream_id)?
+    let evicted_dirty = false
 
     let now_mono = std.sys.Clock.now()
     let now_wall = std.sys.Clock.wall().ns
@@ -2429,8 +2440,18 @@ priv fn run_capture_inner(
     // skip all settled unchanged files without decoding historical manifests or holding 180k+
     // FileEntry structs in RAM!
     let walked_paths: Set<str> = Set.new()
+    let walked_non_dir_count: u64 = 0
     for it in items {
         let _ = walked_paths.insert(it.rel_path.clone())
+        if !(it.kind is .Directory) {
+            walked_non_dir_count += 1
+        }
+        // If a previously evicted file reappeared on disk (e.g. restored from archive
+        // or recreated by the app), clear its evicted marker and capture it normally.
+        if evicted_map.contains(it.rel_path) {
+            let _ = evicted_map.remove(it.rel_path)
+            evicted_dirty = true
+        }
     }
     let capture_items: Vec<WalkItem> = if fast_delta {
         let changed_work: Vec<WalkItem> = []
@@ -2445,11 +2466,14 @@ priv fn run_capture_inner(
         telemetry.files_captured += unchanged_cnt
         let has_deleted = false
         prior_stats.for_each { k, _v =>
-            if !has_deleted && !walked_paths.contains(k) {
+            if !has_deleted && !walked_paths.contains(k) && !evicted_map.contains(k) {
                 has_deleted = true
             }
         }
         if !prior_had_gaps && changed_work.is_empty() && !has_deleted && gaps.is_empty() {
+            if evicted_dirty {
+                save_evicted_entries(config.repo_dir, config.stream_id, evicted_map)?
+            }
             record_stream_contact(config.repo_dir, config.stream_id, now_wall)
             return CommitResult {
                 already_committed: true,
@@ -2487,6 +2511,7 @@ priv fn run_capture_inner(
     let staged_remote_run = load_staged_remote_packs(config.repo_dir)?
     let streamed_this_run: Vec<str> = []
     let verified_packs: Set<str> = Set.new()
+    let live_sqlite_packs: Set<str> = Set.new()
     let gear = build_gear_table()
     let (mask_s, mask_l) = masks_for_avg(config.pack_policy.cdc_avg_bytes)
     let pb = pack_builder_new(now_mono)
@@ -2703,6 +2728,7 @@ priv fn run_capture_inner(
                             mut staged_remote_run,
                             mut streamed_this_run,
                             mut verified_packs,
+                            mut live_sqlite_packs,
                             mut spool_bytes,
                             mut streamed_bytes,
                             mut sealed_this_run,
@@ -2889,6 +2915,21 @@ priv fn run_capture_inner(
         fail err
     }
 
+    // Carry forward locally evicted entries on full-checkpoint captures so local cache
+    // eviction NEVER emits a log tombstone or drops paths from archive HEAD, search, or restores.
+    if !fast_delta && !evicted_map.is_empty() {
+        let present_now: Set<str> = Set.new()
+        for e in entries {
+            let _ = present_now.insert(e.rel_path.clone())
+        }
+        evicted_map.for_each { k, ev =>
+            if !present_now.contains(k) {
+                entries.push(ev.entry.clone())
+                let _ = present_now.insert(k.clone())
+            }
+        }
+    }
+
     // Restore canonical `rel_path` order after fresh-first capture ordering and
     // verify whole-file chunk/segment completeness BEFORE publishing any manifest.
     entries.sort_by { a, b =>
@@ -2906,7 +2947,10 @@ priv fn run_capture_inner(
             let is_same = if e.kind is .SqliteSnapshot {
                 match prior_map.lookup(e.rel_path) {
                     .Some(prev) => file_entry_unchanged(prev, e)
-                    .None => false
+                    .None => match prior_stats.lookup(e.rel_path) {
+                        .Some(ps) => prior_stat_matches_entry(ps, e)
+                        .None => false
+                    }
                 }
             } else {
                 match prior_stats.lookup(e.rel_path) {
@@ -2919,7 +2963,7 @@ priv fn run_capture_inner(
             }
         }
         prior_stats.for_each { k, _v =>
-            if !walked_paths.contains(k) {
+            if !walked_paths.contains(k) && !evicted_map.contains(k) {
                 deleted_paths.push(k.clone())
             }
         }
@@ -2936,7 +2980,7 @@ priv fn run_capture_inner(
             }
         }
         prior_map.for_each { k, _v =>
-            if !current_paths.contains(k) {
+            if !current_paths.contains(k) && !evicted_map.contains(k) {
                 deleted_paths.push(k.clone())
             }
         }
@@ -2953,13 +2997,16 @@ priv fn run_capture_inner(
         && gaps.is_empty()
     {
         cleanup_unreferenced_run_packs(config.repo_dir, chunk_index, sealed_this_run.view_of())?
+        if evicted_dirty {
+            save_evicted_entries(config.repo_dir, config.stream_id, evicted_map)?
+        }
         record_stream_contact(config.repo_dir, config.stream_id, now_wall)
         if !fast_delta {
             let rebuilt_stats: Map<str, PriorStat> = Map.new()
             for e in entries {
                 rebuilt_stats.insert(e.rel_path.clone(), prior_stat_from_entry(e))
             }
-            save_latest_stats(config.repo_dir, config.stream_id, head, false, rebuilt_stats)
+            save_latest_stats(config.repo_dir, config.stream_id, pre_head, false, rebuilt_stats)
         }
         return CommitResult {
             already_committed: true,
@@ -3072,6 +3119,9 @@ priv fn run_capture_inner(
         store_commit_manifest_unlocked(config.repo_dir, batch_bytes.view_of(), false)?
     }
     committed_ok = true
+    if evicted_dirty {
+        save_evicted_entries(config.repo_dir, config.stream_id, evicted_map)?
+    }
     record_stream_contact(config.repo_dir, config.stream_id, now_wall)
     let new_head = StreamHead {
         writer_epoch: head.writer_epoch,
@@ -3092,6 +3142,54 @@ priv fn run_capture_inner(
             rebuilt_stats.insert(e.rel_path.clone(), prior_stat_from_entry(e))
         }
         save_latest_stats(config.repo_dir, config.stream_id, new_head, !batch.gaps.is_empty(), rebuilt_stats)
+    }
+    if sink.active && config.prune_spool_manifests {
+        let _pm = (try prune_local_spool_manifests_through_unlocked(config.repo_dir, config.stream_id, new_head)).is_ok()
+    }
+    // Bound local `chunks.sqlite` size:
+    // 1. For pure SQLite DB snapshot streams (e.g. daily full DB backups), mark all packs
+    //    referenced by the latest complete snapshot and prune dead prior-generation packs.
+    // 2. For any stream with `max_chunk_index_rows > 0`, touch active packs and cap total rows.
+    let touched_packs: Set<str> = Set.new()
+    let sqlite_captured_cnt: u64 = 0
+    for e in entries {
+        for c in e.chunks {
+            let _ = touched_packs.insert(c.pack_id.clone())
+        }
+        for seg in e.sqlite_segments {
+            let _ = touched_packs.insert(seg.pack_id.clone())
+            let _ = live_sqlite_packs.insert(seg.pack_id.clone())
+        }
+        if e.kind is .SqliteSnapshot {
+            sqlite_captured_cnt += 1
+        }
+    }
+    for sp in streamed_this_run {
+        let _ = touched_packs.insert(sp.clone())
+        let _ = live_sqlite_packs.insert(sp.clone())
+    }
+    for sp in sealed_this_run {
+        let _ = touched_packs.insert(sp.clone())
+        let _ = live_sqlite_packs.insert(sp.clone())
+    }
+    if (sink.active || config.prune_spool_manifests)
+        && batch.gaps.is_empty()
+        && sqlite_captured_cnt > 0u64
+        && sqlite_captured_cnt == walked_non_dir_count
+    {
+        let keep_vec: Vec<str> = []
+        for pid in live_sqlite_packs.items_view() {
+            keep_vec.push(pid.clone())
+        }
+        let _tp = (try chunk_index_touch_packs(chunk_index, keep_vec.view_of(), new_head.sequence)).is_ok()
+        let _pr = (try chunk_index_prune_packs_below(chunk_index, new_head.sequence)).is_ok()
+    } else if config.max_chunk_index_rows > 0u64 {
+        let touch_vec: Vec<str> = []
+        for pid in touched_packs.items_view() {
+            touch_vec.push(pid.clone())
+        }
+        let _tp = (try chunk_index_touch_packs(chunk_index, touch_vec.view_of(), new_head.sequence)).is_ok()
+        let _cr = (try chunk_index_cap_rows(chunk_index, config.max_chunk_index_rows)).is_ok()
     }
     let _clr_bo = (try std.sys.Fs.remove(spool_cap_blocked_path(config.repo_dir, config.stream_id))).is_ok()
     cleanup_unreferenced_run_packs(config.repo_dir, chunk_index, sealed_this_run.view_of())?

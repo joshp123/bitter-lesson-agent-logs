@@ -10,6 +10,7 @@ pub const RPC_MAX_FRAME_BYTES: u64 = 268_435_456
 @derive(Copy, Eq, Show)
 pub struct ReplicateMode {
     pub prune_spool: bool = false
+    pub prune_spool_manifests: bool = false
     pub repair_all: bool = false
     pub min_targets: u64 = 1u64
 }
@@ -95,6 +96,8 @@ priv fn read_exact_from_child(
 priv fn handle_rpc_request(
     repo_dir: str,
     req: RpcRequest,
+    read_only: bool,
+    mut verified_packs: Set<str>,
 ) -> RpcResponse needs { Native, std.sys.Fs, std.sys.Clock } {
     match req.kind {
         .Hello => {
@@ -121,8 +124,18 @@ priv fn handle_rpc_request(
             }
         }
         .GetHead => {
-            let head = reconcile_interrupted_stream_head(repo_dir, req.stream_id) catch {
-                Error { message, .. } => return RpcResponse { ok: false, error: message }
+            let head = if read_only {
+                let h = read_stream_head(repo_dir, req.stream_id) catch {
+                    Error { message, .. } => return RpcResponse { ok: false, error: message }
+                }
+                verify_stream_manifest_chain(repo_dir, req.stream_id, h) catch {
+                    Error { message, .. } => return RpcResponse { ok: false, error: message }
+                }
+                h
+            } else {
+                reconcile_interrupted_stream_head(repo_dir, req.stream_id) catch {
+                    Error { message, .. } => return RpcResponse { ok: false, error: message }
+                }
             }
             if req.verify_required_crypto && head.sequence > 0u64 {
                 store_verify_required_packs_crypto(repo_dir, req.stream_id) catch {
@@ -133,7 +146,9 @@ priv fn handle_rpc_request(
                     Error { message, .. } => return RpcResponse { ok: false, error: message }
                 }
             }
-            record_stream_contact(repo_dir, req.stream_id, std.sys.Clock.wall().ns)
+            if !read_only {
+                record_stream_contact(repo_dir, req.stream_id, std.sys.Clock.wall().ns)
+            }
             RpcResponse {
                 ok: true,
                 writer_epoch: head.writer_epoch,
@@ -151,7 +166,9 @@ priv fn handle_rpc_request(
                 if !has {
                     missing.push(pid.clone())
                 } else {
-                    refresh_staged_pack_if_present(repo_dir, pid)
+                    if !read_only {
+                        refresh_staged_pack_if_present(repo_dir, pid)
+                    }
                     let ino = store_pack_inode_key(repo_dir, pid) catch {
                         Error { message, .. } => return RpcResponse { ok: false, error: message }
                     }
@@ -161,6 +178,9 @@ priv fn handle_rpc_request(
             RpcResponse { ok: true, missing_pack_ids: missing, pack_inodes: inodes }
         }
         .PutPack => {
+            if read_only {
+                return RpcResponse { ok: false, error: "read_only_server_refused_put_pack" }
+            }
             let _ = store_put_pack(repo_dir, req.pack_id, req.payload.view_of()) catch {
                 Error { message, .. } => return RpcResponse { ok: false, error: message }
             }
@@ -173,6 +193,9 @@ priv fn handle_rpc_request(
             RpcResponse { ok: true, pack_inodes: inodes }
         }
         .CommitManifest => {
+            if read_only {
+                return RpcResponse { ok: false, error: "read_only_server_refused_commit_manifest" }
+            }
             // Receivers always enforce that every referenced pack is durably present locally!
             let res = store_commit_manifest(repo_dir, req.payload.view_of(), true) catch {
                 Error { message, .. } => return RpcResponse { ok: false, error: message }
@@ -185,20 +208,69 @@ priv fn handle_rpc_request(
                 head_sequence: res.sequence,
             }
         }
+        .GetEntries => {
+            let wanted: Set<str> = Set.new()
+            for rp in req.rel_paths {
+                let _ = wanted.insert(rp.clone())
+            }
+            let (mat_head, mat_map) = materialize_filtered_entries_at_seq(
+                repo_dir,
+                req.stream_id,
+                req.sequence,
+                wanted,
+            ) catch {
+                Error { message, .. } => return RpcResponse { ok: false, error: message }
+            }
+            let out_entries: Vec<FileEntry> = []
+            for rp in req.rel_paths {
+                if mat_map.lookup(rp) is .Some(fe) {
+                    let all_ok = for ch in fe.chunks {
+                        if !verified_packs.contains(ch.pack_id) {
+                            let has = store_has_verified_pack(repo_dir, ch.pack_id) catch {
+                                Error { .. } => break false
+                            }
+                            if !has {
+                                break false
+                            }
+                            let _ = verified_packs.insert(ch.pack_id.clone())
+                        }
+                    } else {
+                        true
+                    }
+                    if all_ok {
+                        out_entries.push(fe)
+                    }
+                }
+            }
+            RpcResponse {
+                ok: true,
+                writer_epoch: mat_head.writer_epoch,
+                head_sequence: mat_head.sequence,
+                head_digest: mat_head.digest,
+                entries: out_entries,
+            }
+        }
         .Unspecified => RpcResponse { ok: false, error: "unspecified_rpc_kind" }
     }
 }
 
-pub fn run_serve_stdio(
+pub fn run_serve_stdio_with_mode(
     repo_dir: str,
+    read_only: bool,
 ) needs { Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Error } {
     verify_repo_exists(repo_dir)?
     let _ = store_repo_id(repo_dir)?
-    // Hold shared receive lease across the session so concurrent `capture` orphan GC
-    // can never delete packs staged between `PUT_PACK` and `COMMIT_MANIFEST`.
-    let recv_lease = acquire_receive_lease_shared(repo_dir)?
-    defer release_receive_lease(recv_lease)
+    // Hold shared receive lease across write-capable sessions so concurrent `capture`
+    // orphan GC can never delete packs staged between `PUT_PACK` and `COMMIT_MANIFEST`.
+    // In `--read-only` mode (e.g. strictly read-only NAS mount), take no write lock.
+    let recv_lease: i64 = if read_only { -1i64 } else { acquire_receive_lease_shared(repo_dir)? }
+    defer {
+        if recv_lease >= 0i64 {
+            release_receive_lease(recv_lease)
+        }
+    }
     let carry = std.bytes.Bytes.new()
+    let verified_packs: Set<str> = Set.new()
     loop () {
         let len_opt = read_exact_from_stdin(4u64, mut carry)?
         let .Some(len_buf) = len_opt else {
@@ -215,7 +287,7 @@ pub fn run_serve_stdio(
         let req = decode_rpc_request(body.view_of()) catch {
             proto.Error { .. } => fail error(.Protocol, "malformed RpcRequest protobuf")
         }
-        let resp = handle_rpc_request(repo_dir, req)
+        let resp = handle_rpc_request(repo_dir, req, read_only, mut verified_packs)
         let resp_bytes = encode_rpc_response(resp)
         let hdr = u32_le_bytes(resp_bytes.len().to_u32())
         std.sys.Stdio.write_out_no_sigpipe(hdr) catch {
@@ -226,6 +298,12 @@ pub fn run_serve_stdio(
         }
         continue()
     }
+}
+
+pub fn run_serve_stdio(
+    repo_dir: str,
+) needs { Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    run_serve_stdio_with_mode(repo_dir, false)?
 }
 
 priv fn child_rpc(
@@ -353,11 +431,32 @@ priv fn record_rpc_pack_inodes(
 priv fn check_dst_head_matches_source(
     stream_id: str,
     manifests: [ManifestMeta],
+    manifest_floor: Option<StreamHead>,
     dst_seq: u64,
     dst_digest: str,
 ) fails { Error } {
     if dst_seq == 0u64 {
+        if manifest_floor is .Some(fl) {
+            fail error(
+                .BrokenManifestChain,
+                "source spool pruned manifests through seq ${fl.sequence}, but destination is at seq 0 for ${stream_id}; replicate from full archive",
+            )
+        }
         return
+    }
+    if manifest_floor is .Some(fl) {
+        if dst_seq < fl.sequence {
+            fail error(
+                .BrokenManifestChain,
+                "destination HEAD seq ${dst_seq} is behind pruned source spool floor seq ${fl.sequence} for ${stream_id}; replicate from full archive",
+            )
+        }
+        if dst_seq == fl.sequence {
+            if fl.digest != dst_digest {
+                fail error(.BrokenManifestChain, "destination HEAD digest diverged from source floor at seq ${dst_seq} for ${stream_id}")
+            }
+            return
+        }
     }
     let matched = for m in manifests {
         if m.sequence == dst_seq {
@@ -453,7 +552,7 @@ priv fn replicate_one_local(
         }
         let manifests = snap.manifests
         let dst_head = reconcile_interrupted_stream_head(dst_repo, stream_id)?
-        check_dst_head_matches_source(stream_id, manifests.view_of(), dst_head.sequence, dst_head.digest)?
+        check_dst_head_matches_source(stream_id, manifests.view_of(), snap.manifest_floor, dst_head.sequence, dst_head.digest)?
 
         let pending: Vec<ManifestMeta> = []
         for m in manifests {
@@ -686,7 +785,7 @@ priv fn replicate_over_child(
         if !ghead.ok {
             fail error(.Remote, "remote GET_HEAD failed: ${ghead.error}")
         }
-        check_dst_head_matches_source(stream_id, manifests.view_of(), ghead.head_sequence, ghead.head_digest)?
+        check_dst_head_matches_source(stream_id, manifests.view_of(), snap.manifest_floor, ghead.head_sequence, ghead.head_digest)?
 
         let pending: Vec<ManifestMeta> = []
         for m in manifests {
@@ -973,6 +1072,108 @@ priv fn replicate_one_ssh(
     }
 }
 
+// Fetches pack-verified `FileEntry` records at `target_seq` from a read-only remote
+// archive repository over SSH (`serve-stdio --read-only`), batching path lookups so
+// even tens of thousands of candidate files stay strictly bounded in RAM and wire size.
+pub fn fetch_remote_entries_at_seq_ssh(
+    target: SshTarget,
+    stream_id: str,
+    target_seq: u64,
+    rel_paths: [str],
+) -> (StreamHead, Map<str, FileEntry>) needs { Native, std.sys.Clock, std.sys.Process } fails { Error } {
+    let out: Map<str, FileEntry> = Map.new()
+    if rel_paths.len == 0u64 {
+        return (StreamHead { writer_epoch: 0u64, sequence: target_seq, digest: "" }, out)
+    }
+    let cmd = std.sys.command("ssh")
+    if target.port > 0u32 {
+        cmd.args.push("-p")
+        cmd.args.push("${target.port}")
+    }
+    cmd.args.push("-o")
+    cmd.args.push("BatchMode=yes")
+    cmd.args.push("-o")
+    cmd.args.push("ConnectTimeout=10")
+    cmd.args.push("-o")
+    cmd.args.push("ServerAliveInterval=15")
+    cmd.args.push("-o")
+    cmd.args.push("ServerAliveCountMax=3")
+    cmd.args.push(target.destination.clone())
+    cmd.args.push("${posix_shell_quote(target.remote_bin)} serve-stdio --repo ${posix_shell_quote(target.remote_repo)} --read-only")
+
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "failed to spawn ssh for archive lookup: ${path}")
+    }
+    let telemetry = start_telemetry("evict-lookup")
+    let carry = std.bytes.Bytes.new()
+    let run_res: Result<StreamHead, Error> = try {
+        let hello = child_rpc(
+            mut child,
+            mut carry,
+            RpcRequest {
+                kind: .Hello,
+                min_proto_ver: RPC_PROTO_VERSION,
+                max_proto_ver: RPC_PROTO_VERSION,
+                max_window_log: 27u32,
+            },
+            mut telemetry,
+        )?
+        if !hello.ok {
+            fail error(.Remote, "remote archive HELLO failed: ${hello.error}")
+        }
+        let mat_head = StreamHead { writer_epoch: 0u64, sequence: target_seq, digest: "" }
+        let chunk_size: u64 = 25000u64
+        let idx: u64 = 0u64
+        while idx < rel_paths.len {
+            let end = if idx + chunk_size < rel_paths.len { idx + chunk_size } else { rel_paths.len }
+            let batch_paths: Vec<str> = []
+            for j in idx..end {
+                batch_paths.push(rel_paths[j].clone())
+            }
+            let resp = child_rpc(
+                mut child,
+                mut carry,
+                RpcRequest {
+                    kind: .GetEntries,
+                    stream_id: stream_id.clone(),
+                    sequence: target_seq,
+                    rel_paths: batch_paths,
+                },
+                mut telemetry,
+            )?
+            if !resp.ok {
+                fail error(.Remote, "remote GET_ENTRIES failed: ${resp.error}")
+            }
+            mat_head = StreamHead {
+                writer_epoch: resp.writer_epoch,
+                sequence: resp.head_sequence,
+                digest: resp.head_digest,
+            }
+            for fe in resp.entries {
+                out.insert(fe.rel_path.clone(), fe.clone())
+            }
+            idx = end
+        }
+        mat_head
+    }
+    match run_res {
+        .Err(err) => {
+            child.abort()
+            fail err
+        }
+        .Ok(mh) => {
+            child.close_stdin()
+            let exit = child.wait() catch {
+                std.sys.IoError { path, .. } => fail error(.Io, "ssh wait failed: ${path}")
+            }
+            if !(exit is .Code { code: 0u8 }) {
+                fail error(.Remote, "ssh archive lookup exited non-zero")
+            }
+            (mh, out)
+        }
+    }
+}
+
 // Replicates to one or more distinct targets. If `prune_spool` is true, local spool
 // packs are deleted ONLY after EVERY target in `targets` succeeds, proves a distinct
 // `REPO_ID` AND distinct `packs/` identity, verifies every referenced pack and digest,
@@ -1215,6 +1416,20 @@ pub fn replicate_to_targets_with_mode(
         }
         total.spool_packs_pruned = pruned
         telemetry.packs_pruned = pruned
+    }
+
+    if mode.prune_spool && mode.prune_spool_manifests && targets.len >= min_targets {
+        for sid in streams {
+            let .Some(snap) = src_snapshots.lookup(sid) else {
+                continue
+            }
+            if snap.head.sequence == 0u64 {
+                continue
+            }
+            let slock = acquire_stream_lock(src_repo, sid)?
+            defer release_stream_lock(slock)
+            let _pm = (try prune_local_spool_manifests_through_unlocked(src_repo, sid, snap.head)).is_ok()
+        }
     }
 
     (total, finish_telemetry(telemetry))
@@ -1572,7 +1787,8 @@ pub fn stream_sink_sync_pending_prefix(
             digest: blake3_hex(mraw.view_of()),
         })
     }
-    check_dst_head_matches_source(stream_id, metas.view_of(), dst_seq, dst_digest)?
+    let src_floor = read_spool_manifest_floor(src_repo, stream_id)?
+    check_dst_head_matches_source(stream_id, metas.view_of(), src_floor, dst_seq, dst_digest)?
 
     let pending: Vec<ManifestMeta> = []
     for m in metas {

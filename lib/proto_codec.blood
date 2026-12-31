@@ -146,6 +146,17 @@ pub struct ProjectionCursor {
     pub streams: Vec<ProjectionCursorEntry> = []
 }
 
+pub struct EvictedEntryRecord {
+    pub entry: FileEntry
+    pub confirmed_archive_seq: u64 = 0u64
+    pub evicted_at_unix_ns: i64 = 0i64
+}
+
+pub struct EvictedEntriesLedger {
+    pub format_version: u32 = FORMAT_VERSION_CURRENT
+    pub records: Vec<EvictedEntryRecord> = []
+}
+
 @derive(Copy, Eq, Show)
 pub enum RpcKind {
     Unspecified,
@@ -154,6 +165,7 @@ pub enum RpcKind {
     Inventory,
     PutPack,
     CommitManifest,
+    GetEntries,
 }
 
 pub fn rpc_kind_to_i32(k: RpcKind) -> i32 {
@@ -164,6 +176,7 @@ pub fn rpc_kind_to_i32(k: RpcKind) -> i32 {
         .Inventory => 3i32
         .PutPack => 4i32
         .CommitManifest => 5i32
+        .GetEntries => 6i32
     }
 }
 
@@ -174,6 +187,7 @@ pub fn rpc_kind_from_i32(v: i32) -> RpcKind {
         3i32 => .Inventory
         4i32 => .PutPack
         5i32 => .CommitManifest
+        6i32 => .GetEntries
         _ => .Unspecified
     }
 }
@@ -193,6 +207,7 @@ pub struct RpcRequest {
     pub batch_id: str = ""
     pub check_required_packs: bool = false
     pub verify_required_crypto: bool = false
+    pub rel_paths: Vec<str> = []
     pub unknown_fields: proto.UnknownFields = proto.UnknownFields.empty()
 }
 
@@ -210,6 +225,7 @@ pub struct RpcResponse {
     pub repo_id: str = ""
     pub packs_identity: str = ""
     pub pack_inodes: Vec<str> = []
+    pub entries: Vec<FileEntry> = []
     pub unknown_fields: proto.UnknownFields = proto.UnknownFields.empty()
 }
 
@@ -902,6 +918,8 @@ pub fn encode_archive_config(config: ArchiveConfig) -> Vec<u8> {
     if !prb.is_empty() {
         w.message(12u32, prb.view_of())
     }
+    w.bool(13u32, config.prune_spool_manifests)
+    w.uint64(14u32, config.max_chunk_index_rows)
 
     w.unknown_fields(config.unknown_fields)
     w.finish()
@@ -919,6 +937,8 @@ pub fn decode_archive_config(data: [u8]) -> ArchiveConfig fails { proto.Error } 
     let telemetry = TelemetryPolicy {}
     let sqlite_page_deltas = true
     let prune_spool = false
+    let prune_spool_manifests = false
+    let max_chunk_index_rows: u64 = 0
     let required_targets: Vec<ReplicationTarget> = []
     let projection = ProjectionPolicy {}
     let unk = proto.UnknownFields.empty()
@@ -990,6 +1010,8 @@ pub fn decode_archive_config(data: [u8]) -> ArchiveConfig fails { proto.Error } 
                     }
                 }
             }
+            13u32 => prune_spool_manifests = r.bool(data, f)?
+            14u32 => max_chunk_index_rows = r.uint64(data, f)?
             _ => r.keep_unknown(data, f, mut unk)?
         }
     }
@@ -1005,9 +1027,64 @@ pub fn decode_archive_config(data: [u8]) -> ArchiveConfig fails { proto.Error } 
         telemetry: telemetry,
         sqlite_page_deltas: sqlite_page_deltas,
         prune_spool_after_replicate: prune_spool,
+        prune_spool_manifests: prune_spool_manifests,
+        max_chunk_index_rows: max_chunk_index_rows,
         required_targets: required_targets,
         projection: projection,
         unknown_fields: unk,
+    }
+}
+
+pub fn encode_evicted_entries_ledger(ledger: EvictedEntriesLedger) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.uint32(1u32, ledger.format_version)
+    for rec in ledger.records {
+        let rw = proto.Writer.new()
+        let eb = encode_file_entry(rec.entry)
+        rw.message(1u32, eb.view_of())
+        rw.uint64(2u32, rec.confirmed_archive_seq)
+        rw.int64(3u32, rec.evicted_at_unix_ns)
+        let rb = rw.finish()
+        w.message(2u32, rb.view_of())
+    }
+    w.finish()
+}
+
+pub fn decode_evicted_entries_ledger(data: [u8]) -> EvictedEntriesLedger fails { proto.Error } {
+    let r = proto.Reader.new(data, proto_opts())?
+    let format_version: u32 = FORMAT_VERSION_CURRENT
+    let records: Vec<EvictedEntryRecord> = []
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => format_version = r.uint32(data, f)?
+            2u32 => {
+                let rd = r.bytes_view(data, f)?
+                let rr = proto.Reader.new(rd, proto_opts())?
+                let entry_opt: Option<FileEntry> = .None
+                let seq: u64 = 0u64
+                let ts: i64 = 0i64
+                while rr.next(rd)? is .Some(rf) {
+                    match rf.number() {
+                        1u32 => entry_opt = .Some(decode_file_entry(rr.bytes_view(rd, rf)?)?)
+                        2u32 => seq = rr.uint64(rd, rf)?
+                        3u32 => ts = rr.int64(rd, rf)?
+                        _ => {}
+                    }
+                }
+                if entry_opt is .Some(fe) {
+                    records.push(EvictedEntryRecord {
+                        entry: fe,
+                        confirmed_archive_seq: seq,
+                        evicted_at_unix_ns: ts,
+                    })
+                }
+            }
+            _ => {}
+        }
+    }
+    EvictedEntriesLedger {
+        format_version: format_version,
+        records: records,
     }
 }
 
@@ -1029,6 +1106,9 @@ pub fn encode_rpc_request(req: RpcRequest) -> Vec<u8> {
     w.string(12u32, req.batch_id)
     w.bool(13u32, req.check_required_packs)
     w.bool(14u32, req.verify_required_crypto)
+    for rp in req.rel_paths {
+        w.string(15u32, rp)
+    }
     w.unknown_fields(req.unknown_fields)
     w.finish()
 }
@@ -1049,6 +1129,7 @@ pub fn decode_rpc_request(data: [u8]) -> RpcRequest fails { proto.Error } {
     let batch_id = ""
     let check_required_packs = false
     let verify_required_crypto = false
+    let rel_paths: Vec<str> = []
     let unk = proto.UnknownFields.empty()
     while r.next(data)? is .Some(f) {
         match f.number() {
@@ -1066,6 +1147,7 @@ pub fn decode_rpc_request(data: [u8]) -> RpcRequest fails { proto.Error } {
             12u32 => batch_id = r.string(data, f)?
             13u32 => check_required_packs = r.bool(data, f)?
             14u32 => verify_required_crypto = r.bool(data, f)?
+            15u32 => rel_paths.push(r.string(data, f)?)
             _ => r.keep_unknown(data, f, mut unk)?
         }
     }
@@ -1084,6 +1166,7 @@ pub fn decode_rpc_request(data: [u8]) -> RpcRequest fails { proto.Error } {
         batch_id: batch_id,
         check_required_packs: check_required_packs,
         verify_required_crypto: verify_required_crypto,
+        rel_paths: rel_paths,
         unknown_fields: unk,
     }
 }
@@ -1107,6 +1190,10 @@ pub fn encode_rpc_response(resp: RpcResponse) -> Vec<u8> {
     for pino in resp.pack_inodes {
         w.string(13u32, pino)
     }
+    for fe in resp.entries {
+        let fb = encode_file_entry(fe)
+        w.message(14u32, fb.view_of())
+    }
     w.unknown_fields(resp.unknown_fields)
     w.finish()
 }
@@ -1126,6 +1213,7 @@ pub fn decode_rpc_response(data: [u8]) -> RpcResponse fails { proto.Error } {
     let repo_id = ""
     let packs_identity = ""
     let pack_inodes: Vec<str> = []
+    let entries: Vec<FileEntry> = []
     let unk = proto.UnknownFields.empty()
     while r.next(data)? is .Some(f) {
         match f.number() {
@@ -1142,6 +1230,7 @@ pub fn decode_rpc_response(data: [u8]) -> RpcResponse fails { proto.Error } {
             11u32 => repo_id = r.string(data, f)?
             12u32 => packs_identity = r.string(data, f)?
             13u32 => pack_inodes.push(r.string(data, f)?)
+            14u32 => entries.push(decode_file_entry(r.bytes_view(data, f)?)?)
             _ => r.keep_unknown(data, f, mut unk)?
         }
     }
@@ -1159,6 +1248,7 @@ pub fn decode_rpc_response(data: [u8]) -> RpcResponse fails { proto.Error } {
         repo_id: repo_id,
         packs_identity: packs_identity,
         pack_inodes: pack_inodes,
+        entries: entries,
         unknown_fields: unk,
     }
 }
