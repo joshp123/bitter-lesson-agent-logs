@@ -138,7 +138,7 @@ priv fn handle_rpc_request(
                 let h = read_stream_head(repo_dir, req.stream_id) catch {
                     Error { message, .. } => return RpcResponse { ok: false, error: message }
                 }
-                verify_stream_manifest_chain(repo_dir, req.stream_id, h) catch {
+                verify_stream_manifest_chain_read_only(repo_dir, req.stream_id, h) catch {
                     Error { message, .. } => return RpcResponse { ok: false, error: message }
                 }
                 h
@@ -156,7 +156,7 @@ priv fn handle_rpc_request(
                     Error { message, .. } => return RpcResponse { ok: false, error: message }
                 }
             }
-            if !read_only {
+            if !read_only && !req.skip_contact {
                 record_stream_contact(repo_dir, req.stream_id, std.sys.Clock.wall().ns)
             }
             RpcResponse {
@@ -165,6 +165,16 @@ priv fn handle_rpc_request(
                 head_sequence: head.sequence,
                 head_digest: head.digest,
             }
+        }
+        .TouchContact => {
+            if read_only {
+                return RpcResponse { ok: false, error: "serve-stdio is read-only" }
+            }
+            if !is_valid_stream_id(req.stream_id) {
+                return RpcResponse { ok: false, error: "invalid stream_id" }
+            }
+            record_stream_contact(repo_dir, req.stream_id, std.sys.Clock.wall().ns)
+            RpcResponse { ok: true }
         }
         .Inventory => {
             let missing: Vec<str> = []
@@ -1252,7 +1262,7 @@ pub fn fetch_remote_entries_at_seq_ssh(
             fail error(.InvalidConfig, "eviction blocked: remote archive shares storage identity with local spool")
         }
         let mat_head = StreamHead { writer_epoch: 0u64, sequence: target_seq, digest: "" }
-        let chunk_size: u64 = 25000u64
+        let chunk_size: u64 = 4000u64
         let idx: u64 = 0u64
         while idx < rel_paths.len {
             let end = if idx + chunk_size < rel_paths.len { idx + chunk_size } else { rel_paths.len }
@@ -1829,6 +1839,31 @@ pub fn stream_sink_commit_manifest(
     }
 }
 
+pub fn stream_sink_touch_contact(
+    mut sink: StreamSink,
+    stream_id: str,
+    mut telemetry: TelemetryRun,
+) needs { Native, std.sys.Fs, std.sys.Clock } fails { Error } {
+    if !sink.active {
+        return
+    }
+    if !sink.is_ssh {
+        record_stream_contact(sink.local_dst, stream_id, std.sys.Clock.wall().ns)
+        return
+    }
+    let resp = stream_sink_ssh_rpc(
+        mut sink,
+        RpcRequest {
+            kind: .TouchContact,
+            stream_id: stream_id.clone(),
+        },
+        mut telemetry,
+    )?
+    if !resp.ok {
+        fail error(.Remote, "streaming remote TOUCH_CONTACT failed: ${resp.error}")
+    }
+}
+
 // Reconciles remote HEAD with local HEAD before starting a streaming capture:
 // 1. Finishes any interrupted `.pending_stream_commit.pb` if the hub already committed it,
 //    or clears it safely if the hub never received the commit.
@@ -1845,7 +1880,6 @@ pub fn stream_sink_sync_pending_prefix(
     }
     let (dst_seq, dst_digest) = if !sink.is_ssh {
         let dh = reconcile_interrupted_stream_head(sink.local_dst, stream_id)?
-        record_stream_contact(sink.local_dst, stream_id, std.sys.Clock.wall().ns)
         (dh.sequence, dh.digest)
     } else {
         let gh = stream_sink_ssh_rpc(
@@ -1854,6 +1888,7 @@ pub fn stream_sink_sync_pending_prefix(
                 kind: .GetHead,
                 stream_id: stream_id.clone(),
                 check_required_packs: false,
+                skip_contact: true,
             },
             mut telemetry,
         )?

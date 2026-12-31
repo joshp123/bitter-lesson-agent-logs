@@ -11,10 +11,10 @@ namespace bitter_logs
 //    never just the ingest leader. Every candidate's packs MUST be verified intact on the archive.
 // 3. Per-file cryptographic identity check: streaming BLAKE3 + exact byte size match against
 //    the confirmed archive entry, plus pre-hash, post-hash, and pre-unlink `lstat` race guards.
-// 4. Local eviction is a cache drop, NEVER a log tombstone: every evicted `FileEntry` is
-//    durably written and fsynced into `<spool>/streams/<stream>/evicted_entries.pb` under
-//    `acquire_stream_lock` BEFORE unlinking the local file, so subsequent captures keep
-//    the file alive at archive HEAD, on the NAS, and in server search projections.
+// 4. Local eviction is a cache drop, NEVER a log tombstone: every evicted path is
+//    durably written and fsynced into `<spool>/streams/<stream>/evicted_paths.tsv` under
+//    `acquire_repo_pack_lock -> acquire_stream_lock` BEFORE unlinking the local file, so
+//    subsequent delta captures keep the file alive at archive HEAD, on the NAS, and in search.
 // 5. Scope 1 covers strictly whitelisted Antigravity subtrees under idle conversations:
 //    - `<brain>/<conv>/.tempmediaStorage/**` when conversation idle >= `media_idle_days`
 //    - `<brain>/<conv>/.system_generated/(logs|steps|tasks)/**` when file & conversation
@@ -527,7 +527,7 @@ priv fn collect_regular_files_under(
         match st.kind {
             .Dir => collect_regular_files_under(abs_p, rel_p, is_media, cutoff_ns, mut out)
             .File => {
-                if st.modified.ns <= cutoff_ns {
+                if !rel_p.contains("\t") && !rel_p.contains("\n") && !rel_p.contains("\r") && st.modified.ns <= cutoff_ns {
                     let ct = file_ctime_ns(abs_p)
                     out.push(EvictCandidate {
                         rel_path: rel_p,
@@ -924,12 +924,15 @@ pub fn run_evict(
         return (summary, finish_telemetry(telemetry))
     }
 
-    // Hold the stream writer lock so `capture` can NEVER race between recording
-    // `evicted_entries.pb` and unlinking the verified local files.
+    // Hold repo pack lock -> stream writer lock (matching global lock order) so
+    // `replicate --prune-spool` and `capture` can NEVER race on `.confirmed_pruned`
+    // or between recording `evicted_paths.tsv` and unlinking the verified local files.
+    let plock = acquire_repo_pack_lock(options.spool_repo)?
+    defer release_repo_pack_lock(plock)
     let slock = acquire_stream_lock(options.spool_repo, options.stream_id)?
     defer release_stream_lock(slock)
 
-    let evicted_map = load_evicted_entries(options.spool_repo, options.stream_id)?
+    let evicted_map = load_evicted_paths(options.spool_repo, options.stream_id)?
     let archive_packs: Vec<str> = []
     let seen_packs: Set<str> = Set.new()
     for vi in verified_items {
@@ -940,8 +943,7 @@ pub fn run_evict(
         }
         evicted_map.insert(
             vi.cand.rel_path.clone(),
-            EvictedEntryRecord {
-                entry: vi.entry.clone(),
+            EvictedPathRecord {
                 confirmed_archive_seq: health.confirmed_nas_seq,
                 evicted_at_unix_ns: now_wall_ns,
             },
@@ -950,8 +952,8 @@ pub fn run_evict(
     if !archive_packs.is_empty() {
         record_confirmed_pruned_packs(options.spool_repo, archive_packs.view_of())?
     }
-    // Durably persist `evicted_entries.pb` BEFORE unlinking any local file!
-    save_evicted_entries(options.spool_repo, options.stream_id, evicted_map)?
+    // Durably persist `evicted_paths.tsv` BEFORE unlinking any local file!
+    save_evicted_paths(options.spool_repo, options.stream_id, evicted_map)?
 
     let needs_resave = false
     for vi in verified_items {
@@ -987,7 +989,7 @@ pub fn run_evict(
         summary.evicted_bytes += vi.cand.size_bytes
     }
     if needs_resave {
-        save_evicted_entries(options.spool_repo, options.stream_id, evicted_map)?
+        save_evicted_paths(options.spool_repo, options.stream_id, evicted_map)?
     }
 
     (summary, finish_telemetry(telemetry))

@@ -4423,13 +4423,15 @@ test "eviction keeps archive HEAD, search projection, full checkpoints, and NAS 
         assert(std.sys.Fs.exists(proj_c1)?)
         assert(std.sys.Fs.read_text(proj_c1)?.contains("unique_evict_search_sentinel_42"))
 
-        // 5. Force a full checkpoint (delete `latest_stats.tsv` + add another file) -> evicted files
-        //    MUST still be carried forward verbatim at HEAD and restorable bit-for-bit off the NAS!
+        // 5. Delete `latest_stats.tsv` + add another file -> capture emits a delta (never a
+        //    monolithic full checkpoint) and evicted files stay intact at HEAD and restorable off NAS!
         std.sys.Fs.remove("${spool}/streams/mac/latest_stats.tsv")?
-        std.sys.Fs.write_durable("${brain}/c2/note.md", std.bytes.of_str("trigger full checkpoint\n").view_of(), .Stable)?
+        std.sys.Fs.write_durable("${brain}/c2/note.md", std.bytes.of_str("trigger non-fast-delta capture\n").view_of(), .Stable)?
         let (c3, _) = run_capture_streaming_with_report(cfg, .LocalDir { path: hub.clone() }, true)
         let c3_ok = c3?
         assert(c3_ok.sequence == 3u64)
+        let m_hub = list_stream_manifests(hub, "mac")?
+        assert(m_hub[2].batch.is_delta)
         let (_, _) = replicate_to_targets(hub, [.LocalDir { path: nas.clone() }], "mac", false)?
         let (_, _) = verify_repository(hub, "mac")?
         let (_, _) = verify_repository(nas, "mac")?
@@ -4441,12 +4443,12 @@ test "eviction keeps archive HEAD, search projection, full checkpoints, and NAS 
         let (restored_step, _) = read_file_bytes(nas, "mac", .None, "antigravity-t3-brain/c1/.system_generated/steps/7/output.txt")?
         assert(std.text.from_utf8(restored_step)? == step_bytes)
 
-        // 6. Re-materialize restored media back onto local disk -> next capture clears it from evicted_entries.pb!
+        // 6. Re-materialize restored media back onto local disk -> next capture clears it from evicted_paths.tsv!
         std.sys.Fs.make_dir_all("${brain}/c1/.tempmediaStorage")?
         std.sys.Fs.write_durable(media_p, std.bytes.of_str(media_bytes).view_of(), .Stable)?
         let (c4, _) = run_capture_streaming_with_report(cfg, .LocalDir { path: hub.clone() }, true)
         let _ = c4?
-        let rem_evicted = load_evicted_entries(spool, "mac")?
+        let rem_evicted = load_evicted_paths(spool, "mac")?
         assert(!rem_evicted.contains("antigravity-t3-brain/c1/.tempmediaStorage/media_demo.jpg"))
         assert(rem_evicted.contains("antigravity-t3-brain/c1/.system_generated/logs/transcript_full.jsonl"))
     }
@@ -4612,6 +4614,13 @@ test "cold-audit regressions: lock-free concurrent read, interrupted spool prune
         let (mh1, m1) = materialize_filtered_entries_at_seq(repo1, "mac", 1u64, wanted1)?
         assert(mh1.sequence == 1u64)
         assert(m1.lookup("r/a.txt").is_some())
+        // Lock-free project MUST also succeed cleanly while seq 2 is uncommitted ahead of HEAD!
+        let proj1 = "${base}/proj1"
+        let (_, _) = run_project_with_options(
+            repo1,
+            proj1,
+            ProjectOptions { stream_filters: ["mac"], human_label: "user", timezone: "UTC", compress_tool_output: true },
+        )?
 
         // 2. Interrupted --prune-spool-manifests crash recovery + pruned missing-root safety.
         let src_a = "${base}/src-a"
@@ -4784,6 +4793,43 @@ test "cold-audit regressions: lock-free concurrent read, interrupted spool prune
         let (mc3, t3) = run_capture_streaming(mdb_cfg, .LocalDir { path: mdb_hub.clone() }, false)?
         assert(mc3.sequence == 3u64)
         assert(t3.chunks_deduped >= 1100u64)
+
+        // 5. Non-fast-delta transient capture failure MUST NOT tombstone live files in archive HEAD!
+        let f_src = "${base}/fail-src"
+        let f_repo = "${base}/fail-repo"
+        std.sys.Fs.make_dir_all(f_src)?
+        let live_f = "${f_src}/keep.txt"
+        let ok_f = "${f_src}/other.txt"
+        std.sys.Fs.write_durable(live_f, std.bytes.of_str("do-not-tombstone\n").view_of(), .Stable)?
+        std.sys.Fs.write_durable(ok_f, std.bytes.of_str("other-v1\n").view_of(), .Stable)?
+        let f_cfg = ArchiveConfig {
+            stream_id: "mac",
+            repo_dir: f_repo.clone(),
+            roots: [RootSpec { name: "r", path: f_src.clone() }],
+        }
+        let (fc1, _) = run_capture(f_cfg)?
+        assert(fc1.sequence == 1u64)
+        // Force !fast_delta (remove latest_stats.tsv) and make live_f unreadable (0000) so capture records a gap.
+        let _ = try std.sys.Fs.remove("${stream_dir(f_repo, "mac")}/latest_stats.tsv")
+        restore_mode(live_f, 0o000u32)?
+        defer { let _ = try restore_mode(live_f, 0o600u32) }
+        std.sys.Fs.write_durable(ok_f, std.bytes.of_str("other-v2\n").view_of(), .Stable)?
+        let (fc2, ft2) = run_capture(f_cfg)?
+        assert(fc2.sequence == 2u64)
+        assert(ft2.gaps_recorded == 1u64)
+        let (still_there, _) = read_file_bytes_options(f_repo, "mac", .None, "r/keep.txt", true)?
+        assert(still_there == std.bytes.of_str("do-not-tombstone\n"))
+        // Restore readability and confirm next fast_delta capture resolves gaps cleanly without losing keep.txt.
+        restore_mode(live_f, 0o600u32)?
+        let (fc3, ft3) = run_capture(f_cfg)?
+        assert(fc3.sequence == 3u64)
+        assert(ft3.gaps_recorded == 0u64)
+        let (still_clean, _) = read_file_bytes(f_repo, "mac", .None, "r/keep.txt")?
+        assert(still_clean == std.bytes.of_str("do-not-tombstone\n"))
+
+        // 6. snapshot_verified_stream heals an interrupted --prune-spool-manifests sweep.
+        let snap_s = snapshot_verified_stream(spool2, "mac")?
+        assert(snap_s.head.sequence == 4u64)
     }
 }
 

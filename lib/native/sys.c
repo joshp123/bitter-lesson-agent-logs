@@ -1492,100 +1492,163 @@ uint64_t bl_chunk_idx_open(const uint8_t *path_s, size_t path_n) {
             sqlite3_finalize(ti);
         }
         if (has_table && !has_pack_ref && has_row_mac) {
-            (void)sqlite3_exec(
-                idx->db,
-                "PRAGMA journal_mode = OFF;"
-                "PRAGMA synchronous = OFF;"
-                "PRAGMA temp_store = MEMORY;"
-                "PRAGMA cache_size = -65536;",
-                NULL, NULL, NULL
-            );
+            /* Atomic sibling-file v2 -> v3 migration: never mutate the live v2
+             * database with journal_mode = OFF. If disk fills or the process is
+             * killed mid-migration, remove the temp file and leave the original
+             * v2 chunks.sqlite completely intact. */
+            char tmp_p[PATH_MAX];
+            int tn = snprintf(tmp_p, sizeof(tmp_p), "%s.v3.tmp.%ld", p, (long)getpid());
+            if (tn <= 0 || (size_t)tn >= sizeof(tmp_p)) {
+                sqlite3_close(idx->db);
+                free(idx);
+                return 0;
+            }
+            (void)unlink(tmp_p);
+            sqlite3 *dst_db = NULL;
             int mig_ok = 0;
-            if (sqlite3_exec(
-                    idx->db,
-                    "BEGIN IMMEDIATE;"
-                    "DROP TABLE IF EXISTS chunk_packs;"
-                    "DROP TABLE IF EXISTS chunks_v3;"
-                    "CREATE TABLE chunk_packs ("
-                    "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
-                    "  pack_id BLOB NOT NULL UNIQUE,"
-                    "  last_seq INTEGER NOT NULL DEFAULT 0"
-                    ");"
-                    "INSERT OR IGNORE INTO chunk_packs(pack_id, last_seq) "
-                    "  SELECT DISTINCT pack_id, 0 FROM chunks WHERE length(pack_id) = 32;"
-                    "CREATE TABLE chunks_v3 ("
-                    "  chunk_id BLOB PRIMARY KEY,"
-                    "  pack_ref INTEGER NOT NULL,"
-                    "  pack_offset INTEGER NOT NULL,"
-                    "  raw_length INTEGER NOT NULL,"
-                    "  row_mac INTEGER NOT NULL"
-                    ") WITHOUT ROWID;",
+            if (sqlite3_open_v2(tmp_p, &dst_db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL) == SQLITE_OK) {
+                (void)sqlite3_exec(
+                    dst_db,
+                    "PRAGMA auto_vacuum = INCREMENTAL;"
+                    "PRAGMA journal_mode = OFF;"
+                    "PRAGMA synchronous = OFF;"
+                    "PRAGMA temp_store = MEMORY;"
+                    "PRAGMA cache_size = -65536;",
                     NULL, NULL, NULL
-                ) == SQLITE_OK) {
-                sqlite3_stmt *sel = NULL;
-                sqlite3_stmt *ins = NULL;
-                if (sqlite3_prepare_v2(
-                        idx->db,
-                        "SELECT c.chunk_id, p.id, c.pack_offset, c.raw_length, c.row_mac "
-                        "FROM chunks c JOIN chunk_packs p ON p.pack_id = c.pack_id "
-                        "WHERE length(c.chunk_id) = 32 AND length(c.row_mac) = 32;",
-                        -1, &sel, NULL
-                    ) == SQLITE_OK &&
-                    sqlite3_prepare_v2(
-                        idx->db,
-                        "INSERT OR REPLACE INTO chunks_v3(chunk_id, pack_ref, pack_offset, raw_length, row_mac) "
-                        "VALUES (?1, ?2, ?3, ?4, ?5);",
-                        -1, &ins, NULL
+                );
+                if (sqlite3_exec(
+                        dst_db,
+                        "BEGIN IMMEDIATE;"
+                        "CREATE TABLE chunk_packs ("
+                        "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                        "  pack_id BLOB NOT NULL UNIQUE,"
+                        "  last_seq INTEGER NOT NULL DEFAULT 0"
+                        ");"
+                        "CREATE TABLE chunks ("
+                        "  chunk_id BLOB PRIMARY KEY,"
+                        "  pack_ref INTEGER NOT NULL,"
+                        "  pack_offset INTEGER NOT NULL,"
+                        "  raw_length INTEGER NOT NULL,"
+                        "  row_mac INTEGER NOT NULL"
+                        ") WITHOUT ROWID;",
+                        NULL, NULL, NULL
                     ) == SQLITE_OK) {
-                    int step_rc = SQLITE_OK;
-                    mig_ok = 1;
-                    while ((step_rc = sqlite3_step(sel)) == SQLITE_ROW) {
-                        const uint8_t *cid_b = (const uint8_t *)sqlite3_column_blob(sel, 0);
-                        int cid_len = sqlite3_column_bytes(sel, 0);
-                        sqlite3_int64 pref = sqlite3_column_int64(sel, 1);
-                        sqlite3_int64 poff = sqlite3_column_int64(sel, 2);
-                        sqlite3_int64 rlen = sqlite3_column_int64(sel, 3);
-                        const uint8_t *mac_b = (const uint8_t *)sqlite3_column_blob(sel, 4);
-                        int mac_len = sqlite3_column_bytes(sel, 4);
-                        if (!cid_b || cid_len != 32 || !mac_b || mac_len != 32) {
-                            continue;
+                    sqlite3_stmt *sel = NULL;
+                    sqlite3_stmt *ins_pack = NULL;
+                    sqlite3_stmt *sel_pack = NULL;
+                    sqlite3_stmt *ins_chunk = NULL;
+                    if (sqlite3_prepare_v2(
+                            idx->db,
+                            "SELECT chunk_id, pack_id, pack_offset, raw_length, row_mac "
+                            "FROM chunks "
+                            "WHERE length(chunk_id) = 32 AND length(pack_id) = 32 AND length(row_mac) = 32;",
+                            -1, &sel, NULL
+                        ) == SQLITE_OK &&
+                        sqlite3_prepare_v2(
+                            dst_db,
+                            "INSERT OR IGNORE INTO chunk_packs(pack_id, last_seq) VALUES (?1, 0);",
+                            -1, &ins_pack, NULL
+                        ) == SQLITE_OK &&
+                        sqlite3_prepare_v2(
+                            dst_db,
+                            "SELECT id FROM chunk_packs WHERE pack_id = ?1;",
+                            -1, &sel_pack, NULL
+                        ) == SQLITE_OK &&
+                        sqlite3_prepare_v2(
+                            dst_db,
+                            "INSERT OR REPLACE INTO chunks(chunk_id, pack_ref, pack_offset, raw_length, row_mac) "
+                            "VALUES (?1, ?2, ?3, ?4, ?5);",
+                            -1, &ins_chunk, NULL
+                        ) == SQLITE_OK) {
+                        int step_rc = SQLITE_OK;
+                        mig_ok = 1;
+                        while ((step_rc = sqlite3_step(sel)) == SQLITE_ROW) {
+                            const uint8_t *cid_b = (const uint8_t *)sqlite3_column_blob(sel, 0);
+                            int cid_len = sqlite3_column_bytes(sel, 0);
+                            const uint8_t *pid_b = (const uint8_t *)sqlite3_column_blob(sel, 1);
+                            int pid_len = sqlite3_column_bytes(sel, 1);
+                            sqlite3_int64 poff = sqlite3_column_int64(sel, 2);
+                            sqlite3_int64 rlen = sqlite3_column_int64(sel, 3);
+                            const uint8_t *mac_b = (const uint8_t *)sqlite3_column_blob(sel, 4);
+                            int mac_len = sqlite3_column_bytes(sel, 4);
+                            if (!cid_b || cid_len != 32 || !pid_b || pid_len != 32 || !mac_b || mac_len != 32) {
+                                continue;
+                            }
+                            sqlite3_reset(ins_pack);
+                            sqlite3_bind_blob(ins_pack, 1, pid_b, 32, SQLITE_STATIC);
+                            if (sqlite3_step(ins_pack) != SQLITE_DONE) {
+                                mig_ok = 0;
+                                break;
+                            }
+                            sqlite3_reset(sel_pack);
+                            sqlite3_bind_blob(sel_pack, 1, pid_b, 32, SQLITE_STATIC);
+                            if (sqlite3_step(sel_pack) != SQLITE_ROW) {
+                                mig_ok = 0;
+                                break;
+                            }
+                            sqlite3_int64 pref = sqlite3_column_int64(sel_pack, 0);
+                            uint64_t mac_u64 =
+                                ((uint64_t)mac_b[0] << 56) | ((uint64_t)mac_b[1] << 48) |
+                                ((uint64_t)mac_b[2] << 40) | ((uint64_t)mac_b[3] << 32) |
+                                ((uint64_t)mac_b[4] << 24) | ((uint64_t)mac_b[5] << 16) |
+                                ((uint64_t)mac_b[6] << 8)  | (uint64_t)mac_b[7];
+                            sqlite3_reset(ins_chunk);
+                            sqlite3_bind_blob(ins_chunk, 1, cid_b, 32, SQLITE_STATIC);
+                            sqlite3_bind_int64(ins_chunk, 2, pref);
+                            sqlite3_bind_int64(ins_chunk, 3, poff);
+                            sqlite3_bind_int64(ins_chunk, 4, rlen);
+                            sqlite3_bind_int64(ins_chunk, 5, (sqlite3_int64)mac_u64);
+                            if (sqlite3_step(ins_chunk) != SQLITE_DONE) {
+                                mig_ok = 0;
+                                break;
+                            }
                         }
-                        uint64_t mac_u64 =
-                            ((uint64_t)mac_b[0] << 56) | ((uint64_t)mac_b[1] << 48) |
-                            ((uint64_t)mac_b[2] << 40) | ((uint64_t)mac_b[3] << 32) |
-                            ((uint64_t)mac_b[4] << 24) | ((uint64_t)mac_b[5] << 16) |
-                            ((uint64_t)mac_b[6] << 8)  | (uint64_t)mac_b[7];
-                        sqlite3_reset(ins);
-                        sqlite3_bind_blob(ins, 1, cid_b, 32, SQLITE_STATIC);
-                        sqlite3_bind_int64(ins, 2, pref);
-                        sqlite3_bind_int64(ins, 3, poff);
-                        sqlite3_bind_int64(ins, 4, rlen);
-                        sqlite3_bind_int64(ins, 5, (sqlite3_int64)mac_u64);
-                        if (sqlite3_step(ins) != SQLITE_DONE) {
+                        if (step_rc != SQLITE_DONE) {
                             mig_ok = 0;
-                            break;
                         }
                     }
-                    if (step_rc != SQLITE_DONE) {
+                    if (sel) sqlite3_finalize(sel);
+                    if (ins_pack) sqlite3_finalize(ins_pack);
+                    if (sel_pack) sqlite3_finalize(sel_pack);
+                    if (ins_chunk) sqlite3_finalize(ins_chunk);
+                    if (mig_ok && sqlite3_exec(dst_db, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK) {
                         mig_ok = 0;
                     }
                 }
-                if (sel) sqlite3_finalize(sel);
-                if (ins) sqlite3_finalize(ins);
+                if (sqlite3_close(dst_db) != SQLITE_OK) {
+                    mig_ok = 0;
+                }
+                dst_db = NULL;
             }
-            if (mig_ok && sqlite3_exec(
-                    idx->db,
-                    "DROP TABLE chunks;"
-                    "ALTER TABLE chunks_v3 RENAME TO chunks;"
-                    "COMMIT;",
-                    NULL, NULL, NULL
-                ) == SQLITE_OK) {
-                /* Lossless v2 -> v3 migration committed; run VACUUM best-effort so
-                 * tight disk space on VACUUM never drops the migrated dedup table. */
-                (void)sqlite3_exec(idx->db, "PRAGMA auto_vacuum = INCREMENTAL; VACUUM;", NULL, NULL, NULL);
+            if (mig_ok) {
+                (void)chmod(tmp_p, 0600);
+                int tfd = open(tmp_p, O_RDONLY);
+                if (tfd >= 0) {
+                    if (fsync(tfd) != 0) mig_ok = 0;
+                    close(tfd);
+                } else {
+                    mig_ok = 0;
+                }
+            }
+            if (mig_ok) {
+                sqlite3_close(idx->db);
+                idx->db = NULL;
+                char wal_p[PATH_MAX], shm_p[PATH_MAX];
+                if (snprintf(wal_p, sizeof(wal_p), "%s-wal", p) < (int)sizeof(wal_p)) (void)unlink(wal_p);
+                if (snprintf(shm_p, sizeof(shm_p), "%s-shm", p) < (int)sizeof(shm_p)) (void)unlink(shm_p);
+                if (rename(tmp_p, p) != 0 ||
+                    sqlite3_open_v2(p, &idx->db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL) != SQLITE_OK) {
+                    (void)unlink(tmp_p);
+                    if (idx->db) sqlite3_close(idx->db);
+                    free(idx);
+                    return 0;
+                }
+                sqlite3_busy_timeout(idx->db, 5000);
             } else {
-                (void)sqlite3_exec(idx->db, "ROLLBACK;", NULL, NULL, NULL);
-                (void)sqlite3_exec(idx->db, "DROP TABLE IF EXISTS chunks; DROP TABLE IF EXISTS chunks_v3; DROP TABLE IF EXISTS chunk_packs; PRAGMA auto_vacuum = INCREMENTAL; VACUUM;", NULL, NULL, NULL);
+                (void)unlink(tmp_p);
+                sqlite3_close(idx->db);
+                free(idx);
+                return 0;
             }
         } else if (has_table && !has_pack_ref) {
             (void)sqlite3_exec(idx->db, "DROP TABLE IF EXISTS chunks; DROP TABLE IF EXISTS chunk_packs; PRAGMA auto_vacuum = INCREMENTAL; VACUUM;", NULL, NULL, NULL);

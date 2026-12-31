@@ -166,6 +166,7 @@ pub enum RpcKind {
     PutPack,
     CommitManifest,
     GetEntries,
+    TouchContact,
 }
 
 pub fn rpc_kind_to_i32(k: RpcKind) -> i32 {
@@ -177,6 +178,7 @@ pub fn rpc_kind_to_i32(k: RpcKind) -> i32 {
         .PutPack => 4i32
         .CommitManifest => 5i32
         .GetEntries => 6i32
+        .TouchContact => 7i32
     }
 }
 
@@ -188,6 +190,7 @@ pub fn rpc_kind_from_i32(v: i32) -> RpcKind {
         4i32 => .PutPack
         5i32 => .CommitManifest
         6i32 => .GetEntries
+        7i32 => .TouchContact
         _ => .Unspecified
     }
 }
@@ -208,6 +211,7 @@ pub struct RpcRequest {
     pub check_required_packs: bool = false
     pub verify_required_crypto: bool = false
     pub rel_paths: Vec<str> = []
+    pub skip_contact: bool = false
     pub unknown_fields: proto.UnknownFields = proto.UnknownFields.empty()
 }
 
@@ -1109,6 +1113,7 @@ pub fn encode_rpc_request(req: RpcRequest) -> Vec<u8> {
     for rp in req.rel_paths {
         w.string(15u32, rp)
     }
+    w.bool(16u32, req.skip_contact)
     w.unknown_fields(req.unknown_fields)
     w.finish()
 }
@@ -1130,6 +1135,7 @@ pub fn decode_rpc_request(data: [u8]) -> RpcRequest fails { proto.Error } {
     let check_required_packs = false
     let verify_required_crypto = false
     let rel_paths: Vec<str> = []
+    let skip_contact = false
     let unk = proto.UnknownFields.empty()
     while r.next(data)? is .Some(f) {
         match f.number() {
@@ -1148,6 +1154,7 @@ pub fn decode_rpc_request(data: [u8]) -> RpcRequest fails { proto.Error } {
             13u32 => check_required_packs = r.bool(data, f)?
             14u32 => verify_required_crypto = r.bool(data, f)?
             15u32 => rel_paths.push(r.string(data, f)?)
+            16u32 => skip_contact = r.bool(data, f)?
             _ => r.keep_unknown(data, f, mut unk)?
         }
     }
@@ -1167,6 +1174,7 @@ pub fn decode_rpc_request(data: [u8]) -> RpcRequest fails { proto.Error } {
         check_required_packs: check_required_packs,
         verify_required_crypto: verify_required_crypto,
         rel_paths: rel_paths,
+        skip_contact: skip_contact,
         unknown_fields: unk,
     }
 }

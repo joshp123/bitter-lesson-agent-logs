@@ -2398,7 +2398,10 @@ priv fn run_capture_inner(
     let head = issue_writer_epoch_unlocked(config.repo_dir, config.stream_id)?
     let has_pruned_floor = read_spool_manifest_floor(config.repo_dir, config.stream_id)?.is_some()
     let planned_next_seq = head.sequence + 1u64
-    let planned_emit_delta = head.sequence > 0u64 && (planned_next_seq % 512u64 != 0u64)
+    // Always emit append-only delta manifests after seq 1: monolithic full checkpoints
+    // over 500k+ files exceed the 256 MiB protobuf/RPC frame ceiling and force full
+    // downstream re-projection.
+    let planned_emit_delta = head.sequence > 0u64
     let fast_delta = false
     let missing_prior_on_pruned_spool = false
     let prior_stats: Map<str, PriorStat> = Map.new()
@@ -2414,18 +2417,16 @@ priv fn run_capture_inner(
     if !fast_delta {
         if has_pruned_floor {
             // Pruned local spool without a matching `latest_stats.tsv` (e.g. after crash
-            // recovery or periodic 512th checkpoint): remember that `prior_map` is empty
-            // so we NEVER emit a partial full checkpoint when gaps exist, and NEVER emit
-            // speculative deletes when falling back to delta mode!
+            // recovery): remember that `prior_map` is empty so we emit a delta upsert with
+            // zero speculative deletes instead of replacing archive HEAD.
             missing_prior_on_pruned_spool = true
-            planned_emit_delta = false
         } else {
             let (pm, hg) = load_latest_state(config.repo_dir, config.stream_id)?
             prior_map = pm
             prior_had_gaps = hg
         }
     }
-    let evicted_map = load_evicted_entries(config.repo_dir, config.stream_id)?
+    let evicted_map = load_evicted_paths(config.repo_dir, config.stream_id)?
     let evicted_dirty = false
 
     let now_mono = std.sys.Clock.now()
@@ -2434,6 +2435,7 @@ priv fn run_capture_inner(
     let gaps: Vec<UnresolvedGap> = []
     let missing_roots: Set<str> = Set.new()
     let deferred_paths: Set<str> = Set.new()
+    let failed_paths: Set<str> = Set.new()
 
     for root in config.roots {
         let exists = std.sys.Fs.exists(root.path) catch {
@@ -2573,9 +2575,11 @@ priv fn run_capture_inner(
         }
         if !prior_had_gaps && changed_work.is_empty() && !has_deleted && gaps.is_empty() {
             if evicted_dirty {
-                save_evicted_entries(config.repo_dir, config.stream_id, evicted_map)?
+                save_evicted_paths(config.repo_dir, config.stream_id, evicted_map)?
             }
-            record_stream_contact(config.repo_dir, config.stream_id, now_wall)
+            let done_wall = std.sys.Clock.wall().ns
+            record_stream_contact(config.repo_dir, config.stream_id, done_wall)
+            stream_sink_touch_contact(mut sink, config.stream_id, mut telemetry)?
             return CommitResult {
                 already_committed: true,
                 committed_digest: head.digest,
@@ -2681,6 +2685,7 @@ priv fn run_capture_inner(
             .Symlink => {
                 let target = std.sys.Fs.read_link(item.abs_path) catch {
                     std.sys.IoError { .. } => {
+                        let _ = failed_paths.insert(item.rel_path.clone())
                         gaps.push(UnresolvedGap {
                             rel_path: item.rel_path.clone(),
                             reason: "read_link_failed",
@@ -2908,6 +2913,7 @@ priv fn run_capture_inner(
                     .Ok(outcome) => {
                         match outcome {
                             .UnstableOrError => {
+                                let _ = failed_paths.insert(item.rel_path.clone())
                                 gaps.push(UnresolvedGap {
                                     rel_path: item.rel_path.clone(),
                                     reason: if is_sqlite { "sqlite_snapshot_failed" } else { "unstable_concurrent_mutation_or_io_error" },
@@ -3022,21 +3028,6 @@ priv fn run_capture_inner(
         fail err
     }
 
-    // Carry forward locally evicted entries on full-checkpoint captures so local cache
-    // eviction NEVER emits a log tombstone or drops paths from archive HEAD, search, or restores.
-    if !fast_delta && !evicted_map.is_empty() {
-        let present_now: Set<str> = Set.new()
-        for e in entries {
-            let _ = present_now.insert(e.rel_path.clone())
-        }
-        evicted_map.for_each { k, ev =>
-            if !present_now.contains(k) {
-                entries.push(ev.entry.clone())
-                let _ = present_now.insert(k.clone())
-            }
-        }
-    }
-
     // Restore canonical `rel_path` order after fresh-first capture ordering and
     // verify whole-file chunk/segment completeness BEFORE publishing any manifest.
     entries.sort_by { a, b =>
@@ -3081,6 +3072,7 @@ priv fn run_capture_inner(
             if !walked_paths.contains(k)
                 && !evicted_map.contains(k)
                 && !deferred_paths.contains(k)
+                && !failed_paths.contains(k)
                 && !under_missing
             {
                 deleted_paths.push(k.clone())
@@ -3110,6 +3102,7 @@ priv fn run_capture_inner(
             if !current_paths.contains(k)
                 && !evicted_map.contains(k)
                 && !deferred_paths.contains(k)
+                && !failed_paths.contains(k)
                 && !under_missing
             {
                 deleted_paths.push(k.clone())
@@ -3129,9 +3122,11 @@ priv fn run_capture_inner(
     {
         cleanup_unreferenced_run_packs(config.repo_dir, chunk_index, sealed_this_run.view_of())?
         if evicted_dirty {
-            save_evicted_entries(config.repo_dir, config.stream_id, evicted_map)?
+            save_evicted_paths(config.repo_dir, config.stream_id, evicted_map)?
         }
-        record_stream_contact(config.repo_dir, config.stream_id, now_wall)
+        let done_wall = std.sys.Clock.wall().ns
+        record_stream_contact(config.repo_dir, config.stream_id, done_wall)
+        stream_sink_touch_contact(mut sink, config.stream_id, mut telemetry)?
         if !fast_delta {
             let rebuilt_stats: Map<str, PriorStat> = Map.new()
             for e in entries {
@@ -3147,12 +3142,9 @@ priv fn run_capture_inner(
     }
 
     let next_seq = planned_next_seq
-    // Fail-safe: NEVER emit a full checkpoint (`is_delta = false`) when any root is
-    // missing or files were deferred (`!gaps.is_empty()`), because a full checkpoint
-    // replaces archive HEAD and would wipe files under missing/deferred roots!
-    // When falling back to delta mode without `prior_map` on a pruned spool, upsert
-    // walked entries and emit zero speculative deletes.
-    let emit_delta = if !gaps.is_empty() && head.sequence > 0u64 {
+    // Fail-safe: always emit delta manifests for seq > 1. When falling back without
+    // `prior_map` on a pruned spool, upsert walked entries and emit zero speculative deletes.
+    let emit_delta = if head.sequence > 0u64 {
         true
     } else {
         planned_emit_delta
@@ -3168,8 +3160,9 @@ priv fn run_capture_inner(
         []
     }
 
+    let commit_wall = std.sys.Clock.wall().ns
     let bid_hash = std.hash.Blake3.new()
-    bid_hash.update(std.bytes.of_str("${config.stream_id}:${head.writer_epoch}:${next_seq}:${head.digest}:${now_wall}").view_of())
+    bid_hash.update(std.bytes.of_str("${config.stream_id}:${head.writer_epoch}:${next_seq}:${head.digest}:${commit_wall}").view_of())
     for e in batch_entries {
         bid_hash.update(std.bytes.of_str(e.rel_path).view_of())
         bid_hash.update(std.bytes.of_str(e.full_blake3).view_of())
@@ -3195,7 +3188,7 @@ priv fn run_capture_inner(
         prev_batch_digest: head.digest.clone(),
         expected_parent_digest: head.digest.clone(),
         batch_id: batch_id,
-        committed_at_unix_ns: now_wall,
+        committed_at_unix_ns: commit_wall,
         entries: batch_entries,
         gaps: gaps,
         is_delta: emit_delta,
@@ -3273,9 +3266,9 @@ priv fn run_capture_inner(
     }
     committed_ok = true
     if evicted_dirty {
-        save_evicted_entries(config.repo_dir, config.stream_id, evicted_map)?
+        save_evicted_paths(config.repo_dir, config.stream_id, evicted_map)?
     }
-    record_stream_contact(config.repo_dir, config.stream_id, now_wall)
+    record_stream_contact(config.repo_dir, config.stream_id, commit_wall)
     let new_head = StreamHead {
         writer_epoch: head.writer_epoch,
         sequence: commit.sequence,
@@ -3291,9 +3284,22 @@ priv fn run_capture_inner(
         save_latest_stats(config.repo_dir, config.stream_id, new_head, !batch.gaps.is_empty(), prior_stats)
     } else if missing_prior_on_pruned_spool && !batch.gaps.is_empty() {
         // Incomplete pruned-spool fallback emitted a delta with zero deletes; remove
-        // `latest_stats.tsv` so the next clean capture emits a full checkpoint and
-        // rebuilds exact `latest_stats.tsv`.
+        // `latest_stats.tsv` so the next clean capture rebuilds exact state.
         let _rm = (try std.sys.Fs.remove(latest_stats_path(config.repo_dir, config.stream_id))).is_ok()
+    } else if emit_delta && !missing_prior_on_pruned_spool {
+        // Preserve prior entries under missing roots, deferred paths, failed captures,
+        // and evicted paths in `latest_stats.tsv` by merging `prior_map` + delta.
+        let rebuilt_stats: Map<str, PriorStat> = Map.new()
+        prior_map.for_each { k, pe =>
+            rebuilt_stats.insert(k.clone(), prior_stat_from_entry(pe))
+        }
+        for dp in deleted_paths {
+            let _ = rebuilt_stats.remove(dp)
+        }
+        for ce in changed_entries {
+            rebuilt_stats.insert(ce.rel_path.clone(), prior_stat_from_entry(ce))
+        }
+        save_latest_stats(config.repo_dir, config.stream_id, new_head, !batch.gaps.is_empty(), rebuilt_stats)
     } else {
         let rebuilt_stats: Map<str, PriorStat> = Map.new()
         for e in entries {

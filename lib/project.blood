@@ -1870,7 +1870,7 @@ pub fn run_project_with_options(
 
     for stream_id in streams {
         let head = read_stream_head(repo_dir, stream_id)?
-        verify_stream_manifest_chain(repo_dir, stream_id, head)?
+        verify_stream_manifest_chain_read_only(repo_dir, stream_id, head)?
         let mfiles = list_stream_manifest_files(repo_dir, stream_id)?
         let last_seq: u64 = 0
         let new_last_digest = ""

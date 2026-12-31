@@ -388,6 +388,7 @@ pub fn snapshot_verified_stream(
 ) -> VerifiedStreamSnapshot needs { Native, std.sys.Fs } fails { Error } {
     let lock_fd = acquire_stream_lock(repo_dir, stream_id)?
     defer release_stream_lock(lock_fd)
+    finish_interrupted_spool_manifest_prune_unlocked(repo_dir, stream_id)?
     let head = read_stream_head(repo_dir, stream_id)?
     let files = list_stream_manifest_files(repo_dir, stream_id)?
     let floor = read_spool_manifest_floor(repo_dir, stream_id)?
@@ -2721,49 +2722,77 @@ pub fn prune_local_spool_manifests_through_unlocked(
     removed
 }
 
-pub fn evicted_entries_file_path(repo_dir: str, stream_id: str) -> str {
-    "${stream_dir(repo_dir, stream_id)}/evicted_entries.pb"
+@derive(Copy, Eq, Show)
+pub struct EvictedPathRecord {
+    pub confirmed_archive_seq: u64 = 0u64
+    pub evicted_at_unix_ns: i64 = 0i64
 }
 
-pub fn load_evicted_entries(
+pub fn evicted_paths_file_path(repo_dir: str, stream_id: str) -> str {
+    "${stream_dir(repo_dir, stream_id)}/evicted_paths.tsv"
+}
+
+// Line-oriented TSV ledger (`<confirmed_seq>\t<evicted_at_ns>\t<rel_path>\n`) of
+// locally evicted cache paths. Unbounded (no 256 MiB protobuf message cliff) and
+// ~10x smaller than storing full `FileEntry`/`ChunkRef` payloads because all captures
+// after seq 1 are append-only deltas and archive HEAD retains full chunk metadata.
+pub fn load_evicted_paths(
     repo_dir: str,
     stream_id: str,
-) -> Map<str, EvictedEntryRecord> needs { std.sys.Fs } fails { Error } {
-    let out: Map<str, EvictedEntryRecord> = Map.new()
-    let p = evicted_entries_file_path(repo_dir, stream_id)
+) -> Map<str, EvictedPathRecord> needs { std.sys.Fs } fails { Error } {
+    let out: Map<str, EvictedPathRecord> = Map.new()
+    let p = evicted_paths_file_path(repo_dir, stream_id)
     let exists = std.sys.Fs.exists(p) catch {
-        std.sys.IoError { path, .. } => fail error(.Io, "exists evicted_entries failed: ${path}")
+        std.sys.IoError { path, .. } => fail error(.Io, "exists evicted_paths failed: ${path}")
     }
     if !exists {
         return out
     }
-    let raw = std.sys.Fs.read(p) catch {
-        std.sys.IoError { path, .. } => fail error(.Io, "read evicted_entries failed: ${path}")
+    let raw = std.sys.Fs.read_text(p) catch {
+        std.sys.IoError { path, .. } => fail error(.Io, "read evicted_paths failed: ${path}")
+        std.Malformed { .. } => fail error(.CorruptHead, "corrupt non-utf8 evicted_paths.tsv for ${stream_id}")
     }
-    let ledger = decode_evicted_entries_ledger(raw.view_of()) catch {
-        proto.Error { .. } => fail error(.CorruptHead, "corrupt evicted_entries.pb for ${stream_id}")
-    }
-    for rec in ledger.records {
-        if !rec.entry.rel_path.is_empty() {
-            out.insert(rec.entry.rel_path.clone(), rec.clone())
+    for line in raw.split("\n") {
+        if line.is_empty() {
+            continue
+        }
+        let parts = line.split("\t")
+        if parts.len() != 3u64 {
+            fail error(.CorruptHead, "malformed row in evicted_paths.tsv for ${stream_id}")
+        }
+        let seq_opt: Option<u64> = try std.num.parse_u64(parts[0])
+        let ts_opt: Option<i64> = try std.num.parse_i64(parts[1])
+        match (seq_opt, ts_opt) {
+            (.Some(seq), .Some(ts)) => {
+                if !parts[2].is_empty() {
+                    out.insert(
+                        parts[2].clone(),
+                        EvictedPathRecord {
+                            confirmed_archive_seq: seq,
+                            evicted_at_unix_ns: ts,
+                        },
+                    )
+                }
+            }
+            _ => fail error(.CorruptHead, "invalid numeric field in evicted_paths.tsv for ${stream_id}")
         }
     }
     out
 }
 
-pub fn save_evicted_entries(
+pub fn save_evicted_paths(
     repo_dir: str,
     stream_id: str,
-    records: Map<str, EvictedEntryRecord>,
+    records: Map<str, EvictedPathRecord>,
 ) needs { Native, std.sys.Fs } fails { Error } {
     let sdir = stream_dir(repo_dir, stream_id)
     make_private_dir(sdir)?
-    let p = evicted_entries_file_path(repo_dir, stream_id)
+    let p = evicted_paths_file_path(repo_dir, stream_id)
     if records.is_empty() {
         let ex = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
         if ex {
             std.sys.Fs.remove(p) catch {
-                std.sys.IoError { path, .. } => fail error(.Io, "remove empty evicted_entries failed: ${path}")
+                std.sys.IoError { path, .. } => fail error(.Io, "remove empty evicted_paths failed: ${path}")
             }
             std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(sdir)) catch {
                 std.sys.IoError { path, .. } => fail error(.Io, "sync stream dir failed: ${path}")
@@ -2774,17 +2803,16 @@ pub fn save_evicted_entries(
     let keys: Vec<str> = []
     records.for_each { k, _v => keys.push(k.clone()) }
     keys.sort()
-    let sorted_recs: Vec<EvictedEntryRecord> = []
+    let buf = std.bytes.Bytes.new()
     for k in keys {
+        if k.contains("\t") || k.contains("\n") || k.contains("\r") {
+            fail error(.UnsafeRelativePath, "evicted path contains control character: ${k}")
+        }
         if records.lookup(k) is .Some(r) {
-            sorted_recs.push(r)
+            buf.push_str("${r.confirmed_archive_seq}\t${r.evicted_at_unix_ns}\t${k}\n")
         }
     }
-    let bytes = encode_evicted_entries_ledger(EvictedEntriesLedger {
-        format_version: FORMAT_VERSION_CURRENT,
-        records: sorted_recs,
-    })
-    write_private_durable(p, bytes.view_of())?
+    write_private_durable(p, buf.view_of())?
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(sdir)) catch {
         std.sys.IoError { path, .. } => fail error(.Io, "sync stream dir failed: ${path}")
     }
