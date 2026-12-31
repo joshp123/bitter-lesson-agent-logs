@@ -600,8 +600,10 @@ priv fn collect_antigravity_candidates(
                 continue
             }
             // Compute conservative conversation last-active timestamp across sibling `.db`,
-            // `.db-wal`, `.db-shm`, `annotations/<conv>.pbtxt`, and every file under
-            // `<brain>/<conv-id>`. Any I/O error skips the conversation (fail closed).
+            // `.db-wal`, `annotations/<conv>.pbtxt`, and every file under `<brain>/<conv-id>`.
+            // Deliberately exclude `.db-shm`: SQLite mutates the WAL shared-memory index on
+            // pure read-only opens (including backup snapshots), not just conversation writes.
+            // Any I/O error skips the conversation (fail closed).
             let .Some(tree_mt) = max_tree_mtime_ns(conv_abs) else {
                 continue
             }
@@ -617,12 +619,6 @@ priv fn collect_antigravity_candidates(
             }
             if wal_mt > last_active_ns {
                 last_active_ns = wal_mt
-            }
-            let .Some(shm_mt) = optional_file_mtime_ns_fail_closed("${cdir}/${ce.name}.db-shm") else {
-                continue
-            }
-            if shm_mt > last_active_ns {
-                last_active_ns = shm_mt
             }
             if ann_dir_opt is .Some(adir) {
                 let .Some(ann_mt) = optional_file_mtime_ns_fail_closed("${adir}/${ce.name}.pbtxt") else {
