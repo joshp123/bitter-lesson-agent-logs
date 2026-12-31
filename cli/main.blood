@@ -659,10 +659,10 @@ priv fn cmd_evict(args: [str]) -> u8 needs { bitter_logs.Native, std.sys.Fs, std
     let media_idle_days: u64 = 2u64
     let logs_idle_days: u64 = 14u64
     let min_streak_hours: u64 = 72u64
-    let max_status_age_sec: u64 = 3600u64
-    let max_stream_contact_age_sec: u64 = 7200u64
-    let max_drill_age_sec: u64 = 129_600u64
-    let max_nas_sync_age_sec: u64 = 43_200u64
+    let max_status_age_sec: u64 = 1800u64
+    let max_stream_contact_age_sec: u64 = 2700u64
+    let max_drill_age_sec: u64 = 100_800u64
+    let max_nas_sync_age_sec: u64 = 7200u64
     let apply = false
     let telemetry_jsonl = ""
 

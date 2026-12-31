@@ -24,10 +24,10 @@ namespace bitter_logs
 @derive(Copy, Eq, Show)
 pub struct EvictHealthGate {
     pub min_streak_hours: u64 = 72u64
-    pub max_status_age_sec: u64 = 3600u64
-    pub max_stream_contact_age_sec: u64 = 7200u64
-    pub max_drill_age_sec: u64 = 129_600u64
-    pub max_nas_sync_age_sec: u64 = 43_200u64
+    pub max_status_age_sec: u64 = 1800u64
+    pub max_stream_contact_age_sec: u64 = 2700u64
+    pub max_drill_age_sec: u64 = 100_800u64
+    pub max_nas_sync_age_sec: u64 = 7200u64
 }
 
 pub struct EvictOptions {
@@ -337,6 +337,36 @@ pub fn verify_health_status_text(
             if parse_kv_u64(line, "hub_at_sync=") is .Some(hat) {
                 if nseq < hat {
                     fail error(.InvalidConfig, "eviction blocked: NAS replica for ${sid} lagged behind hub_at_sync (${nseq} < ${hat})")
+                }
+            }
+            let stream_started_ts: Option<i64> = .None
+            if (try line.find("started_at=")) is .Ok(st_idx) {
+                let st_rest = line[st_idx + 11u64..line.len()]
+                if extract_timestamp_prefix(st_rest) is .Some(st_str) {
+                    if parse_rfc3339_unix_seconds(st_str) is .Some(st_sec) {
+                        if now_sec < st_sec - 300i64 {
+                            fail error(.InvalidConfig, "eviction blocked: NAS sync started_at for ${sid} is in the future")
+                        }
+                        let s_age = if now_sec > st_sec { (now_sec - st_sec).to_u64() } else { 0u64 }
+                        if s_age > gate.max_nas_sync_age_sec {
+                            fail error(.InvalidConfig, "eviction blocked: NAS sync for ${sid} is stale (${s_age}s > ${gate.max_nas_sync_age_sec}s)")
+                        }
+                        stream_started_ts = .Some(st_sec)
+                    }
+                }
+            }
+            if nseq < hseq {
+                if (try line.find("head_mtime=")) is .Ok(hm_idx) {
+                    let hm_rest = line[hm_idx + 11u64..line.len()]
+                    if extract_timestamp_prefix(hm_rest) is .Some(hm_str) {
+                        if parse_rfc3339_unix_seconds(hm_str) is .Some(hm_sec) {
+                            if stream_started_ts is .Some(ref_sec) {
+                                if ref_sec > hm_sec + 60i64 {
+                                    fail error(.InvalidConfig, "eviction blocked: NAS replica for ${sid} lagged behind hub HEAD (${nseq} < ${hseq})")
+                                }
+                            }
+                        }
+                    }
                 }
             }
             if sid == stream_id {
@@ -737,10 +767,12 @@ priv fn verify_archive_entries_local(
                 let has = match req_opt {
                     .Some(req_map) => {
                         if req_map.lookup(ch.pack_id) is .Some(exp_sz) {
-                            if store_stat_pack_size(archive_repo, ch.pack_id) is .Some(act_sz) {
+                            if store_stat_immutable_pack_size(archive_repo, ch.pack_id) is .Some(act_sz) {
                                 act_sz == exp_sz && act_sz > 0u64
                             } else {
-                                false
+                                store_has_verified_pack(archive_repo, ch.pack_id) catch {
+                                    Error { .. } => break false
+                                }
                             }
                         } else {
                             store_has_verified_pack(archive_repo, ch.pack_id) catch {

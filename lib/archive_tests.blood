@@ -4756,6 +4756,55 @@ test "cold-audit regressions: lock-free concurrent read, interrupted spool prune
         let missing_stream_status = "${ok_status}mac-mini: MISSING (never connected)\n"
         assert((try verify_health_status_text(missing_stream_status, "mac", now_ns, EvictHealthGate { min_streak_hours: 0u64 })).is_err())
 
+        // 3f. Tight outage gates: 4-hour NAS replication outage and 90-minute Mac shipping stall MUST fail closed!
+        let fresh_s2 = format_epoch_ns_local(now_ns)
+        let nas_4h_old = format_epoch_ns_local(now_ns - 14_400_000_000_000i64)
+        let contact_90m_old = format_epoch_ns_local(now_ns - 5_400_000_000_000i64)
+        let nas_outage_4h = "bitter-lesson-agent-logs: last run finished ${fresh_s2}, took 3s.\nmac: last_contact ${fresh_s2}, last_change ${fresh_s2} (head seq=1, projected_seq=1, gaps=0)\nFiles projected in the last run: 1 (withheld: 0, secrets masked: 0).\nFailed files: none.\nnas-replica: last_sync ${nas_4h_old}\nnas-replica/mac: hub_seq=1 nas_seq=1 lag=0 started_at=${nas_4h_old} hub_at_sync=1 head_mtime=${nas_4h_old}\nnas-restore-drill: OK ${fresh_s2} (dbs=2, files=6, took=10s)\ngreen-streak: 80.0h since 2026-01-01T00:00:00Z (target 72.0h, ready=yes)\n"
+        assert((try verify_health_status_text(nas_outage_4h, "mac", now_ns, EvictHealthGate {})).is_err())
+        let stream_outage_90m = "bitter-lesson-agent-logs: last run finished ${fresh_s2}, took 3s.\nmac: last_contact ${contact_90m_old}, last_change ${contact_90m_old} (head seq=1, projected_seq=1, gaps=0)\nFiles projected in the last run: 1 (withheld: 0, secrets masked: 0).\nFailed files: none.\nnas-replica: last_sync ${fresh_s2}\nnas-replica/mac: hub_seq=1 nas_seq=1 lag=0 started_at=${fresh_s2} hub_at_sync=1 head_mtime=${contact_90m_old}\nnas-restore-drill: OK ${fresh_s2} (dbs=2, files=6, took=10s)\ngreen-streak: 80.0h since 2026-01-01T00:00:00Z (target 72.0h, ready=yes)\n"
+        assert((try verify_health_status_text(stream_outage_90m, "mac", now_ns, EvictHealthGate {})).is_err())
+        // Per-stream NAS lag (started_at after head_mtime with nas_seq < hub_seq) MUST fail closed!
+        let old_hm = format_epoch_ns_local(now_ns - 600_000_000_000i64)
+        let nas_lag_head = "bitter-lesson-agent-logs: last run finished ${fresh_s2}, took 3s.\nmac: last_contact ${fresh_s2}, last_change ${fresh_s2} (head seq=2, projected_seq=2, gaps=0)\nFiles projected in the last run: 1 (withheld: 0, secrets masked: 0).\nFailed files: none.\nnas-replica: last_sync ${fresh_s2}\nnas-replica/mac: hub_seq=2 nas_seq=1 lag=1 started_at=${fresh_s2} hub_at_sync=1 head_mtime=${old_hm}\nnas-restore-drill: OK ${fresh_s2} (dbs=2, files=6, took=10s)\ngreen-streak: 80.0h since 2026-01-01T00:00:00Z (target 72.0h, ready=yes)\n"
+        assert((try verify_health_status_text(nas_lag_head, "mac", now_ns, EvictHealthGate {})).is_err())
+
+        // 3g. Writable (0600) pack on archive falls back to cryptographic check and catches same-size corruption!
+        let _ = try std.sys.Fs.remove("${ev_ann}/c-old.pbtxt")
+        let nas_packs = store_list_pack_ids(ev_nas)?
+        assert(!nas_packs.is_empty())
+        let victim_pid = nas_packs[0]
+        let victim_path = pack_file_path(ev_nas, victim_pid)
+        let orig_pack_bytes = std.sys.Fs.read(victim_path)?
+        let bad_pack_bytes = orig_pack_bytes.clone()
+        bad_pack_bytes[0] = bad_pack_bytes[0] ^ 0xFFu8
+        restore_mode(victim_path, 0o600u32)?
+        std.sys.Fs.write_durable(victim_path, bad_pack_bytes.view_of(), .Stable)?
+        let (dry_corrupt, _) = run_evict(EvictOptions {
+            spool_repo: ev_spool.clone(),
+            stream_id: "mac",
+            roots: ev_roots.clone(),
+            archive_source: .LocalDir { path: ev_nas.clone() },
+            status_file: ev_status.clone(),
+            health_gate: EvictHealthGate { min_streak_hours: 0u64 },
+            apply: false,
+        })?
+        assert(dry_corrupt.eligible_files == 0u64)
+        assert(dry_corrupt.skipped_not_in_nas == 1u64)
+        // Restore intact pack + 0400 immutable mode -> eligible again!
+        std.sys.Fs.write_durable(victim_path, orig_pack_bytes.view_of(), .Stable)?
+        restore_mode(victim_path, 0o400u32)?
+        let (dry_fixed, _) = run_evict(EvictOptions {
+            spool_repo: ev_spool.clone(),
+            stream_id: "mac",
+            roots: ev_roots.clone(),
+            archive_source: .LocalDir { path: ev_nas.clone() },
+            status_file: ev_status.clone(),
+            health_gate: EvictHealthGate { min_streak_hours: 0u64 },
+            apply: false,
+        })?
+        assert(dry_fixed.eligible_files == 1u64)
+
         // 4. Multi-DB SQLite stream preserves settled large DB page packs in chunks.sqlite when a sibling DB changes!
         let mdb_dir = "${base}/mdb"
         let mdb_spool = "${base}/mdb-spool"

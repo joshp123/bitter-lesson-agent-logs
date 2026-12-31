@@ -2684,7 +2684,15 @@ priv fn run_capture_inner(
             }
             .Symlink => {
                 let target = std.sys.Fs.read_link(item.abs_path) catch {
-                    std.sys.IoError { .. } => {
+                    std.sys.IoError { kind, .. } => {
+                        // A transient symlink that vanishes (ENOENT) between directory
+                        // walk and read_link (e.g. ephemeral scratch directory deleted
+                        // mid-scan) is not missing archive data, matching vanished
+                        // regular files. Real permission/IO errors still record a gap.
+                        if kind is .NotFound {
+                            let _ = walked_paths.remove(item.rel_path)
+                            continue
+                        }
                         let _ = failed_paths.insert(item.rel_path.clone())
                         gaps.push(UnresolvedGap {
                             rel_path: item.rel_path.clone(),
@@ -2925,6 +2933,7 @@ priv fn run_capture_inner(
                                 // File disappeared (ENOENT) between walk and read (for example
                                 // moved to archived_sessions or delivered out of an ephemeral queue).
                                 // Do not record a permanent missing-data gap for a non-existent path.
+                                let _ = walked_paths.remove(item.rel_path)
                             }
                             .Captured => {
                                 if entries.len() > saved_entries_len {

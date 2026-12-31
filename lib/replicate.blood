@@ -275,10 +275,12 @@ priv fn handle_rpc_request(
                             let has = match ro_cache.required_packs {
                                 .Some(req_map) => {
                                     if req_map.lookup(ch.pack_id) is .Some(exp_sz) {
-                                        if store_stat_pack_size(repo_dir, ch.pack_id) is .Some(act_sz) {
+                                        if store_stat_immutable_pack_size(repo_dir, ch.pack_id) is .Some(act_sz) {
                                             act_sz == exp_sz && act_sz > 0u64
                                         } else {
-                                            false
+                                            store_has_verified_pack(repo_dir, ch.pack_id) catch {
+                                                Error { .. } => break false
+                                            }
                                         }
                                     } else {
                                         store_has_verified_pack(repo_dir, ch.pack_id) catch {

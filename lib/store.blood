@@ -1406,6 +1406,26 @@ pub fn store_stat_pack_size(repo_dir: str, pack_id: str) -> Option<u64> needs { 
     .Some(st.len)
 }
 
+// Returns `Some(size)` only when the pack is a regular file with no write bits
+// set (`mode & 0o222 == 0`, matching `0400` Nix-store immutability). Writable
+// packs return `.None` so eviction falls back to full cryptographic verification.
+pub fn store_stat_immutable_pack_size(repo_dir: str, pack_id: str) -> Option<u64> needs { std.sys.Fs } {
+    if !is_valid_hex_id(pack_id) {
+        return .None
+    }
+    let p = pack_file_path(repo_dir, pack_id)
+    let st = std.sys.Fs.lstat(p) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if !(st.kind is .File) {
+        return .None
+    }
+    if (st.mode.to_u32() & 0o222u32) != 0u32 {
+        return .None
+    }
+    .Some(st.len)
+}
+
 // Reads the `HEAD`-bound `required_packs.txt` cache in O(1) without touching any packs.
 // Returns `.None` when the file is missing, stale, truncated, or empty.
 pub fn load_cached_required_packs(
