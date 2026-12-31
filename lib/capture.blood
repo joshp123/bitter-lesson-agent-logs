@@ -720,6 +720,7 @@ priv fn file_entry_unchanged(prev: FileEntry, cur: FileEntry) -> bool {
         && prev.sqlite_page_count == cur.sqlite_page_count
         && prev.source_fingerprint == cur.source_fingerprint
         && prev.chunks.len() == cur.chunks.len()
+        && prev.sqlite_pages.len() == cur.sqlite_pages.len()
         && prev.sqlite_segments.len() == cur.sqlite_segments.len()
 }
 
@@ -905,7 +906,11 @@ priv fn flush_pack_builder(
         entries[pair.0].chunks[pair.1].pack_id = pack_id.clone()
     }
     for pair in pending_seg_refs {
-        entries[pair.0].sqlite_segments[pair.1].pack_id = pack_id.clone()
+        if !entries[pair.0].sqlite_pages.is_empty() {
+            entries[pair.0].sqlite_pages[pair.1].pack_id = pack_id.clone()
+        } else {
+            entries[pair.0].sqlite_segments[pair.1].pack_id = pack_id.clone()
+        }
     }
     let seg_keys: Vec<u64> = []
     pending_open_seg_pages.for_each { k, _v => seg_keys.push(k) }
@@ -1606,28 +1611,104 @@ priv fn capture_sqlite_incremental(
         continue()
     }
 
-    // Flush any remaining page chunks so EVERY open segment's pages carry final pack_ids.
-    flush_pack_builder(
-        config.repo_dir,
-        config.pack_policy,
-        now_wall,
-        mut pb,
-        mut pending_file_refs,
-        mut pending_seg_refs,
-        mut open_segments,
-        mut sealed_refs,
-        mut entries,
-        chunk_index,
-        mut staged_remote,
-        mut streamed_this_run,
-        mut verified_packs,
-        mut spool_bytes,
-        mut streamed_bytes,
-        mut sealed_this_run,
-        mut sink,
-        mut telemetry,
-    )?
-    pb.started_ns = std.sys.Clock.now()
+    if final_page_count == 0u64 {
+        drop_failed_entry(entry_idx, mut entries, mut pending_file_refs, mut pending_seg_refs)?
+        return false
+    }
+
+    // Small SQLite databases (<= 1024 pages, e.g. <= 4 MiB at 4 KiB pages) store their
+    // page refs directly inline on `FileEntry.sqlite_pages` instead of flushing the shared
+    // 32 MiB PackBuilder early to seal a segment index. That lets every small DB and
+    // regular file from a capture pack together into ONE shared 32 MiB pack.
+    if final_page_count <= SQLITE_SEGMENT_PAGES && sealed_refs.is_empty() {
+        let .Some(pages_raw) = open_segments.remove(0u64) else {
+            drop_failed_entry(entry_idx, mut entries, mut pending_file_refs, mut pending_seg_refs)?
+            return false
+        }
+        let sorted_pages = pages_raw.clone()
+        sorted_pages.sort_by { a, b =>
+            if a.page_no < b.page_no { .Less }
+            else if a.page_no > b.page_no { .Greater }
+            else { .Equal }
+        }
+        if sorted_pages.len() != final_page_count {
+            drop_failed_entry(entry_idx, mut entries, mut pending_file_refs, mut pending_seg_refs)?
+            return false
+        }
+        let snap_hash = std.hash.Blake3.new()
+        snap_hash.update(std.bytes.of_str("bitter-logs/sqlite-snapshot/v1\0").view_of())
+        let coverage_ok = for pi in 0u64..sorted_pages.len() {
+            let sp = sorted_pages[pi]
+            if sp.page_no != pi {
+                break false
+            }
+            snap_hash.update(std.bytes.of_str("${sp.page_no}:${sp.chunk_id}\n").view_of())
+            let p_idx = entries[entry_idx].sqlite_pages.len()
+            let needs_pack = sp.pack_id.is_empty()
+            entries[entry_idx].sqlite_pages.push(sp.clone())
+            if needs_pack {
+                pending_seg_refs.push((entry_idx, p_idx))
+            }
+        } else {
+            true
+        }
+        if !coverage_ok {
+            drop_failed_entry(entry_idx, mut entries, mut pending_file_refs, mut pending_seg_refs)?
+            return false
+        }
+        let logical_digest = std.enc.hex_32(snap_hash.finish())
+        let (gen, parent_gen) = match prior_map.lookup(item.rel_path) {
+            .Some(p) => {
+                if (p.kind is .SqliteSnapshot) && p.full_blake3 == logical_digest {
+                    (p.generation, p.generation)
+                } else {
+                    (p.generation + 1u64, p.generation)
+                }
+            }
+            .None => (1u64, 0u64)
+        }
+        entries[entry_idx].sqlite_page_count = final_page_count
+        entries[entry_idx].size_bytes = final_page_count * page_size
+        entries[entry_idx].generation = gen
+        entries[entry_idx].parent_generation = parent_gen
+        entries[entry_idx].full_blake3 = logical_digest
+        telemetry.files_captured += 1
+        return true
+    }
+
+    // Large SQLite databases (> 1024 pages): flush any remaining un-sealed page chunks
+    // ONLY when an open segment actually references a pending page with empty `pack_id`.
+    let has_pending_open_page = false
+    open_segments.for_each { _sk, sv =>
+        for sp in sv {
+            if sp.pack_id.is_empty() {
+                has_pending_open_page = true
+            }
+        }
+    }
+    if has_pending_open_page {
+        flush_pack_builder(
+            config.repo_dir,
+            config.pack_policy,
+            now_wall,
+            mut pb,
+            mut pending_file_refs,
+            mut pending_seg_refs,
+            mut open_segments,
+            mut sealed_refs,
+            mut entries,
+            chunk_index,
+            mut staged_remote,
+            mut streamed_this_run,
+            mut verified_packs,
+            mut spool_bytes,
+            mut streamed_bytes,
+            mut sealed_this_run,
+            mut sink,
+            mut telemetry,
+        )?
+        pb.started_ns = std.sys.Clock.now()
+    }
 
     let rem_keys: Vec<u64> = []
     open_segments.for_each { sk, _sv => rem_keys.push(sk) }
@@ -2085,8 +2166,16 @@ priv fn verify_entries_before_commit(entries: [FileEntry]) fails { Error } {
                 }
             }
             .SqliteSnapshot => {
-                if !is_valid_hex_id(e.full_blake3) || e.sqlite_page_count == 0u64 || e.sqlite_segments.is_empty() {
+                if !is_valid_hex_id(e.full_blake3)
+                    || e.sqlite_page_count == 0u64
+                    || (e.sqlite_segments.is_empty() && e.sqlite_pages.is_empty())
+                {
                     fail error(.CorruptPack, "refusing to commit incomplete SQLite snapshot ${e.rel_path}")
+                }
+                for sp in e.sqlite_pages {
+                    if !is_valid_hex_id(sp.pack_id) || !is_valid_hex_id(sp.chunk_id) {
+                        fail error(.CorruptPack, "refusing to commit SQLite snapshot ${e.rel_path} with unresolved page pack_id")
+                    }
                 }
                 for seg in e.sqlite_segments {
                     if !is_valid_hex_id(seg.pack_id) || !is_valid_hex_id(seg.chunk_id) {
@@ -3155,6 +3244,10 @@ priv fn run_capture_inner(
     for e in entries {
         for c in e.chunks {
             let _ = touched_packs.insert(c.pack_id.clone())
+        }
+        for sp in e.sqlite_pages {
+            let _ = touched_packs.insert(sp.pack_id.clone())
+            let _ = live_sqlite_packs.insert(sp.pack_id.clone())
         }
         for seg in e.sqlite_segments {
             let _ = touched_packs.insert(seg.pack_id.clone())

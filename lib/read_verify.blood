@@ -504,10 +504,9 @@ pub fn patch_sqlite_snapshot_in_place(
     if page_size < 512u64 || page_size > 65536u64 {
         fail error(.Sqlite, "invalid sqlite_page_size ${page_size}")
     }
-    if prev_entry.sqlite_page_size != new_entry.sqlite_page_size
-        || prev_entry.sqlite_segments.is_empty()
-        || new_entry.sqlite_segments.is_empty()
-    {
+    let both_segmented = !prev_entry.sqlite_segments.is_empty() && !new_entry.sqlite_segments.is_empty()
+    let both_inline = !prev_entry.sqlite_pages.is_empty() && !new_entry.sqlite_pages.is_empty()
+    if prev_entry.sqlite_page_size != new_entry.sqlite_page_size || (!both_segmented && !both_inline) {
         fail error(.Sqlite, "incompatible SQLite cache layout for incremental patch")
     }
     let total_bytes = new_entry.sqlite_page_count * page_size
@@ -516,32 +515,12 @@ pub fn patch_sqlite_snapshot_in_place(
     let bytes_written: u64 = 0
 
     let patch_res = try {
-        let prev_len = prev_entry.sqlite_segments.len()
-        for si in 0u64..new_entry.sqlite_segments.len() {
-            let seg_ref = new_entry.sqlite_segments[si]
-            if si < prev_len && prev_entry.sqlite_segments[si].chunk_id == seg_ref.chunk_id {
-                continue
-            }
-            let seg_bytes = load_chunk_bytes_from_repo(repo_dir, seg_ref, mut pack_cache, mut telemetry)?
-            let seg = decode_sqlite_page_segment(seg_bytes.view_of()) catch {
-                proto.Error { .. } => fail error(.CorruptPack, "corrupt SqlitePageSegment chunk")
-            }
+        if both_inline {
             let prev_pages: Map<u64, str> = Map.new()
-            if si < prev_len {
-                let pseg_bytes = load_chunk_bytes_from_repo(
-                    repo_dir,
-                    prev_entry.sqlite_segments[si],
-                    mut pack_cache,
-                    mut telemetry,
-                )?
-                let pseg = decode_sqlite_page_segment(pseg_bytes.view_of()) catch {
-                    proto.Error { .. } => fail error(.CorruptPack, "corrupt previous SqlitePageSegment chunk")
-                }
-                for psp in pseg.pages {
-                    prev_pages.insert(psp.page_no, psp.chunk_id.clone())
-                }
+            for psp in prev_entry.sqlite_pages {
+                prev_pages.insert(psp.page_no, psp.chunk_id.clone())
             }
-            for sp in seg.pages {
+            for sp in new_entry.sqlite_pages {
                 if sp.page_no >= new_entry.sqlite_page_count || sp.raw_length != page_size {
                     fail error(.Sqlite, "sqlite page ${sp.page_no} out of range")
                 }
@@ -566,9 +545,63 @@ pub fn patch_sqlite_snapshot_in_place(
                 out_file_pwrite(fd, sp.page_no * page_size, slice)?
                 bytes_written += page_size
             }
+            out_file_close_nosync(fd)?
+            closed = true
+        } else {
+            let prev_len = prev_entry.sqlite_segments.len()
+            for si in 0u64..new_entry.sqlite_segments.len() {
+                let seg_ref = new_entry.sqlite_segments[si]
+                if si < prev_len && prev_entry.sqlite_segments[si].chunk_id == seg_ref.chunk_id {
+                    continue
+                }
+                let seg_bytes = load_chunk_bytes_from_repo(repo_dir, seg_ref, mut pack_cache, mut telemetry)?
+                let seg = decode_sqlite_page_segment(seg_bytes.view_of()) catch {
+                    proto.Error { .. } => fail error(.CorruptPack, "corrupt SqlitePageSegment chunk")
+                }
+                let prev_pages: Map<u64, str> = Map.new()
+                if si < prev_len {
+                    let pseg_bytes = load_chunk_bytes_from_repo(
+                        repo_dir,
+                        prev_entry.sqlite_segments[si],
+                        mut pack_cache,
+                        mut telemetry,
+                    )?
+                    let pseg = decode_sqlite_page_segment(pseg_bytes.view_of()) catch {
+                        proto.Error { .. } => fail error(.CorruptPack, "corrupt previous SqlitePageSegment chunk")
+                    }
+                    for psp in pseg.pages {
+                        prev_pages.insert(psp.page_no, psp.chunk_id.clone())
+                    }
+                }
+                for sp in seg.pages {
+                    if sp.page_no >= new_entry.sqlite_page_count || sp.raw_length != page_size {
+                        fail error(.Sqlite, "sqlite page ${sp.page_no} out of range")
+                    }
+                    if sp.page_no < prev_entry.sqlite_page_count {
+                        if prev_pages.lookup(sp.page_no) is .Some(old_cid) {
+                            if old_cid == sp.chunk_id {
+                                continue
+                            }
+                        }
+                    }
+                    load_verified_pack(repo_dir, sp.pack_id, mut pack_cache, mut telemetry)?
+                    let .Some(raw_pack) = pack_cache.get_view(sp.pack_id) else {
+                        fail error(.CorruptPack, "sqlite pack missing from cache")
+                    }
+                    if sp.pack_offset + sp.raw_length > raw_pack.len() {
+                        fail error(.ChunkMismatch, "sqlite page exceeds pack payload")
+                    }
+                    let slice = raw_pack.view_of()[sp.pack_offset..sp.pack_offset + sp.raw_length]
+                    if blake3_hex(slice) != sp.chunk_id {
+                        fail error(.ChunkMismatch, "sqlite page BLAKE3 mismatch on page ${sp.page_no}")
+                    }
+                    out_file_pwrite(fd, sp.page_no * page_size, slice)?
+                    bytes_written += page_size
+                }
+            }
+            out_file_close_nosync(fd)?
+            closed = true
         }
-        out_file_close_nosync(fd)?
-        closed = true
     }
     match patch_res {
         .Ok(_) => bytes_written

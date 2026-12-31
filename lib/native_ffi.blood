@@ -309,7 +309,10 @@ pub fn write_immutable_file_durable(
     std.sys.Fs.write_durable(tmp_path, bytes, .Stable) catch {
         std.sys.IoError { path, .. } => fail error(.Io, "write_durable failed: ${path}")
     }
-    let _ = Native.chmod_path(std.bytes.of_str(tmp_path).view_of(), 0o600u32)
+    // Seal immutable store objects (packs, manifests, commit receipts) as owner read-only
+    // (0400) before atomic publish, matching Nix store immutability while still allowing
+    // unlink during spool pruning (which checks parent 0700 directory permissions).
+    let _ = Native.chmod_path(std.bytes.of_str(tmp_path).view_of(), 0o400u32)
     let rc = Native.publish_noclobber(
         std.bytes.of_str(tmp_path).view_of(),
         std.bytes.of_str(dst_path).view_of(),

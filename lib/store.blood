@@ -867,6 +867,7 @@ pub fn store_put_pack_unlocked(
         // then atomically replace via rename + dir fsync (zero destructive window).
         let repair_tmp = "${tmp_dir}/repair-${pack_id}.tmp"
         write_private_durable(repair_tmp, pack_bytes)?
+        let _ = Native.chmod_path(std.bytes.of_str(repair_tmp).view_of(), 0o400u32)
         rename_atomic_path(repair_tmp, dst_path)?
         std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dst_dir)) catch {
             std.sys.IoError { path, .. } => fail error(.Io, "sync pack shard dir failed: ${path}")
@@ -1285,126 +1286,14 @@ pub fn sort_entry_indices_by_pack(entries: [FileEntry]) -> Vec<u64> {
     out
 }
 
-priv fn verify_entry_content_against_packs(
-    repo_dir: str,
-    entry: FileEntry,
-    mut verified_packs: Set<str>,
-    mut pack_cache: Map<str, Vec<u8>>,
-) needs { Native, std.sys.Fs } fails { Error } {
-    match entry.kind {
-        .RegularFile => {
-            let full_hasher = std.hash.Blake3.new()
-            let expected_off: u64 = 0
-            for ch in entry.chunks {
-                if ch.logical_offset != expected_off {
-                    fail error(.ChunkMismatch, "non-contiguous logical_offset in ${entry.rel_path}")
-                }
-                if !pack_cache.contains(ch.pack_id) {
-                    if pack_cache.len() >= 4u64 {
-                        pack_cache.clear()
-                    }
-                    let pbytes = std.sys.Fs.read(pack_file_path(repo_dir, ch.pack_id)) catch {
-                        std.sys.IoError { path, .. } => fail error(.MissingReferencedPack, "missing or corrupt referenced pack ${ch.pack_id}: ${path}")
-                    }
-                    let parsed = parse_and_verify_pack_envelope(pbytes.view_of()) catch {
-                        Error { .. } => fail error(.MissingReferencedPack, "missing or corrupt referenced pack ${ch.pack_id}")
-                    }
-                    if parsed.footer.pack_id != ch.pack_id {
-                        fail error(.MissingReferencedPack, "missing or corrupt referenced pack ${ch.pack_id}")
-                    }
-                    let raw = decompress_pack_payload(pbytes.view_of(), parsed)?
-                    pack_cache.insert(ch.pack_id.clone(), raw)
-                }
-                let _ = verified_packs.insert(ch.pack_id.clone())
-                let .Some(raw_pack) = pack_cache.get_view(ch.pack_id) else {
-                    fail error(.CorruptPack, "pack missing from cache")
-                }
-                if ch.pack_offset + ch.raw_length > raw_pack.len() {
-                    fail error(.ChunkMismatch, "chunk bounds exceed pack")
-                }
-                let slice = raw_pack.view_of()[ch.pack_offset..ch.pack_offset + ch.raw_length]
-                if blake3_hex(slice) != ch.chunk_id {
-                    fail error(.ChunkMismatch, "chunk BLAKE3 mismatch on ${entry.rel_path}")
-                }
-                full_hasher.update(slice)
-                expected_off += ch.raw_length
-            }
-            if expected_off != entry.size_bytes || std.enc.hex_32(full_hasher.finish()) != entry.full_blake3 {
-                fail error(.FileDigestMismatch, "full BLAKE3 mismatch on ${entry.rel_path}")
-            }
-        }
-        .SqliteSnapshot => {
-            let page_size = entry.sqlite_page_size.to_u64()
-            if page_size < 512u64 || page_size > 65536u64 {
-                fail error(.Sqlite, "invalid sqlite_page_size ${page_size}")
-            }
-            if !entry.sqlite_segments.is_empty() {
-                let pv_cnt: u64 = 0
-                let br_cnt: u64 = 0
-                process_segmented_sqlite_single_pass(
-                    repo_dir,
-                    entry,
-                    false,
-                    0i64,
-                    mut verified_packs,
-                    mut pv_cnt,
-                    mut pack_cache,
-                    mut br_cnt,
-                )?
-            } else {
-                let snap_hash = std.hash.Blake3.new()
-                snap_hash.update(std.bytes.of_str("bitter-logs/sqlite-snapshot/v1\0").view_of())
-                for sp in entry.sqlite_pages {
-                    if sp.page_no >= entry.sqlite_page_count || sp.raw_length != page_size {
-                        fail error(.Sqlite, "sqlite page ${sp.page_no} out of range")
-                    }
-                    if verified_packs.insert(sp.pack_id.clone()) {
-                        if !store_has_verified_pack(repo_dir, sp.pack_id)? {
-                            fail error(.MissingReferencedPack, "missing or corrupt sqlite page pack ${sp.pack_id}")
-                        }
-                    }
-                    if !pack_cache.contains(sp.pack_id) {
-                        if pack_cache.len() >= 4u64 {
-                            pack_cache.clear()
-                        }
-                        let pbytes = std.sys.Fs.read(pack_file_path(repo_dir, sp.pack_id)) catch {
-                            std.sys.IoError { path, .. } => fail error(.MissingReferencedPack, "missing sqlite pack: ${path}")
-                        }
-                        let parsed = parse_and_verify_pack_envelope(pbytes.view_of())?
-                        let raw = decompress_pack_payload(pbytes.view_of(), parsed)?
-                        pack_cache.insert(sp.pack_id.clone(), raw)
-                    }
-                    let .Some(raw_pack) = pack_cache.get_view(sp.pack_id) else {
-                        fail error(.CorruptPack, "sqlite pack missing from cache")
-                    }
-                    if sp.pack_offset + sp.raw_length > raw_pack.len() {
-                        fail error(.ChunkMismatch, "sqlite page bounds exceed pack")
-                    }
-                    let slice = raw_pack.view_of()[sp.pack_offset..sp.pack_offset + sp.raw_length]
-                    if blake3_hex(slice) != sp.chunk_id {
-                        fail error(.ChunkMismatch, "sqlite page BLAKE3 mismatch on ${entry.rel_path}")
-                    }
-                    snap_hash.update(std.bytes.of_str("${sp.page_no}:${sp.chunk_id}\n").view_of())
-                }
-                if std.enc.hex_32(snap_hash.finish()) != entry.full_blake3 {
-                    fail error(.FileDigestMismatch, "sqlite snapshot logical digest mismatch on ${entry.rel_path}")
-                }
-            }
-        }
-        .Symlink => {
-            if blake3_hex(std.bytes.of_str(entry.symlink_target).view_of()) != entry.full_blake3 {
-                fail error(.FileDigestMismatch, "symlink digest mismatch on ${entry.rel_path}")
-            }
-        }
-        .Directory | .Unspecified => {}
-    }
-}
-
 priv fn required_packs_file_path(repo_dir: str, stream_id: str) -> str {
     "${stream_dir(repo_dir, stream_id)}/required_packs.txt"
 }
 
-priv fn stat_pack_size(repo_dir: str, pack_id: str) -> Option<u64> needs { std.sys.Fs } {
+pub fn store_stat_pack_size(repo_dir: str, pack_id: str) -> Option<u64> needs { std.sys.Fs } {
+    if !is_valid_hex_id(pack_id) {
+        return .None
+    }
     let p = pack_file_path(repo_dir, pack_id)
     let st = std.sys.Fs.lstat(p) catch {
         std.sys.IoError { .. } => return .None
@@ -1415,58 +1304,73 @@ priv fn stat_pack_size(repo_dir: str, pack_id: str) -> Option<u64> needs { std.s
     .Some(st.len)
 }
 
-pub fn load_or_build_required_packs(
+// Reads the `HEAD`-bound `required_packs.txt` cache in O(1) without touching any packs.
+// Returns `.None` when the file is missing, stale, truncated, or empty.
+pub fn load_cached_required_packs(
     repo_dir: str,
     stream_id: str,
     expected_head: StreamHead,
-) -> Map<str, u64> needs { Native, std.sys.Fs } fails { Error } {
-    let out: Map<str, u64> = Map.new()
+) -> Option<Map<str, u64>> needs { std.sys.Fs } fails { Error } {
     if expected_head.sequence == 0u64 {
-        return out
+        return .Some(Map.new())
     }
     let expected_hdr = "HEAD ${expected_head.writer_epoch}:${expected_head.sequence}:${expected_head.digest}"
     let rpath = required_packs_file_path(repo_dir, stream_id)
     let exists = std.sys.Fs.exists(rpath) catch {
         std.sys.IoError { path, .. } => fail error(.Io, "exists required_packs failed: ${path}")
     }
-    if exists {
-        let txt_opt: Option<str> = try std.sys.Fs.read_text(rpath)
-        if txt_opt is .Some(txt) {
-            let lines: Vec<str> = []
-            for raw in txt.split("\n") {
-                let t = raw.trim()
-                if !t.is_empty() {
-                    lines.push(t.clone())
-                }
-            }
-            if lines.len() >= 2u64 && lines[0] == expected_hdr {
-                let parsed: Map<str, u64> = Map.new()
-                let valid_body = for idx in 1u64..(lines.len() - 1u64) {
-                    let parts = lines[idx].split(":")
-                    if parts.len() != 2u64 || !is_valid_hex_id(parts[0]) {
-                        break false
-                    }
-                    let sz_opt: Option<u64> = try std.num.parse_u64(parts[1])
-                    let .Some(sz) = sz_opt else {
-                        break false
-                    }
-                    if sz == 0u64 {
-                        break false
-                    }
-                    parsed.insert(parts[0].clone(), sz)
-                } else {
-                    true
-                }
-                let expected_end = "END ${parsed.len()}"
-                if valid_body && lines[lines.len() - 1u64] == expected_end && !parsed.is_empty() {
-                    // Valid, non-empty, HEAD-bound required_packs.txt: O(delta) fast path
-                    // (zero historical manifest reads or SQLite segment decompressions!).
-                    // An empty `END 0` file with sequence > 0 falls through to authoritative
-                    // manifest rebuild so a forged empty inventory can never hide missing packs.
-                    return parsed
-                }
-            }
+    if !exists {
+        return .None
+    }
+    let txt_opt: Option<str> = try std.sys.Fs.read_text(rpath)
+    let .Some(txt) = txt_opt else {
+        return .None
+    }
+    let lines: Vec<str> = []
+    for raw in txt.split("\n") {
+        let t = raw.trim()
+        if !t.is_empty() {
+            lines.push(t.clone())
         }
+    }
+    if lines.len() < 2u64 || lines[0] != expected_hdr {
+        return .None
+    }
+    let parsed: Map<str, u64> = Map.new()
+    let valid_body = for idx in 1u64..(lines.len() - 1u64) {
+        let parts = lines[idx].split(":")
+        if parts.len() != 2u64 || !is_valid_hex_id(parts[0]) {
+            break false
+        }
+        let sz_opt: Option<u64> = try std.num.parse_u64(parts[1])
+        let .Some(sz) = sz_opt else {
+            break false
+        }
+        if sz == 0u64 {
+            break false
+        }
+        parsed.insert(parts[0].clone(), sz)
+    } else {
+        true
+    }
+    let expected_end = "END ${parsed.len()}"
+    if valid_body && lines[lines.len() - 1u64] == expected_end && !parsed.is_empty() {
+        return .Some(parsed)
+    }
+    .None
+}
+
+pub fn load_or_build_required_packs(
+    repo_dir: str,
+    stream_id: str,
+    expected_head: StreamHead,
+) -> Map<str, u64> needs { Native, std.sys.Fs } fails { Error } {
+    if load_cached_required_packs(repo_dir, stream_id, expected_head)? is .Some(parsed) {
+        return parsed
+    }
+    let out: Map<str, u64> = Map.new()
+    if expected_head.sequence == 0u64 {
+        return out
     }
     // Missing, stale, truncated, or empty `required_packs.txt`: rebuild authoritatively
     // from the committed manifest chain (streaming one manifest at a time in O(1) RAM).
@@ -1518,7 +1422,7 @@ priv fn check_one_required_pack_stat(
     pid: str,
     expected_size: u64,
 ) needs { std.sys.Fs } fails { Error } {
-    let .Some(actual_size) = stat_pack_size(repo_dir, pid) else {
+    let .Some(actual_size) = store_stat_pack_size(repo_dir, pid) else {
         fail error(.MissingReferencedPack, "missing historical pack ${pid} for stream ${stream_id}")
     }
     if actual_size == 0u64 {
@@ -1532,34 +1436,95 @@ priv fn check_one_required_pack_stat(
     }
 }
 
-// Verifies every entry in `batch` end-to-end (pack BLAKE3 + chunk BLAKE3 + full_blake3),
-// and validates existence + exact persisted byte length (`lstat` only, 0 payload reads)
-// for EVERY direct and indirect historical pack recorded in `streams/<stream_id>/required_packs.txt`
-// (including SQLite page packs referenced inside `sqlite_segments`).
-// Returns the merged `pack_id -> expected_size` map for persistence.
-pub fn store_verify_manifest_packs(
+// Nix-store commit validation: content-addressed immutable packs are BLAKE3-verified ONCE
+// on write (`store_put_pack`) and sealed 0400 read-only. On manifest commit, already-committed
+// packs (in `HEAD`-bound `required_packs.txt`) and packs just verified in RAM during this
+// session (`already_verified`) are checked by `lstat` existence + exact byte size ONLY
+// (zero NFS re-reads, zero Zstd decompression of unchanged multi-GiB SQLite snapshots).
+// Any brand-new pack not in either set has its BLAKE3 pack envelope verified once before
+// recording its exact size in `required_packs.txt`. Full end-to-end chunk/page scrubbing
+// lives in `verify`, `--repair`, and the daily restore drill.
+pub fn store_verify_manifest_packs_with_verified(
     repo_dir: str,
     batch: CommitBatch,
+    already_verified: Map<str, u64>,
+    segment_source_repo: str,
 ) -> Map<str, u64> needs { Native, std.sys.Fs } fails { Error } {
-    let verified_packs: Set<str> = Set.new()
-    let pack_cache: Map<str, Vec<u8>> = Map.new()
-
-    // 1. Verify all new/changed entries in `batch` end-to-end (pack + chunk + full_blake3),
-    //    grouped by `(first_pack_id, first_pack_offset)` to avoid pack-cache thrashing,
-    //    populating `verified_packs` with every direct AND indirect SQLite page pack ID.
-    let order = sort_entry_indices_by_pack(batch.entries.view_of())
-    for oi in order {
-        verify_entry_content_against_packs(repo_dir, batch.entries[oi], mut verified_packs, mut pack_cache)?
-    }
-
-    // 2. Stat-only existence + expected-size check on ALL historical packs (direct + indirect
-    //    SQLite page packs) recorded in `streams/<id>/required_packs.txt` bound to current HEAD.
     let cur_head = read_stream_head(repo_dir, batch.stream_id)?
     let all_required = load_or_build_required_packs(repo_dir, batch.stream_id, cur_head)?
+
+    let batch_packs: Set<str> = Set.new()
+    let seg_pack_cache: Map<str, Vec<u8>> = Map.new()
+    let seg_read_repo = if !segment_source_repo.is_empty() { segment_source_repo } else { repo_dir }
+
+    for e in batch.entries {
+        match e.kind {
+            .RegularFile => {
+                let expected_off: u64 = 0
+                for ch in e.chunks {
+                    if ch.logical_offset != expected_off {
+                        fail error(.ChunkMismatch, "non-contiguous logical_offset in ${e.rel_path}")
+                    }
+                    let _ = batch_packs.insert(ch.pack_id.clone())
+                    expected_off += ch.raw_length
+                }
+                if expected_off != e.size_bytes {
+                    fail error(.FileDigestMismatch, "chunk length sum mismatch on ${e.rel_path}")
+                }
+            }
+            .SqliteSnapshot => {
+                let page_size = e.sqlite_page_size.to_u64()
+                if page_size < 512u64 || page_size > 65536u64 {
+                    fail error(.Sqlite, "invalid sqlite_page_size ${page_size}")
+                }
+                for sp in e.sqlite_pages {
+                    if sp.page_no >= e.sqlite_page_count || sp.raw_length != page_size {
+                        fail error(.Sqlite, "sqlite page ${sp.page_no} out of range")
+                    }
+                    let _ = batch_packs.insert(sp.pack_id.clone())
+                }
+                for seg_ref in e.sqlite_segments {
+                    let _ = batch_packs.insert(seg_ref.pack_id.clone())
+                    // Enumerate indirect page packs for any newly introduced segment pack
+                    // (or from fast local NVMe `segment_source_repo` during replication).
+                    if !all_required.contains(seg_ref.pack_id) || !segment_source_repo.is_empty() {
+                        let seg = decode_segment_from_repo_pack(seg_read_repo, seg_ref, mut seg_pack_cache)?
+                        for sp in seg.pages {
+                            let _ = batch_packs.insert(sp.pack_id.clone())
+                        }
+                    }
+                }
+            }
+            .Symlink => {
+                if blake3_hex(std.bytes.of_str(e.symlink_target).view_of()) != e.full_blake3 {
+                    fail error(.FileDigestMismatch, "symlink digest mismatch on ${e.rel_path}")
+                }
+            }
+            .Directory | .Unspecified => {}
+        }
+    }
+
+    let checked: Set<str> = Set.new()
+    for pid in batch_packs.items_view() {
+        let _ = checked.insert(pid.clone())
+        if all_required.lookup(pid) is .Some(exp_sz) {
+            check_one_required_pack_stat(repo_dir, batch.stream_id, pid, exp_sz)?
+        } else if already_verified.lookup(pid) is .Some(ver_sz) {
+            check_one_required_pack_stat(repo_dir, batch.stream_id, pid, ver_sz)?
+            all_required.insert(pid.clone(), ver_sz)
+        } else {
+            let (ok, sz) = store_has_verified_pack_counted(repo_dir, pid)?
+            if !ok || sz == 0u64 {
+                fail error(.MissingReferencedPack, "missing or corrupt referenced pack ${pid}")
+            }
+            all_required.insert(pid.clone(), sz)
+        }
+    }
+
     let req_keys: Vec<str> = []
     all_required.for_each { k, _v => req_keys.push(k.clone()) }
     for pid in req_keys {
-        if !verified_packs.contains(pid) {
+        if !checked.contains(pid) {
             let exp_sz = match all_required.lookup(pid) {
                 .Some(n) => n
                 .None => 0u64
@@ -1567,13 +1532,14 @@ pub fn store_verify_manifest_packs(
             check_one_required_pack_stat(repo_dir, batch.stream_id, pid, exp_sz)?
         }
     }
-    for pid in verified_packs.items_view() {
-        let .Some(sz) = stat_pack_size(repo_dir, pid) else {
-            fail error(.MissingReferencedPack, "verified pack ${pid} disappeared before commit")
-        }
-        all_required.insert(pid.clone(), sz)
-    }
     all_required
+}
+
+pub fn store_verify_manifest_packs(
+    repo_dir: str,
+    batch: CommitBatch,
+) -> Map<str, u64> needs { Native, std.sys.Fs } fails { Error } {
+    store_verify_manifest_packs_with_verified(repo_dir, batch, Map.new(), "")?
 }
 
 // Full cryptographic verification of EVERY direct and indirect historical pack
@@ -1858,10 +1824,12 @@ pub fn store_collect_manifest_pack_ids(
 }
 
 // Caller MUST hold `acquire_stream_lock(repo_dir, batch.stream_id)`.
-pub fn store_commit_manifest_unlocked(
+pub fn store_commit_manifest_unlocked_with_verified(
     repo_dir: str,
     manifest_bytes: [u8],
     require_local_packs: bool,
+    already_verified: Map<str, u64>,
+    segment_source_repo: str,
 ) -> CommitResult needs { Native, std.sys.Fs } fails { Error } {
     let batch = decode_commit_batch(manifest_bytes) catch {
         proto.Error { .. } => fail error(.Protocol, "failed to decode CommitBatch protobuf")
@@ -1972,7 +1940,7 @@ pub fn store_commit_manifest_unlocked(
 
     // 4. Verify every referenced pack (including SQLite segments AND their underlying page packs) is verified on disk!
     let updated_required: Option<Map<str, u64>> = if require_local_packs {
-        .Some(store_verify_manifest_packs(repo_dir, batch)?)
+        .Some(store_verify_manifest_packs_with_verified(repo_dir, batch, already_verified, segment_source_repo)?)
     } else {
         .None
     }
@@ -2059,10 +2027,20 @@ pub fn store_commit_manifest_unlocked(
     }
 }
 
-pub fn store_commit_manifest(
+pub fn store_commit_manifest_unlocked(
     repo_dir: str,
     manifest_bytes: [u8],
     require_local_packs: bool,
+) -> CommitResult needs { Native, std.sys.Fs } fails { Error } {
+    store_commit_manifest_unlocked_with_verified(repo_dir, manifest_bytes, require_local_packs, Map.new(), "")?
+}
+
+pub fn store_commit_manifest_with_verified(
+    repo_dir: str,
+    manifest_bytes: [u8],
+    require_local_packs: bool,
+    already_verified: Map<str, u64>,
+    segment_source_repo: str,
 ) -> CommitResult needs { Native, std.sys.Fs } fails { Error } {
     let batch = decode_commit_batch(manifest_bytes) catch {
         proto.Error { .. } => fail error(.Protocol, "failed to decode CommitBatch protobuf")
@@ -2073,7 +2051,21 @@ pub fn store_commit_manifest(
     defer release_repo_pack_lock(pack_lock)
     let lock_fd = acquire_stream_lock(repo_dir, batch.stream_id)?
     defer release_stream_lock(lock_fd)
-    store_commit_manifest_unlocked(repo_dir, manifest_bytes, require_local_packs)?
+    store_commit_manifest_unlocked_with_verified(
+        repo_dir,
+        manifest_bytes,
+        require_local_packs,
+        already_verified,
+        segment_source_repo,
+    )?
+}
+
+pub fn store_commit_manifest(
+    repo_dir: str,
+    manifest_bytes: [u8],
+    require_local_packs: bool,
+) -> CommitResult needs { Native, std.sys.Fs } fails { Error } {
+    store_commit_manifest_with_verified(repo_dir, manifest_bytes, require_local_packs, Map.new(), "")?
 }
 
 // Reconstructs the complete file entry map at the last manifest in `manifests`

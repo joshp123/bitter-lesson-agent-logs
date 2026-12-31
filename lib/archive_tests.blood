@@ -4491,4 +4491,92 @@ test "legacy v2 chunks.sqlite migrates losslessly in-place to compact v3 with ve
     }
 }
 
+test "Nix-style immutable 0400 packs, single shared capture pack for small DBs, and zero destination re-reads on incremental replicate" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-nix-store-")?
+        defer tmp.close_quiet()
+
+        let base = tmp.path()
+        let src = "${base}/src"
+        let hub = "${base}/hub"
+        let nas = "${base}/nas"
+        let spool = "${base}/spool"
+        std.sys.Fs.make_dir_all(src)?
+        init_repo(hub)?
+        init_repo(nas)?
+        init_repo(spool)?
+
+        // 1. Multiple regular files + multiple small SQLite DBs (<= 1024 pages) capture into
+        //    ONE shared 32 MiB pack instead of flushing separate tiny packs per DB.
+        for i in 1u64..=5u64 {
+            std.sys.Fs.write_durable("${src}/chat_${i}.jsonl", std.bytes.of_str("{\"i\":${i},\"msg\":\"shared-pack-turn\"}\n").view_of(), .Stable)?
+        }
+        for i in 1u64..=3u64 {
+            sqlite_exec_sql("${src}/conv_${i}.db", "CREATE TABLE s(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO s VALUES (1, 'db-${i}');")?
+        }
+        let cfg = ArchiveConfig {
+            stream_id: "mac",
+            repo_dir: spool.clone(),
+            roots: [RootSpec { name: "data", path: src.clone() }],
+        }
+        let (c1_res, t1) = run_capture_with_report(cfg)
+        let c1 = c1_res?
+        assert(c1.sequence == 1u64)
+        assert(t1.packs_sealed == 1u64)
+
+        // 2. Every sealed pack and manifest is owner read-only (0400), and spool pruning
+        //    still cleanly unlinks pruned 0400 packs after replication.
+        let spool_packs = store_list_pack_ids(spool)?
+        assert(spool_packs.len() == 1u64)
+        let pst = std.sys.Fs.lstat(pack_file_path(spool, spool_packs[0]))?
+        assert((pst.mode.to_u32() & 0o777u32) == 0o400u32)
+        let smf = list_stream_manifest_files(spool, "mac")?
+        let mst = std.sys.Fs.lstat(smf[0].path)?
+        assert((mst.mode.to_u32() & 0o777u32) == 0o400u32)
+
+        let (_, _) = replicate_to_targets(spool, [.LocalDir { path: hub.clone() }], "mac", true)?
+        assert(store_list_pack_ids(spool)?.is_empty())
+        let dst_pst = std.sys.Fs.lstat(pack_file_path(hub, spool_packs[0]))?
+        assert((dst_pst.mode.to_u32() & 0o777u32) == 0o400u32)
+
+        // 3. Large segmented SQLite DB (> 1024 pages, multi-pack) incremental replication to NAS:
+        //    Gen 1 replicates all initial packs; Gen 2 modifies 1 row -> incremental `replicate`
+        //    MUST check already-committed packs via lstat ONLY and read ZERO historical packs back!
+        let big_src = "${base}/big-src"
+        std.sys.Fs.make_dir_all(big_src)?
+        let big_db = "${big_src}/big.sqlite"
+        sqlite_exec_sql(
+            big_db,
+            "PRAGMA page_size = 4096; CREATE TABLE kv(id INTEGER PRIMARY KEY, val BLOB); WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x<1200) INSERT INTO kv SELECT x, randomblob(3800) FROM cnt;",
+        )?
+        let big_cfg = ArchiveConfig {
+            stream_id: "mac-db",
+            repo_dir: hub.clone(),
+            roots: [RootSpec { name: "db", path: big_src.clone() }],
+            pack_policy: PackPolicy { target_pack_bytes: 524_288u64 },
+        }
+        let (bc1_res, _) = run_capture_with_report(big_cfg)
+        let bc1 = bc1_res?
+        assert(bc1.sequence == 1u64)
+        let (r1, _) = replicate_to_targets(hub, [.LocalDir { path: nas.clone() }], "mac-db", false)?
+        assert(r1.packs_transferred >= 4u64)
+
+        // Gen 2: update 1 row in the multi-MB DB -> only a tiny delta pack transfers to NAS.
+        sqlite_exec_sql(big_db, "UPDATE kv SET val = zeroblob(3800) WHERE id = 1;")?
+        let (bc2_res, _) = run_capture_with_report(big_cfg)
+        let bc2 = bc2_res?
+        assert(bc2.sequence == 2u64)
+        let (r2, rt2) = replicate_to_targets(hub, [.LocalDir { path: nas.clone() }], "mac-db", false)?
+        assert(r2.packs_transferred >= 1u64)
+        assert(r2.packs_transferred < r1.packs_transferred)
+        // Crucial invariant: logical_bytes_read MUST NOT re-read all the old multi-MB packs off NAS!
+        // Only the small newly transferred pack(s) + manifest(s) are read from source hub.
+        assert(rt2.logical_bytes_read < 1_000_000u64)
+
+        let (_, _) = verify_repository(hub, "mac")?
+        let (_, _) = verify_repository(nas, "mac-db")?
+    }
+}
+
+
 

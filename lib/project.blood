@@ -1606,7 +1606,7 @@ priv fn project_one_sqlite_entry(
         if meta.repo_id == ctx.repo_id
             && meta.stream_id == ctx.stream_id
             && meta.page_size == entry.sqlite_page_size
-            && !entry.sqlite_segments.is_empty()
+            && (!entry.sqlite_segments.is_empty() || !entry.sqlite_pages.is_empty())
         {
             let expected_len = meta.page_count * meta.page_size.to_u64()
             let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(cache_db)

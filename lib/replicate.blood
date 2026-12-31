@@ -98,6 +98,7 @@ priv fn handle_rpc_request(
     req: RpcRequest,
     read_only: bool,
     mut verified_packs: Set<str>,
+    mut verified_pack_sizes: Map<str, u64>,
 ) -> RpcResponse needs { Native, std.sys.Fs, std.sys.Clock } {
     match req.kind {
         .Hello => {
@@ -160,8 +161,13 @@ priv fn handle_rpc_request(
             let missing: Vec<str> = []
             let inodes: Vec<str> = []
             for pid in req.pack_ids {
-                let has = store_has_verified_pack(repo_dir, pid) catch {
-                    Error { message, .. } => return RpcResponse { ok: false, error: message }
+                // Nix-store inventory: sealed packs are 0400 immutable and BLAKE3-verified
+                // once on write (`PutPack`), so check existence + non-zero size via `lstat`
+                // without re-reading 32 MiB pack payloads on the hot path.
+                let sz_opt = store_stat_pack_size(repo_dir, pid)
+                let has = match sz_opt {
+                    .Some(sz) => sz > 0u64
+                    .None => false
                 }
                 if !has {
                     missing.push(pid.clone())
@@ -184,6 +190,7 @@ priv fn handle_rpc_request(
             let _ = store_put_pack(repo_dir, req.pack_id, req.payload.view_of()) catch {
                 Error { message, .. } => return RpcResponse { ok: false, error: message }
             }
+            verified_pack_sizes.insert(req.pack_id.clone(), req.payload.len())
             let _ = (try mark_staged_pack(repo_dir, req.pack_id)).is_ok()
             let ino = store_pack_inode_key(repo_dir, req.pack_id) catch {
                 Error { message, .. } => return RpcResponse { ok: false, error: message }
@@ -197,7 +204,13 @@ priv fn handle_rpc_request(
                 return RpcResponse { ok: false, error: "read_only_server_refused_commit_manifest" }
             }
             // Receivers always enforce that every referenced pack is durably present locally!
-            let res = store_commit_manifest(repo_dir, req.payload.view_of(), true) catch {
+            let res = store_commit_manifest_with_verified(
+                repo_dir,
+                req.payload.view_of(),
+                true,
+                verified_pack_sizes,
+                "",
+            ) catch {
                 Error { message, .. } => return RpcResponse { ok: false, error: message }
             }
             record_stream_contact(repo_dir, req.stream_id, std.sys.Clock.wall().ns)
@@ -271,6 +284,7 @@ pub fn run_serve_stdio_with_mode(
     }
     let carry = std.bytes.Bytes.new()
     let verified_packs: Set<str> = Set.new()
+    let verified_pack_sizes: Map<str, u64> = Map.new()
     loop () {
         let len_opt = read_exact_from_stdin(4u64, mut carry)?
         let .Some(len_buf) = len_opt else {
@@ -287,7 +301,7 @@ pub fn run_serve_stdio_with_mode(
         let req = decode_rpc_request(body.view_of()) catch {
             proto.Error { .. } => fail error(.Protocol, "malformed RpcRequest protobuf")
         }
-        let resp = handle_rpc_request(repo_dir, req, read_only, mut verified_packs)
+        let resp = handle_rpc_request(repo_dir, req, read_only, mut verified_packs, mut verified_pack_sizes)
         let resp_bytes = encode_rpc_response(resp)
         let hdr = u32_le_bytes(resp_bytes.len().to_u32())
         std.sys.Stdio.write_out_no_sigpipe(hdr) catch {
@@ -506,6 +520,49 @@ priv fn storage_identities_overlap(a: str, b: str) -> bool {
     false
 }
 
+// Checks whether `dst_repo` already holds `pid`. Under normal sync (`!repair_all`),
+// immutable 0400 packs verified once on write are checked by `lstat` against their
+// exact expected size (`required_packs.txt` or local source pack size) with ZERO
+// payload reads over NFS. Under `--repair`, performs full cryptographic verification.
+priv fn check_dst_pack_for_replicate(
+    dst_repo: str,
+    src_repo: str,
+    pid: str,
+    repair_all: bool,
+    dst_known_packs: Map<str, u64>,
+    mut verified_sizes: Map<str, u64>,
+    mut telemetry: TelemetryRun,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    if !repair_all {
+        if dst_known_packs.lookup(pid) is .Some(exp_sz) {
+            if store_stat_pack_size(dst_repo, pid) is .Some(actual_sz) {
+                if actual_sz == exp_sz && actual_sz > 0u64 {
+                    verified_sizes.insert(pid.clone(), actual_sz)
+                    return true
+                }
+            }
+            return false
+        }
+        if store_stat_pack_size(src_repo, pid) is .Some(src_sz) {
+            if src_sz > 0u64 {
+                if store_stat_pack_size(dst_repo, pid) is .Some(dst_sz) {
+                    if dst_sz == src_sz {
+                        verified_sizes.insert(pid.clone(), dst_sz)
+                        return true
+                    }
+                }
+                return false
+            }
+        }
+    }
+    let (has_ok, checked_bytes) = store_has_verified_pack_counted(dst_repo, pid)?
+    telemetry.logical_bytes_read += checked_bytes
+    if has_ok && checked_bytes > 0u64 {
+        verified_sizes.insert(pid.clone(), checked_bytes)
+    }
+    has_ok
+}
+
 priv fn replicate_one_local(
     src: SourceIdentity,
     dst_repo: str,
@@ -565,6 +622,8 @@ priv fn replicate_one_local(
         let checked_packs: Set<str> = Set.new()
         let stream_confirmed: Vec<str> = []
         let repaired_history = false
+        let dst_known_packs: Map<str, u64> = load_cached_required_packs(dst_repo, stream_id, dst_head)? ?? Map.new()
+        let verified_sizes: Map<str, u64> = Map.new()
 
         // Stream one pending manifest at a time in O(1) RAM: read digest-pinned bytes,
         // transfer only missing packs not already verified in this run, and commit immediately
@@ -582,14 +641,23 @@ priv fn replicate_one_local(
             let batch_packs = collect_batch_new_pack_ids(src.repo_dir, batch, checked_packs)?
             for pid in batch_packs {
                 summary.packs_checked += 1
-                let (has_ok, checked_bytes) = store_has_verified_pack_counted(dst_repo, pid)?
-                telemetry.logical_bytes_read += checked_bytes
+                let has_ok = check_dst_pack_for_replicate(
+                    dst_repo,
+                    src.repo_dir,
+                    pid,
+                    repair_all,
+                    dst_known_packs,
+                    mut verified_sizes,
+                    mut telemetry,
+                )?
                 if !has_ok {
                     let pbytes = std.sys.Fs.read(pack_file_path(src.repo_dir, pid)) catch {
                         std.sys.IoError { path, .. } => fail error(.Io, "missing source pack: ${path}")
                     }
                     telemetry.logical_bytes_read += pbytes.len()
                     let _ = store_put_pack(dst_repo, pid, pbytes.view_of())?
+                    verified_sizes.insert(pid.clone(), pbytes.len())
+                    dst_known_packs.insert(pid.clone(), pbytes.len())
                     telemetry.physical_pack_bytes_written += pbytes.len()
                     summary.packs_transferred += 1
                 }
@@ -610,7 +678,7 @@ priv fn replicate_one_local(
                 }
             }
             telemetry.logical_bytes_read += mbytes.len()
-            let res = match try store_commit_manifest(dst_repo, mbytes.view_of(), true) {
+            let res = match try store_commit_manifest_with_verified(dst_repo, mbytes.view_of(), true, verified_sizes, src.repo_dir) {
                 .Ok(r) => r
                 .Err(err) => {
                     if !repaired_history && (err.kind is .MissingReferencedPack) {
@@ -631,8 +699,12 @@ priv fn replicate_one_local(
                                 }
                                 telemetry.logical_bytes_read += pbytes.len()
                                 let _ = store_put_pack(dst_repo, hpid, pbytes.view_of())?
+                                verified_sizes.insert(hpid.clone(), pbytes.len())
+                                dst_known_packs.insert(hpid.clone(), pbytes.len())
                                 telemetry.physical_pack_bytes_written += pbytes.len()
                                 summary.packs_transferred += 1
+                            } else if checked_bytes > 0u64 {
+                                verified_sizes.insert(hpid.clone(), checked_bytes)
                             }
                             if prune_spool {
                                 let dst_ino = store_pack_inode_key(dst_repo, hpid)?
@@ -650,7 +722,7 @@ priv fn replicate_one_local(
                                 stream_confirmed.push(hpid.clone())
                             }
                         }
-                        store_commit_manifest(dst_repo, mbytes.view_of(), true)?
+                        store_commit_manifest_with_verified(dst_repo, mbytes.view_of(), true, verified_sizes, src.repo_dir)?
                     } else {
                         fail err
                     }
@@ -675,14 +747,23 @@ priv fn replicate_one_local(
                     continue
                 }
                 summary.packs_checked += 1
-                let (has_ok, checked_bytes) = store_has_verified_pack_counted(dst_repo, hpid)?
-                telemetry.logical_bytes_read += checked_bytes
+                let has_ok = check_dst_pack_for_replicate(
+                    dst_repo,
+                    src.repo_dir,
+                    hpid,
+                    repair_all,
+                    dst_known_packs,
+                    mut verified_sizes,
+                    mut telemetry,
+                )?
                 if !has_ok {
                     let pbytes = std.sys.Fs.read(pack_file_path(src.repo_dir, hpid)) catch {
                         std.sys.IoError { path, .. } => fail error(.Io, "missing source pack: ${path}")
                     }
                     telemetry.logical_bytes_read += pbytes.len()
                     let _ = store_put_pack(dst_repo, hpid, pbytes.view_of())?
+                    verified_sizes.insert(hpid.clone(), pbytes.len())
+                    dst_known_packs.insert(hpid.clone(), pbytes.len())
                     telemetry.physical_pack_bytes_written += pbytes.len()
                     summary.packs_transferred += 1
                 }
@@ -1445,6 +1526,7 @@ pub struct StreamSink {
     pub repo_id: str
     pub packs_identity: str
     pub confirmed: Set<str>
+    pub verified_sizes: Map<str, u64>
     pub ssh_carry: std.bytes.Bytes
     pub ssh_child: Vec<std.sys.IoChild>
 }
@@ -1457,6 +1539,7 @@ pub fn stream_sink_disabled() -> StreamSink {
         repo_id: "",
         packs_identity: "",
         confirmed: Set.new(),
+        verified_sizes: Map.new(),
         ssh_carry: std.bytes.Bytes.new(),
         ssh_child: Vec.new_linear<std.sys.IoChild>(),
     }
@@ -1505,6 +1588,7 @@ pub fn stream_sink_open(
                 repo_id: dst_repo_id,
                 packs_identity: dst_packs_id,
                 confirmed: Set.new(),
+                verified_sizes: Map.new(),
                 ssh_carry: std.bytes.Bytes.new(),
                 ssh_child: Vec.new_linear<std.sys.IoChild>(),
             }
@@ -1569,6 +1653,7 @@ pub fn stream_sink_open(
                 repo_id: hello.repo_id,
                 packs_identity: hello.packs_identity,
                 confirmed: Set.new(),
+                verified_sizes: Map.new(),
                 ssh_carry: carry,
                 ssh_child: childs,
             }
@@ -1588,13 +1673,15 @@ pub fn stream_sink_has_pack(
         return true
     }
     if !sink.is_ssh {
-        let (has_ok, checked_bytes) = store_has_verified_pack_counted(sink.local_dst, pack_id)?
-        telemetry.logical_bytes_read += checked_bytes
-        if has_ok {
-            refresh_staged_pack_if_present(sink.local_dst, pack_id)
-            let _ = sink.confirmed.insert(pack_id.clone())
+        if store_stat_pack_size(sink.local_dst, pack_id) is .Some(sz) {
+            if sz > 0u64 {
+                refresh_staged_pack_if_present(sink.local_dst, pack_id)
+                let _ = sink.confirmed.insert(pack_id.clone())
+                sink.verified_sizes.insert(pack_id.clone(), sz)
+                return true
+            }
         }
-        return has_ok
+        return false
     }
     let pids: Vec<str> = [pack_id.clone()]
     let inv = stream_sink_ssh_rpc(
@@ -1631,6 +1718,7 @@ pub fn stream_sink_put_pack(
         let _ = store_put_pack(sink.local_dst, pack_id, pack_bytes)?
         mark_staged_pack(sink.local_dst, pack_id)?
         let _ = sink.confirmed.insert(pack_id.clone())
+        sink.verified_sizes.insert(pack_id.clone(), pack_bytes.len())
         return true
     }
     let payload = Vec.with_capacity<u8>(pack_bytes.len)
@@ -1665,7 +1753,7 @@ pub fn stream_sink_commit_manifest(
         return
     }
     if !sink.is_ssh {
-        let res = store_commit_manifest(sink.local_dst, manifest_bytes, true)?
+        let res = store_commit_manifest_with_verified(sink.local_dst, manifest_bytes, true, sink.verified_sizes, "")?
         if res.sequence != expected_seq || res.committed_digest != expected_digest {
             fail error(.BrokenManifestChain, "streaming local commit receipt disagrees with manifest seq ${expected_seq}")
         }
