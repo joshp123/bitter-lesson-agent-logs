@@ -1577,12 +1577,12 @@ uint64_t bl_chunk_idx_open(const uint8_t *path_s, size_t path_n) {
                     idx->db,
                     "DROP TABLE chunks;"
                     "ALTER TABLE chunks_v3 RENAME TO chunks;"
-                    "COMMIT;"
-                    "PRAGMA auto_vacuum = INCREMENTAL;"
-                    "VACUUM;",
+                    "COMMIT;",
                     NULL, NULL, NULL
                 ) == SQLITE_OK) {
-                /* Lossless v2 -> v3 migration succeeded. */
+                /* Lossless v2 -> v3 migration committed; run VACUUM best-effort so
+                 * tight disk space on VACUUM never drops the migrated dedup table. */
+                (void)sqlite3_exec(idx->db, "PRAGMA auto_vacuum = INCREMENTAL; VACUUM;", NULL, NULL, NULL);
             } else {
                 (void)sqlite3_exec(idx->db, "ROLLBACK;", NULL, NULL, NULL);
                 (void)sqlite3_exec(idx->db, "DROP TABLE IF EXISTS chunks; DROP TABLE IF EXISTS chunks_v3; DROP TABLE IF EXISTS chunk_packs; PRAGMA auto_vacuum = INCREMENTAL; VACUUM;", NULL, NULL, NULL);

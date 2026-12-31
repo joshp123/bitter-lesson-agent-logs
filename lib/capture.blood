@@ -1346,6 +1346,7 @@ priv fn capture_sqlite_incremental(
     mut streamed_this_run: Vec<str>,
     mut verified_packs: Set<str>,
     mut live_sqlite_packs: Set<str>,
+    mut skipped_settled_segmented: bool,
     mut spool_bytes: u64,
     mut streamed_bytes: u64,
     mut sealed_this_run: Vec<str>,
@@ -1368,6 +1369,9 @@ priv fn capture_sqlite_incremental(
                 && !prev.source_fingerprint.is_empty()
                 && prev.source_fingerprint == fp
             {
+                if !prev.sqlite_segments.is_empty() {
+                    skipped_settled_segmented = true
+                }
                 entries.push(prev)
                 telemetry.files_captured += 1
                 return true
@@ -2394,8 +2398,9 @@ priv fn run_capture_inner(
     let head = issue_writer_epoch_unlocked(config.repo_dir, config.stream_id)?
     let has_pruned_floor = read_spool_manifest_floor(config.repo_dir, config.stream_id)?.is_some()
     let planned_next_seq = head.sequence + 1u64
-    let planned_emit_delta = head.sequence > 0u64 && (has_pruned_floor || (planned_next_seq % 512u64 != 0u64))
+    let planned_emit_delta = head.sequence > 0u64 && (planned_next_seq % 512u64 != 0u64)
     let fast_delta = false
+    let missing_prior_on_pruned_spool = false
     let prior_stats: Map<str, PriorStat> = Map.new()
     let prior_map: Map<str, FileEntry> = Map.new()
     let prior_had_gaps = false
@@ -2408,8 +2413,11 @@ priv fn run_capture_inner(
     }
     if !fast_delta {
         if has_pruned_floor {
-            // Pruned local spool without a matching `latest_stats.tsv`: emit a clean full
-            // checkpoint directly from live disk + carried-forward evicted entries.
+            // Pruned local spool without a matching `latest_stats.tsv` (e.g. after crash
+            // recovery or periodic 512th checkpoint): remember that `prior_map` is empty
+            // so we NEVER emit a partial full checkpoint when gaps exist, and NEVER emit
+            // speculative deletes when falling back to delta mode!
+            missing_prior_on_pruned_spool = true
             planned_emit_delta = false
         } else {
             let (pm, hg) = load_latest_state(config.repo_dir, config.stream_id)?
@@ -2424,12 +2432,15 @@ priv fn run_capture_inner(
     let now_wall = std.sys.Clock.wall().ns
     let items: Vec<WalkItem> = []
     let gaps: Vec<UnresolvedGap> = []
+    let missing_roots: Set<str> = Set.new()
+    let deferred_paths: Set<str> = Set.new()
 
     for root in config.roots {
         let exists = std.sys.Fs.exists(root.path) catch {
             std.sys.IoError { path, .. } => fail error(.Io, "exists root failed: ${path}")
         }
         if !exists {
+            let _ = missing_roots.insert(root.name.clone())
             gaps.push(UnresolvedGap {
                 rel_path: root.name.clone(),
                 reason: "configured_root_missing",
@@ -2440,6 +2451,7 @@ priv fn run_capture_inner(
         }
         let root_st = std.sys.Fs.stat(root.path) catch {
             std.sys.IoError { .. } => {
+                let _ = missing_roots.insert(root.name.clone())
                 gaps.push(UnresolvedGap {
                     rel_path: root.name.clone(),
                     reason: "stat_root_failed",
@@ -2601,6 +2613,7 @@ priv fn run_capture_inner(
     let streamed_this_run: Vec<str> = []
     let verified_packs: Set<str> = Set.new()
     let live_sqlite_packs: Set<str> = Set.new()
+    let skipped_settled_segmented = false
     let gear = build_gear_table()
     let (mask_s, mask_l) = masks_for_avg(config.pack_policy.cdc_avg_bytes)
     let pb = pack_builder_new(now_mono)
@@ -2633,6 +2646,7 @@ priv fn run_capture_inner(
                 .None => {}
             }
             if (item.kind is .RegularFile) || (item.kind is .SqliteSnapshot) {
+                let _ = deferred_paths.insert(item.rel_path.clone())
                 if spool_deferred_first.is_empty() {
                     spool_deferred_first = item.rel_path.clone()
                 }
@@ -2735,6 +2749,7 @@ priv fn run_capture_inner(
                     if prior_map.lookup(item.rel_path) is .Some(prev) {
                         entries.push(prev)
                     }
+                    let _ = deferred_paths.insert(item.rel_path.clone())
                     if spool_deferred_first.is_empty() {
                         spool_deferred_first = item.rel_path.clone()
                     }
@@ -2787,6 +2802,7 @@ priv fn run_capture_inner(
                     if prior_map.lookup(item.rel_path) is .Some(prev) {
                         entries.push(prev)
                     }
+                    let _ = deferred_paths.insert(item.rel_path.clone())
                     if spool_deferred_first.is_empty() {
                         spool_deferred_first = item.rel_path.clone()
                     }
@@ -2818,6 +2834,7 @@ priv fn run_capture_inner(
                             mut streamed_this_run,
                             mut verified_packs,
                             mut live_sqlite_packs,
+                            mut skipped_settled_segmented,
                             mut spool_bytes,
                             mut streamed_bytes,
                             mut sealed_this_run,
@@ -2943,6 +2960,7 @@ priv fn run_capture_inner(
                             if prior_map.lookup(item.rel_path) is .Some(prev) {
                                 entries.push(prev)
                             }
+                            let _ = deferred_paths.insert(item.rel_path.clone())
                             if spool_deferred_first.is_empty() {
                                 spool_deferred_first = item.rel_path.clone()
                             }
@@ -3052,7 +3070,19 @@ priv fn run_capture_inner(
             }
         }
         prior_stats.for_each { k, _v =>
-            if !walked_paths.contains(k) && !evicted_map.contains(k) {
+            let under_missing = if missing_roots.is_empty() {
+                false
+            } else {
+                match try k.find("/") {
+                    .Ok(sl) => missing_roots.contains(k[0..sl])
+                    .Err(_) => missing_roots.contains(k)
+                }
+            }
+            if !walked_paths.contains(k)
+                && !evicted_map.contains(k)
+                && !deferred_paths.contains(k)
+                && !under_missing
+            {
                 deleted_paths.push(k.clone())
             }
         }
@@ -3069,7 +3099,19 @@ priv fn run_capture_inner(
             }
         }
         prior_map.for_each { k, _v =>
-            if !current_paths.contains(k) && !evicted_map.contains(k) {
+            let under_missing = if missing_roots.is_empty() {
+                false
+            } else {
+                match try k.find("/") {
+                    .Ok(sl) => missing_roots.contains(k[0..sl])
+                    .Err(_) => missing_roots.contains(k)
+                }
+            }
+            if !current_paths.contains(k)
+                && !evicted_map.contains(k)
+                && !deferred_paths.contains(k)
+                && !under_missing
+            {
                 deleted_paths.push(k.clone())
             }
         }
@@ -3105,9 +3147,26 @@ priv fn run_capture_inner(
     }
 
     let next_seq = planned_next_seq
-    let emit_delta = planned_emit_delta
-    let batch_entries = if emit_delta { changed_entries.clone() } else { entries.clone() }
-    let batch_deleted = if emit_delta { deleted_paths.clone() } else { [] }
+    // Fail-safe: NEVER emit a full checkpoint (`is_delta = false`) when any root is
+    // missing or files were deferred (`!gaps.is_empty()`), because a full checkpoint
+    // replaces archive HEAD and would wipe files under missing/deferred roots!
+    // When falling back to delta mode without `prior_map` on a pruned spool, upsert
+    // walked entries and emit zero speculative deletes.
+    let emit_delta = if !gaps.is_empty() && head.sequence > 0u64 {
+        true
+    } else {
+        planned_emit_delta
+    }
+    let batch_entries = if emit_delta && !missing_prior_on_pruned_spool {
+        changed_entries.clone()
+    } else {
+        entries.clone()
+    }
+    let batch_deleted = if emit_delta && !missing_prior_on_pruned_spool {
+        deleted_paths.clone()
+    } else {
+        []
+    }
 
     let bid_hash = std.hash.Blake3.new()
     bid_hash.update(std.bytes.of_str("${config.stream_id}:${head.writer_epoch}:${next_seq}:${head.digest}:${now_wall}").view_of())
@@ -3191,6 +3250,11 @@ priv fn run_capture_inner(
                     to_promote.push(c.pack_id.clone())
                 }
             }
+            for sp in e.sqlite_pages {
+                if staged_remote_run.contains(sp.pack_id) {
+                    to_promote.push(sp.pack_id.clone())
+                }
+            }
             for seg in e.sqlite_segments {
                 if staged_remote_run.contains(seg.pack_id) {
                     to_promote.push(seg.pack_id.clone())
@@ -3225,6 +3289,11 @@ priv fn run_capture_inner(
             prior_stats.insert(ce.rel_path.clone(), prior_stat_from_entry(ce))
         }
         save_latest_stats(config.repo_dir, config.stream_id, new_head, !batch.gaps.is_empty(), prior_stats)
+    } else if missing_prior_on_pruned_spool && !batch.gaps.is_empty() {
+        // Incomplete pruned-spool fallback emitted a delta with zero deletes; remove
+        // `latest_stats.tsv` so the next clean capture emits a full checkpoint and
+        // rebuilds exact `latest_stats.tsv`.
+        let _rm = (try std.sys.Fs.remove(latest_stats_path(config.repo_dir, config.stream_id))).is_ok()
     } else {
         let rebuilt_stats: Map<str, PriorStat> = Map.new()
         for e in entries {
@@ -3267,6 +3336,7 @@ priv fn run_capture_inner(
     }
     if (sink.active || config.prune_spool_manifests)
         && batch.gaps.is_empty()
+        && !skipped_settled_segmented
         && sqlite_captured_cnt > 0u64
         && sqlite_captured_cnt == walked_non_dir_count
     {

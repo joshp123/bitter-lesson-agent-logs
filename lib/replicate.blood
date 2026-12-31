@@ -93,12 +93,21 @@ priv fn read_exact_from_child(
     .Some(out)
 }
 
+priv struct ReadOnlyEntriesCache {
+    key: str = ""
+    head: StreamHead = StreamHead { writer_epoch: 0u64, sequence: 0u64, digest: "" }
+    mat_head: StreamHead = StreamHead { writer_epoch: 0u64, sequence: 0u64, digest: "" }
+    entries: Map<str, FileEntry> = Map.new()
+    required_packs: Option<Map<str, u64>> = .None
+}
+
 priv fn handle_rpc_request(
     repo_dir: str,
     req: RpcRequest,
     read_only: bool,
     mut verified_packs: Set<str>,
     mut verified_pack_sizes: Map<str, u64>,
+    mut ro_cache: ReadOnlyEntriesCache,
 ) -> RpcResponse needs { Native, std.sys.Fs, std.sys.Clock } {
     match req.kind {
         .Hello => {
@@ -222,25 +231,56 @@ priv fn handle_rpc_request(
             }
         }
         .GetEntries => {
-            let wanted: Set<str> = Set.new()
-            for rp in req.rel_paths {
-                let _ = wanted.insert(rp.clone())
-            }
-            let (mat_head, mat_map) = materialize_filtered_entries_at_seq(
-                repo_dir,
-                req.stream_id,
-                req.sequence,
-                wanted,
-            ) catch {
-                Error { message, .. } => return RpcResponse { ok: false, error: message }
+            // Cache the materialized entries & HEAD-bound `required_packs.txt` for
+            // `(stream_id, sequence)` across batched RPCs in this `--read-only` session
+            // so even 250k+ candidate paths replay the manifest chain ONCE and verify
+            // archive packs via `lstat` size match (0 bytes read off NAS packs!).
+            let cache_key = "${req.stream_id}:${req.sequence}"
+            if ro_cache.key != cache_key {
+                let (head, mat_head, mat_map) = materialize_entries_at_seq_read_only(
+                    repo_dir,
+                    req.stream_id,
+                    req.sequence,
+                    Set.new(),
+                    false,
+                ) catch {
+                    Error { message, .. } => return RpcResponse { ok: false, error: message }
+                }
+                let req_opt = load_cached_required_packs(repo_dir, req.stream_id, head) catch {
+                    Error { .. } => .None
+                }
+                ro_cache = ReadOnlyEntriesCache {
+                    key: cache_key,
+                    head: head,
+                    mat_head: mat_head,
+                    entries: mat_map,
+                    required_packs: req_opt,
+                }
             }
             let out_entries: Vec<FileEntry> = []
             for rp in req.rel_paths {
-                if mat_map.lookup(rp) is .Some(fe) {
+                if ro_cache.entries.lookup(rp) is .Some(fe) {
                     let all_ok = for ch in fe.chunks {
                         if !verified_packs.contains(ch.pack_id) {
-                            let has = store_has_verified_pack(repo_dir, ch.pack_id) catch {
-                                Error { .. } => break false
+                            let has = match ro_cache.required_packs {
+                                .Some(req_map) => {
+                                    if req_map.lookup(ch.pack_id) is .Some(exp_sz) {
+                                        if store_stat_pack_size(repo_dir, ch.pack_id) is .Some(act_sz) {
+                                            act_sz == exp_sz && act_sz > 0u64
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        store_has_verified_pack(repo_dir, ch.pack_id) catch {
+                                            Error { .. } => break false
+                                        }
+                                    }
+                                }
+                                .None => {
+                                    store_has_verified_pack(repo_dir, ch.pack_id) catch {
+                                        Error { .. } => break false
+                                    }
+                                }
                             }
                             if !has {
                                 break false
@@ -257,9 +297,9 @@ priv fn handle_rpc_request(
             }
             RpcResponse {
                 ok: true,
-                writer_epoch: mat_head.writer_epoch,
-                head_sequence: mat_head.sequence,
-                head_digest: mat_head.digest,
+                writer_epoch: ro_cache.mat_head.writer_epoch,
+                head_sequence: ro_cache.mat_head.sequence,
+                head_digest: ro_cache.mat_head.digest.clone(),
                 entries: out_entries,
             }
         }
@@ -285,6 +325,7 @@ pub fn run_serve_stdio_with_mode(
     let carry = std.bytes.Bytes.new()
     let verified_packs: Set<str> = Set.new()
     let verified_pack_sizes: Map<str, u64> = Map.new()
+    let ro_cache = ReadOnlyEntriesCache {}
     loop () {
         let len_opt = read_exact_from_stdin(4u64, mut carry)?
         let .Some(len_buf) = len_opt else {
@@ -301,7 +342,7 @@ pub fn run_serve_stdio_with_mode(
         let req = decode_rpc_request(body.view_of()) catch {
             proto.Error { .. } => fail error(.Protocol, "malformed RpcRequest protobuf")
         }
-        let resp = handle_rpc_request(repo_dir, req, read_only, mut verified_packs, mut verified_pack_sizes)
+        let resp = handle_rpc_request(repo_dir, req, read_only, mut verified_packs, mut verified_pack_sizes, mut ro_cache)
         let resp_bytes = encode_rpc_response(resp)
         let hdr = u32_le_bytes(resp_bytes.len().to_u32())
         std.sys.Stdio.write_out_no_sigpipe(hdr) catch {
@@ -1161,6 +1202,8 @@ pub fn fetch_remote_entries_at_seq_ssh(
     stream_id: str,
     target_seq: u64,
     rel_paths: [str],
+    spool_repo_id: str,
+    spool_packs_identity: str,
 ) -> (StreamHead, Map<str, FileEntry>) needs { Native, std.sys.Clock, std.sys.Process } fails { Error } {
     let out: Map<str, FileEntry> = Map.new()
     if rel_paths.len == 0u64 {
@@ -1201,6 +1244,12 @@ pub fn fetch_remote_entries_at_seq_ssh(
         )?
         if !hello.ok {
             fail error(.Remote, "remote archive HELLO failed: ${hello.error}")
+        }
+        if !spool_repo_id.is_empty() && hello.repo_id == spool_repo_id {
+            fail error(.InvalidConfig, "eviction blocked: remote archive shares REPO_ID with local spool")
+        }
+        if !spool_packs_identity.is_empty() && storage_identities_overlap(hello.packs_identity, spool_packs_identity) {
+            fail error(.InvalidConfig, "eviction blocked: remote archive shares storage identity with local spool")
         }
         let mat_head = StreamHead { writer_epoch: 0u64, sequence: target_seq, digest: "" }
         let chunk_size: u64 = 25000u64
@@ -1677,7 +1726,6 @@ pub fn stream_sink_has_pack(
             if sz > 0u64 {
                 refresh_staged_pack_if_present(sink.local_dst, pack_id)
                 let _ = sink.confirmed.insert(pack_id.clone())
-                sink.verified_sizes.insert(pack_id.clone(), sz)
                 return true
             }
         }
@@ -1840,6 +1888,11 @@ pub fn stream_sink_sync_pending_prefix(
                 for c in e.chunks {
                     if is_valid_hex_id(c.pack_id) {
                         promoted.push(c.pack_id.clone())
+                    }
+                }
+                for sp in e.sqlite_pages {
+                    if is_valid_hex_id(sp.pack_id) {
+                        promoted.push(sp.pack_id.clone())
                     }
                 }
                 for seg in e.sqlite_segments {

@@ -974,8 +974,16 @@ priv fn select_generation_state(
 ) -> GenerationState needs { Native, std.sys.Fs } fails { Error } {
     verify_repo_exists(repo_dir)?
     let head = read_stream_head(repo_dir, stream_id)?
-    verify_stream_manifest_chain(repo_dir, stream_id, head)?
-    let files = list_stream_manifest_files(repo_dir, stream_id)?
+    // Lock-free read-only verification up to `head.sequence`, ignoring any in-flight
+    // uncommitted `seq > head.sequence` manifest being published concurrently.
+    verify_stream_manifest_chain_read_only(repo_dir, stream_id, head)?
+    let all_files = list_stream_manifest_files(repo_dir, stream_id)?
+    let files: Vec<ManifestFileRef> = []
+    for f in all_files {
+        if f.sequence <= head.sequence {
+            files.push(f.clone())
+        }
+    }
     if files.is_empty() {
         fail error(.NotFound, "no manifests found for stream ${stream_id}")
     }

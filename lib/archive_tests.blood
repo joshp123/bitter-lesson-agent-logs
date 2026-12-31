@@ -4578,5 +4578,215 @@ test "Nix-style immutable 0400 packs, single shared capture pack for small DBs, 
     }
 }
 
+test "cold-audit regressions: lock-free concurrent read, interrupted spool prune, pruned missing-root delta, evict fail-closed guards, and multi-DB settled chunk index" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-cold-reg-")?
+        defer tmp.close_quiet()
+        let base = tmp.path()
+
+        // 1. Lock-free read-only snapshot tolerates an in-flight uncommitted seq N+1 manifest + seen receipt.
+        let src1 = "${base}/src1"
+        let repo1 = "${base}/repo1"
+        std.sys.Fs.make_dir_all(src1)?
+        std.sys.Fs.write_durable("${src1}/a.txt", std.bytes.of_str("alpha-v1\n").view_of(), .Stable)?
+        let cfg1 = ArchiveConfig {
+            stream_id: "mac",
+            repo_dir: repo1.clone(),
+            roots: [RootSpec { name: "r", path: src1.clone() }],
+        }
+        let (c1_res, _) = run_capture_with_report(cfg1)
+        let c1 = c1_res?
+        assert(c1.sequence == 1u64)
+        let head1_raw = std.sys.Fs.read_text("${stream_dir(repo1, "mac")}/HEAD")?
+        std.sys.Fs.write_durable("${src1}/a.txt", std.bytes.of_str("alpha-v2\n").view_of(), .Stable)?
+        let (c2_res, _) = run_capture_with_report(cfg1)
+        let c2 = c2_res?
+        assert(c2.sequence == 2u64)
+        // Rewind HEAD back to seq 1 while leaving seq 2 manifest & seen receipt on disk
+        // (exact disk state seen by a lock-free reader mid-commit!).
+        std.sys.Fs.write_durable("${stream_dir(repo1, "mac")}/HEAD", std.bytes.of_str(head1_raw).view_of(), .Stable)?
+        let (read_v1, _) = read_file_bytes(repo1, "mac", .None, "r/a.txt")?
+        assert(read_v1 == std.bytes.of_str("alpha-v1\n"))
+        let wanted1: Set<str> = Set.new()
+        let _ = wanted1.insert("r/a.txt")
+        let (mh1, m1) = materialize_filtered_entries_at_seq(repo1, "mac", 1u64, wanted1)?
+        assert(mh1.sequence == 1u64)
+        assert(m1.lookup("r/a.txt").is_some())
+
+        // 2. Interrupted --prune-spool-manifests crash recovery + pruned missing-root safety.
+        let src_a = "${base}/src-a"
+        let src_b = "${base}/src-b"
+        let spool2 = "${base}/spool2"
+        let hub2 = "${base}/hub2"
+        std.sys.Fs.make_dir_all(src_a)?
+        std.sys.Fs.make_dir_all(src_b)?
+        init_repo(hub2)?
+        std.sys.Fs.write_durable("${src_a}/keep.txt", std.bytes.of_str("must-not-drop\n").view_of(), .Stable)?
+        std.sys.Fs.write_durable("${src_b}/ok.txt", std.bytes.of_str("b-1\n").view_of(), .Stable)?
+        let cfg2 = ArchiveConfig {
+            stream_id: "mac",
+            repo_dir: spool2.clone(),
+            roots: [
+                RootSpec { name: "a", path: src_a.clone() },
+                RootSpec { name: "b", path: src_b.clone() },
+            ],
+            prune_spool_manifests: false,
+        }
+        let (c2_1, _) = run_capture_streaming(cfg2, .LocalDir { path: hub2.clone() }, false)?
+        assert(c2_1.sequence == 1u64)
+        std.sys.Fs.write_durable("${src_b}/ok.txt", std.bytes.of_str("b-2\n").view_of(), .Stable)?
+        let (c2_2, _) = run_capture_streaming(cfg2, .LocalDir { path: hub2.clone() }, false)?
+        assert(c2_2.sequence == 2u64)
+        std.sys.Fs.write_durable("${src_b}/ok.txt", std.bytes.of_str("b-3\n").view_of(), .Stable)?
+        let (c2_3, _) = run_capture_streaming(cfg2, .LocalDir { path: hub2.clone() }, false)?
+        assert(c2_3.sequence == 3u64)
+
+        // Simulate crash mid-prune: write .spool_manifest_floor at seq 2 while seq 1..2 manifests & seen remain.
+        let floor_rec = "1:2:${c2_2.committed_digest}\n"
+        std.sys.Fs.write_durable("${stream_dir(spool2, "mac")}/.spool_manifest_floor", std.bytes.of_str(floor_rec).view_of(), .Stable)?
+        // Also delete latest_stats.tsv and point root `a` at a missing path to test Finding #3 simultaneously!
+        let _ = try std.sys.Fs.remove("${stream_dir(spool2, "mac")}/latest_stats.tsv")
+        std.sys.Fs.write_durable("${src_b}/ok.txt", std.bytes.of_str("b-4\n").view_of(), .Stable)?
+        let cfg2_missing = ArchiveConfig {
+            stream_id: "mac",
+            repo_dir: spool2.clone(),
+            roots: [
+                RootSpec { name: "a", path: "${base}/missing-root-a" },
+                RootSpec { name: "b", path: src_b.clone() },
+            ],
+            prune_spool_manifests: true,
+        }
+        let (c2_4, t2_4) = run_capture_streaming(cfg2_missing, .LocalDir { path: hub2.clone() }, false)?
+        assert(c2_4.sequence == 4u64)
+        assert(t2_4.gaps_recorded == 1u64)
+        // Old seq 1..2 manifests were swept cleanly by reconciliation, AND a/keep.txt is STILL intact in hub HEAD!
+        let (keep_bytes, _) = read_file_bytes_options(hub2, "mac", .None, "a/keep.txt", true)?
+        assert(keep_bytes == std.bytes.of_str("must-not-drop\n"))
+
+        // 3. Evict fail-closed guards: missing conversations root, fresh annotation, status checks, same-repo check, min_streak_hours.
+        let ev_brain = "${base}/ev-brain"
+        let ev_conv = "${base}/ev-conv"
+        let ev_ann = "${base}/ev-ann"
+        let ev_spool = "${base}/ev-spool"
+        let ev_nas = "${base}/ev-nas"
+        let ev_status = "${base}/ev-status.txt"
+        std.sys.Fs.make_dir_all("${ev_brain}/c-old/.tempmediaStorage")?
+        std.sys.Fs.make_dir_all(ev_conv)?
+        std.sys.Fs.make_dir_all(ev_ann)?
+        init_repo(ev_nas)?
+        let old_img = "${ev_brain}/c-old/.tempmediaStorage/pic.jpg"
+        std.sys.Fs.write_durable(old_img, std.bytes.of_str("OLD-IMG-BYTES").view_of(), .Stable)?
+        set_file_mtime_old(old_img, "202001010000")?
+        set_file_mtime_old("${ev_brain}/c-old/.tempmediaStorage", "202001010000")?
+        set_file_mtime_old("${ev_brain}/c-old", "202001010000")?
+        let ev_roots: Vec<RootSpec> = [
+            RootSpec { name: "antigravity-t3-brain", path: ev_brain.clone() },
+            RootSpec { name: "antigravity-t3-conversations", path: ev_conv.clone() },
+            RootSpec { name: "antigravity-t3-annotations", path: ev_ann.clone() },
+        ]
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "mac",
+            repo_dir: ev_spool.clone(),
+            roots: ev_roots.clone(),
+        })?
+        let (_, _) = replicate_to_targets(ev_spool, [.LocalDir { path: ev_nas.clone() }], "mac", false)?
+        let now_ns = std.sys.Clock.wall().ns
+        let ok_status = make_test_status_txt(now_ns, "mac", 1, 1, "23.0", "no", "Failed files: none.", true, 0, 1)
+        std.sys.Fs.write_durable(ev_status, std.bytes.of_str(ok_status).view_of(), .Stable)?
+
+        // 3a. min_streak_hours=0 allows dry-run when streak is 23.0h (ready=no), while default 72h blocks.
+        let (dry0, _) = run_evict(EvictOptions {
+            spool_repo: ev_spool.clone(),
+            stream_id: "mac",
+            roots: ev_roots.clone(),
+            archive_source: .LocalDir { path: ev_nas.clone() },
+            status_file: ev_status.clone(),
+            health_gate: EvictHealthGate { min_streak_hours: 0u64 },
+            apply: false,
+        })?
+        assert(dry0.eligible_files == 1u64)
+
+        // 3b. Omitting matching antigravity-t3-conversations root MUST fail closed!
+        assert((try run_evict(EvictOptions {
+            spool_repo: ev_spool.clone(),
+            stream_id: "mac",
+            roots: [RootSpec { name: "antigravity-t3-brain", path: ev_brain.clone() }],
+            archive_source: .LocalDir { path: ev_nas.clone() },
+            status_file: ev_status.clone(),
+            health_gate: EvictHealthGate { min_streak_hours: 0u64 },
+            apply: false,
+        })).is_err())
+
+        // 3c. Pointing --archive-repo at --spool MUST fail closed!
+        assert((try run_evict(EvictOptions {
+            spool_repo: ev_spool.clone(),
+            stream_id: "mac",
+            roots: ev_roots.clone(),
+            archive_source: .LocalDir { path: ev_spool.clone() },
+            status_file: ev_status.clone(),
+            health_gate: EvictHealthGate { min_streak_hours: 0u64 },
+            apply: false,
+        })).is_err())
+
+        // 3d. Fresh annotations/c-old.pbtxt marks conversation active -> 0 candidates!
+        std.sys.Fs.write_durable("${ev_ann}/c-old.pbtxt", std.bytes.of_str("fresh-annotation").view_of(), .Stable)?
+        let (dry_ann, _) = run_evict(EvictOptions {
+            spool_repo: ev_spool.clone(),
+            stream_id: "mac",
+            roots: ev_roots.clone(),
+            archive_source: .LocalDir { path: ev_nas.clone() },
+            status_file: ev_status.clone(),
+            health_gate: EvictHealthGate { min_streak_hours: 0u64 },
+            apply: false,
+        })?
+        assert(dry_ann.eligible_files == 0u64)
+
+        // 3e. t3-db/macbook: FAILED and mac-mini: MISSING block eviction even with min_streak_hours=0.
+        let bad_t3_status = "${ok_status}t3-db/macbook: FAILED (corrupt)\n"
+        assert((try verify_health_status_text(bad_t3_status, "mac", now_ns, EvictHealthGate { min_streak_hours: 0u64 })).is_err())
+        let missing_stream_status = "${ok_status}mac-mini: MISSING (never connected)\n"
+        assert((try verify_health_status_text(missing_stream_status, "mac", now_ns, EvictHealthGate { min_streak_hours: 0u64 })).is_err())
+
+        // 4. Multi-DB SQLite stream preserves settled large DB page packs in chunks.sqlite when a sibling DB changes!
+        let mdb_dir = "${base}/mdb"
+        let mdb_spool = "${base}/mdb-spool"
+        let mdb_hub = "${base}/mdb-hub"
+        std.sys.Fs.make_dir_all(mdb_dir)?
+        init_repo(mdb_hub)?
+        let big_db = "${mdb_dir}/big.sqlite"
+        let sml_db = "${mdb_dir}/small.sqlite"
+        sqlite_exec_sql(
+            big_db,
+            "PRAGMA page_size = 4096; CREATE TABLE kv(id INTEGER PRIMARY KEY, val BLOB); WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x<1200) INSERT INTO kv SELECT x, randomblob(3800) FROM cnt;",
+        )?
+        sqlite_exec_sql(sml_db, "CREATE TABLE s(v TEXT); INSERT INTO s VALUES ('one');")?
+        let mdb_cfg = ArchiveConfig {
+            stream_id: "mac-codex-full",
+            repo_dir: mdb_spool.clone(),
+            roots: [
+                RootSpec { name: "big", path: big_db.clone() },
+                RootSpec { name: "small", path: sml_db.clone() },
+            ],
+            pack_policy: PackPolicy { target_pack_bytes: 524_288u64 },
+            prune_spool_manifests: false,
+        }
+        let (mc1, _) = run_capture_streaming(mdb_cfg, .LocalDir { path: mdb_hub.clone() }, false)?
+        assert(mc1.sequence == 1u64)
+
+        // Force !fast_delta + settled_db fast path on big.sqlite by deleting latest_stats.tsv and changing only small.sqlite.
+        let _ = try std.sys.Fs.remove("${stream_dir(mdb_spool, "mac-codex-full")}/latest_stats.tsv")
+        sqlite_exec_sql(sml_db, "INSERT INTO s VALUES ('two');")?
+        let (mc2, _) = run_capture_streaming(mdb_cfg, .LocalDir { path: mdb_hub.clone() }, false)?
+        assert(mc2.sequence == 2u64)
+
+        // Now modify 1 row in big.sqlite: its ~1200 unchanged pages MUST still dedup against chunks.sqlite!
+        sqlite_exec_sql(big_db, "UPDATE kv SET val = zeroblob(3800) WHERE id = 1;")?
+        let (mc3, t3) = run_capture_streaming(mdb_cfg, .LocalDir { path: mdb_hub.clone() }, false)?
+        assert(mc3.sequence == 3u64)
+        assert(t3.chunks_deduped >= 1100u64)
+    }
+}
+
+
 
 

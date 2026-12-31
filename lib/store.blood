@@ -252,15 +252,22 @@ pub fn read_spool_manifest_floor(
 // `.spool_manifest_floor` anchor): contiguous sequence numbers, valid prev_batch_digest
 // links, exact HEAD match, and exact consistency with all durable commit receipts under
 // `streams/<id>/seen/`. Streams one manifest header at a time in O(1) RAM.
-pub fn verify_stream_manifest_chain(
+priv fn verify_stream_manifest_chain_inner(
     repo_dir: str,
     stream_id: str,
     head: StreamHead,
+    read_only_snapshot: bool,
 ) needs { std.sys.Fs } fails { Error } {
     let files = list_stream_manifest_files(repo_dir, stream_id)?
     let floor = read_spool_manifest_floor(repo_dir, stream_id)?
     let expected: Map<str, str> = Map.new()
     if head.sequence == 0u64 {
+        if read_only_snapshot {
+            if floor.is_some() {
+                fail error(.BrokenManifestChain, "spool floor exists while HEAD is empty for ${stream_id}")
+            }
+            return
+        }
         if !files.is_empty() || floor.is_some() {
             fail error(.BrokenManifestChain, "manifests or spool floor exist while HEAD is empty for ${stream_id}")
         }
@@ -286,13 +293,11 @@ pub fn verify_stream_manifest_chain(
         last_digest = fl.digest.clone()
     }
     let want_files = head.sequence - last_seq
-    if files.len() < want_files {
-        fail error(
-            .BrokenManifestChain,
-            "missing manifest(s) in chain for ${stream_id}: expected ${want_files}, found ${files.len()}",
-        )
-    }
+    let matched_files: u64 = 0
     for f in files {
+        if read_only_snapshot && f.sequence > head.sequence {
+            continue
+        }
         let raw = std.sys.Fs.read(f.path) catch {
             std.sys.IoError { path, .. } => fail error(.Io, "read manifest failed: ${path}")
         }
@@ -313,6 +318,13 @@ pub fn verify_stream_manifest_chain(
         last_seq = f.sequence
         last_digest = digest
         expected_seq += 1
+        matched_files += 1
+    }
+    if matched_files < want_files {
+        fail error(
+            .BrokenManifestChain,
+            "missing manifest(s) in chain for ${stream_id}: expected ${want_files}, found ${matched_files}",
+        )
     }
     if last_seq != head.sequence || last_ep != head.writer_epoch || last_digest != head.digest {
         fail error(
@@ -320,7 +332,45 @@ pub fn verify_stream_manifest_chain(
             "HEAD (${head.writer_epoch}:${head.sequence}:${head.digest}) disagrees with manifest chain tip (${last_ep}:${last_seq}:${last_digest})",
         )
     }
-    verify_seen_receipts_match_expected(repo_dir, stream_id, expected)?
+    if read_only_snapshot {
+        // Under lock-free read-only access, a concurrent writer may have already published
+        // `seen/<next_batch_id>` before advancing `HEAD`. Verify every committed manifest
+        // in `floor+1..=head.sequence` has its exact matching `seen/` receipt without
+        // failing on newer in-flight receipts.
+        let seen_dir = "${stream_dir(repo_dir, stream_id)}/seen"
+        let seen_keys: Vec<str> = []
+        expected.for_each { k, _v => seen_keys.push(k.clone()) }
+        for bid in seen_keys {
+            let sp = "${seen_dir}/${bid}"
+            let txt = std.sys.Fs.read_text(sp) catch {
+                std.sys.IoError { path, .. } => fail error(.BrokenManifestChain, "missing commit receipt in seen/: ${path}")
+                std.Malformed { .. } => fail error(.CorruptHead, "seen receipt is not utf-8: ${sp}")
+            }
+            if expected.lookup(bid) is .Some(exp) {
+                if txt.trim() != exp {
+                    fail error(.BrokenManifestChain, "seen receipt ${bid} disagrees with manifest chain for ${stream_id}")
+                }
+            }
+        }
+    } else {
+        verify_seen_receipts_match_expected(repo_dir, stream_id, expected)?
+    }
+}
+
+pub fn verify_stream_manifest_chain(
+    repo_dir: str,
+    stream_id: str,
+    head: StreamHead,
+) needs { std.sys.Fs } fails { Error } {
+    verify_stream_manifest_chain_inner(repo_dir, stream_id, head, false)?
+}
+
+pub fn verify_stream_manifest_chain_read_only(
+    repo_dir: str,
+    stream_id: str,
+    head: StreamHead,
+) needs { std.sys.Fs } fails { Error } {
+    verify_stream_manifest_chain_inner(repo_dir, stream_id, head, true)?
 }
 
 pub struct VerifiedStreamSnapshot {
@@ -503,10 +553,61 @@ pub fn release_stream_lock(fd: i64) needs { Native } {
 // - Missing stream metadata (e.g. `streams/<id>/epoch` absent while manifests exist) or
 //   multiple manifests lacking `seen` markers: ALWAYS fail closed without deleting history!
 // Caller MUST hold `acquire_stream_lock(repo_dir, stream_id)`.
+// Finishes any interrupted `--prune-spool-manifests` sweep under `stream_lock`:
+// once `.spool_manifest_floor` is durably on disk, any remaining local manifests or
+// `seen/` receipts with `seq <= floor.sequence` are safe to remove before verification.
+priv fn finish_interrupted_spool_manifest_prune_unlocked(
+    repo_dir: str,
+    stream_id: str,
+) needs { std.sys.Fs } fails { Error } {
+    let .Some(fl) = read_spool_manifest_floor(repo_dir, stream_id)? else {
+        return
+    }
+    let files = list_stream_manifest_files(repo_dir, stream_id)?
+    let ep_dirs: Set<str> = Set.new()
+    for f in files {
+        if f.sequence <= fl.sequence {
+            std.sys.Fs.remove(f.path) catch {
+                std.sys.IoError { path, .. } => fail error(.Io, "cleanup pruned manifest failed: ${path}")
+            }
+            let _ = ep_dirs.insert(manifest_epoch_dir(repo_dir, stream_id, f.writer_epoch))
+        }
+    }
+    for ed in ep_dirs.items_view() {
+        let rem = std.sys.Fs.list(ed) catch { std.sys.IoError { .. } => continue }
+        if rem.is_empty() {
+            let _ = (try std.sys.Fs.remove(ed)).is_ok()
+        }
+    }
+    let seen_dir = "${stream_dir(repo_dir, stream_id)}/seen"
+    let seen_exists = std.sys.Fs.exists(seen_dir) catch { std.sys.IoError { .. } => false }
+    if seen_exists {
+        let sentries = std.sys.Fs.list(seen_dir) catch {
+            std.sys.IoError { path, .. } => fail error(.Io, "list seen during floor cleanup failed: ${path}")
+        }
+        for se in sentries {
+            let sp = "${seen_dir}/${se.name}"
+            let txt_opt: Option<str> = try std.sys.Fs.read_text(sp)
+            if txt_opt is .Some(txt) {
+                let parts = txt.trim().split(":")
+                if parts.len() == 3u64 {
+                    let seq_opt: Option<u64> = try std.num.parse_u64(parts[1])
+                    if seq_opt is .Some(sseq) {
+                        if sseq <= fl.sequence {
+                            let _rm = (try std.sys.Fs.remove(sp)).is_ok()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn reconcile_interrupted_stream_head_unlocked(
     repo_dir: str,
     stream_id: str,
 ) -> StreamHead needs { Native, std.sys.Fs } fails { Error } {
+    finish_interrupted_spool_manifest_prune_unlocked(repo_dir, stream_id)?
     let head = read_stream_head(repo_dir, stream_id)?
     let files = list_stream_manifest_files(repo_dir, stream_id)?
     let sdir = stream_dir(repo_dir, stream_id)
@@ -1454,6 +1555,7 @@ pub fn store_verify_manifest_packs_with_verified(
     let all_required = load_or_build_required_packs(repo_dir, batch.stream_id, cur_head)?
 
     let batch_packs: Set<str> = Set.new()
+    let seen_seg_chunks: Set<str> = Set.new()
     let seg_pack_cache: Map<str, Vec<u8>> = Map.new()
     let seg_read_repo = if !segment_source_repo.is_empty() { segment_source_repo } else { repo_dir }
 
@@ -1485,9 +1587,10 @@ pub fn store_verify_manifest_packs_with_verified(
                 }
                 for seg_ref in e.sqlite_segments {
                     let _ = batch_packs.insert(seg_ref.pack_id.clone())
-                    // Enumerate indirect page packs for any newly introduced segment pack
-                    // (or from fast local NVMe `segment_source_repo` during replication).
-                    if !all_required.contains(seg_ref.pack_id) || !segment_source_repo.is_empty() {
+                    // Always enumerate indirect page packs from every referenced segment
+                    // chunk (cached per segment pack on fast local NVMe `seg_read_repo`)
+                    // so a reused segment pack can never hide missing indirect page packs.
+                    if seen_seg_chunks.insert(seg_ref.chunk_id.clone()) {
                         let seg = decode_segment_from_repo_pack(seg_read_repo, seg_ref, mut seg_pack_cache)?
                         for sp in seg.pages {
                             let _ = batch_packs.insert(sp.pack_id.clone())
@@ -2687,17 +2790,19 @@ pub fn save_evicted_entries(
     }
 }
 
-// Streams manifests 1..=target_seq in O(1) RAM and materializes ONLY the `FileEntry`
-// records whose `rel_path` is in `wanted_paths`. Used by read-only archive confirmation
-// (`GetEntries` RPC and local `evict`) so a 200k-file stream never loads all entries into RAM.
-pub fn materialize_filtered_entries_at_seq(
+// Streams manifests 1..=target_seq in O(1) RAM under lock-free read-only snapshot
+// semantics (ignoring any newer uncommitted `seq > head.sequence`) and materializes
+// ONLY the `FileEntry` records whose `rel_path` is in `wanted_paths` (or ALL entries
+// when `wanted_paths` is empty).
+pub fn materialize_entries_at_seq_read_only(
     repo_dir: str,
     stream_id: str,
     target_seq: u64,
     wanted_paths: Set<str>,
-) -> (StreamHead, Map<str, FileEntry>) needs { std.sys.Fs } fails { Error } {
+    filter_wanted: bool,
+) -> (StreamHead, StreamHead, Map<str, FileEntry>) needs { std.sys.Fs } fails { Error } {
     let head = read_stream_head(repo_dir, stream_id)?
-    verify_stream_manifest_chain(repo_dir, stream_id, head)?
+    verify_stream_manifest_chain_read_only(repo_dir, stream_id, head)?
     if read_spool_manifest_floor(repo_dir, stream_id)?.is_some() {
         fail error(.BrokenManifestChain, "cannot materialize archive entries from pruned local spool for ${stream_id}")
     }
@@ -2723,13 +2828,13 @@ pub fn materialize_filtered_entries_at_seq(
             out.clear()
         } else {
             for dp in batch.deleted_paths {
-                if wanted_paths.contains(dp) {
+                if !filter_wanted || wanted_paths.contains(dp) {
                     let _ = out.remove(dp)
                 }
             }
         }
         for e in batch.entries {
-            if wanted_paths.contains(e.rel_path) {
+            if !filter_wanted || wanted_paths.contains(e.rel_path) {
                 out.insert(e.rel_path.clone(), e.clone())
             }
         }
@@ -2738,7 +2843,23 @@ pub fn materialize_filtered_entries_at_seq(
             mat_dig = blake3_hex(raw.view_of())
         }
     }
-    (StreamHead { writer_epoch: mat_ep, sequence: eff_seq, digest: mat_dig }, out)
+    (head, StreamHead { writer_epoch: mat_ep, sequence: eff_seq, digest: mat_dig }, out)
+}
+
+pub fn materialize_filtered_entries_at_seq(
+    repo_dir: str,
+    stream_id: str,
+    target_seq: u64,
+    wanted_paths: Set<str>,
+) -> (StreamHead, Map<str, FileEntry>) needs { std.sys.Fs } fails { Error } {
+    let (_head, mat_head, out) = materialize_entries_at_seq_read_only(
+        repo_dir,
+        stream_id,
+        target_seq,
+        wanted_paths,
+        true,
+    )?
+    (mat_head, out)
 }
 
 pub fn list_streams(repo_dir: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {

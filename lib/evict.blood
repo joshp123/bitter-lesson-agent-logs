@@ -276,6 +276,12 @@ pub fn verify_health_status_text(
             }
             continue
         }
+        if line.starts_with("t3-db/") {
+            if line.contains(": FAILED") || line.contains(": STALE") || line.contains(": MISSING") {
+                fail error(.InvalidConfig, "eviction blocked: compact T3 DB status is unhealthy (${line})")
+            }
+            continue
+        }
         if line.starts_with("nas-restore-drill:") {
             if !line.starts_with("nas-restore-drill: OK ") {
                 fail error(.InvalidConfig, "eviction blocked: NAS restore drill is not OK (${line})")
@@ -287,6 +293,9 @@ pub fn verify_health_status_text(
             continue
         }
         if line.starts_with("green-streak:") {
+            if line.contains("RESET") {
+                fail error(.InvalidConfig, "eviction blocked: green streak reset (${line})")
+            }
             let rest = line[13..line.len()].trim()
             let h_res = try rest.find("h")
             if h_res is .Ok(hi) {
@@ -296,6 +305,9 @@ pub fn verify_health_status_text(
                 streak_ready = true
             }
             continue
+        }
+        if line.contains(": MISSING") {
+            fail error(.InvalidConfig, "eviction blocked: status reports missing stream or artifact (${line})")
         }
         if line.starts_with("nas-replica: last_sync ") {
             let rest = line[23..line.len()]
@@ -394,7 +406,8 @@ pub fn verify_health_status_text(
         fail error(.InvalidConfig, "eviction blocked: missing green-streak duration")
     }
     let need_tenths = gate.min_streak_hours * 10u64
-    if !streak_ready || s_tenths < need_tenths {
+    let need_ready = gate.min_streak_hours >= 72u64
+    if (need_ready && !streak_ready) || s_tenths < need_tenths {
         fail error(
             .InvalidConfig,
             "eviction blocked: green streak not ready (${s_tenths / 10u64}.${s_tenths % 10u64}h < ${gate.min_streak_hours}h, ready=${streak_ready})",
@@ -445,12 +458,33 @@ priv fn antigravity_conversations_root_name(brain_root_name: str) -> Option<str>
     .None
 }
 
-priv fn max_tree_mtime_ns(dir_path: str) -> i64 needs { std.sys.Fs } {
+priv fn antigravity_annotations_root_name(brain_root_name: str) -> Option<str> {
+    if !brain_root_name.starts_with("antigravity-") {
+        return .None
+    }
+    if brain_root_name.ends_with("-brain") {
+        let pfx = brain_root_name[0..brain_root_name.len() - 6u64]
+        return .Some("${pfx}-annotations")
+    }
+    let marker = "-brain-"
+    if (try brain_root_name.find(marker)) is .Ok(idx) {
+        let pfx = brain_root_name[0..idx]
+        let sfx = brain_root_name[idx + marker.len()..brain_root_name.len()]
+        if !sfx.is_empty() {
+            return .Some("${pfx}-annotations-${sfx}")
+        }
+    }
+    .None
+}
+
+// Fail-closed recursive mtime scan: returns `.None` on any unreadable directory/entry so
+// we NEVER treat an I/O error as an ancient/idle conversation.
+priv fn max_tree_mtime_ns(dir_path: str) -> Option<i64> needs { std.sys.Fs } {
     let best: i64 = 0i64
-    let entries = std.sys.Fs.list(dir_path) catch { std.sys.IoError { .. } => return 0i64 }
+    let entries = std.sys.Fs.list(dir_path) catch { std.sys.IoError { .. } => return .None }
     for e in entries {
         let p = "${dir_path}/${e.name}"
-        let st = std.sys.Fs.lstat(p) catch { std.sys.IoError { .. } => continue }
+        let st = std.sys.Fs.lstat(p) catch { std.sys.IoError { .. } => return .None }
         match st.kind {
             .File => {
                 if st.modified.ns > best {
@@ -458,7 +492,7 @@ priv fn max_tree_mtime_ns(dir_path: str) -> i64 needs { std.sys.Fs } {
                 }
             }
             .Dir => {
-                let sub = max_tree_mtime_ns(p)
+                let .Some(sub) = max_tree_mtime_ns(p) else { return .None }
                 if sub > best {
                     best = sub
                 }
@@ -466,7 +500,16 @@ priv fn max_tree_mtime_ns(dir_path: str) -> i64 needs { std.sys.Fs } {
             _ => {}
         }
     }
-    best
+    .Some(best)
+}
+
+priv fn optional_file_mtime_ns_fail_closed(path: str) -> Option<i64> needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => return .None }
+    if !exists {
+        return .Some(0i64)
+    }
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
+    .Some(st.modified.ns)
 }
 
 priv fn collect_regular_files_under(
@@ -507,7 +550,7 @@ priv fn collect_antigravity_candidates(
     media_idle_days: u64,
     logs_idle_days: u64,
     now_wall_ns: i64,
-) -> Vec<EvictCandidate> needs { Native, std.sys.Fs } {
+) -> Vec<EvictCandidate> needs { Native, std.sys.Fs } fails { Error } {
     let root_paths: Map<str, str> = Map.new()
     for r in roots {
         root_paths.insert(r.name.clone(), r.path.clone())
@@ -521,7 +564,31 @@ priv fn collect_antigravity_candidates(
         let .Some(conv_root_name) = antigravity_conversations_root_name(r.name) else {
             continue
         }
-        let conv_dir_opt = root_paths.lookup(conv_root_name)
+        // Fail closed: every `antigravity-*-brain*` root MUST pair with its matching
+        // `antigravity-*-conversations*` directory so active `.db`/`.db-wal` sessions
+        // are NEVER missed if a caller omits the conversations root.
+        let .Some(cdir) = root_paths.lookup(conv_root_name) else {
+            fail error(
+                .InvalidConfig,
+                "eviction blocked: root ${r.name} requires matching ${conv_root_name} root to verify active conversations",
+            )
+        }
+        let cdir_st = std.sys.Fs.lstat(cdir) catch {
+            std.sys.IoError { path, .. } => fail error(
+                .InvalidConfig,
+                "eviction blocked: matching conversations root ${conv_root_name} unreadable (${path})",
+            )
+        }
+        if !(cdir_st.kind is .Dir) {
+            fail error(
+                .InvalidConfig,
+                "eviction blocked: matching conversations root ${conv_root_name} is not a directory (${cdir})",
+            )
+        }
+        let ann_dir_opt: Option<str> = match antigravity_annotations_root_name(r.name) {
+            .Some(aname) => root_paths.lookup(aname)
+            .None => .None
+        }
         let conv_entries = std.sys.Fs.list(r.path) catch { std.sys.IoError { .. } => continue }
         for ce in conv_entries {
             if !is_valid_segment(ce.name) {
@@ -533,20 +600,36 @@ priv fn collect_antigravity_candidates(
                 continue
             }
             // Compute conservative conversation last-active timestamp across sibling `.db`,
-            // `.db-wal`, and every file under `<brain>/<conv-id>`.
-            let last_active_ns = max_tree_mtime_ns(conv_abs)
-            if conv_dir_opt is .Some(cdir) {
-                let db_p = "${cdir}/${ce.name}.db"
-                if (try std.sys.Fs.lstat(db_p)).ok() is .Some(dst) {
-                    if dst.modified.ns > last_active_ns {
-                        last_active_ns = dst.modified.ns
-                    }
+            // `.db-wal`, `.db-shm`, `annotations/<conv>.pbtxt`, and every file under
+            // `<brain>/<conv-id>`. Any I/O error skips the conversation (fail closed).
+            let .Some(tree_mt) = max_tree_mtime_ns(conv_abs) else {
+                continue
+            }
+            let last_active_ns = tree_mt
+            let .Some(db_mt) = optional_file_mtime_ns_fail_closed("${cdir}/${ce.name}.db") else {
+                continue
+            }
+            if db_mt > last_active_ns {
+                last_active_ns = db_mt
+            }
+            let .Some(wal_mt) = optional_file_mtime_ns_fail_closed("${cdir}/${ce.name}.db-wal") else {
+                continue
+            }
+            if wal_mt > last_active_ns {
+                last_active_ns = wal_mt
+            }
+            let .Some(shm_mt) = optional_file_mtime_ns_fail_closed("${cdir}/${ce.name}.db-shm") else {
+                continue
+            }
+            if shm_mt > last_active_ns {
+                last_active_ns = shm_mt
+            }
+            if ann_dir_opt is .Some(adir) {
+                let .Some(ann_mt) = optional_file_mtime_ns_fail_closed("${adir}/${ce.name}.pbtxt") else {
+                    continue
                 }
-                let wal_p = "${cdir}/${ce.name}.db-wal"
-                if (try std.sys.Fs.lstat(wal_p)).ok() is .Some(wst) {
-                    if wst.modified.ns > last_active_ns {
-                        last_active_ns = wst.modified.ns
-                    }
+                if ann_mt > last_active_ns {
+                    last_active_ns = ann_mt
                 }
             }
             if last_active_ns <= 0i64 || last_active_ns > now_wall_ns {
@@ -628,20 +711,52 @@ priv fn verify_archive_entries_local(
     stream_id: str,
     confirmed_nas_seq: u64,
     wanted_paths: Set<str>,
+    spool_repo_id: str,
+    spool_packs_identity: str,
 ) -> Map<str, FileEntry> needs { Native, std.sys.Fs } fails { Error } {
-    let (_mh, raw_map) = materialize_filtered_entries_at_seq(
+    verify_repo_exists(archive_repo)?
+    let arc_repo_id = store_repo_id(archive_repo)?
+    if !spool_repo_id.is_empty() && arc_repo_id == spool_repo_id {
+        fail error(.InvalidConfig, "eviction blocked: archive repository shares REPO_ID with local spool")
+    }
+    let arc_packs_id = store_packs_identity(archive_repo)?
+    if !spool_packs_identity.is_empty() && storage_identities_overlap(arc_packs_id, spool_packs_identity) {
+        fail error(.InvalidConfig, "eviction blocked: archive repository shares storage identity with local spool")
+    }
+    let (head, _mh, raw_map) = materialize_entries_at_seq_read_only(
         archive_repo,
         stream_id,
         confirmed_nas_seq,
         wanted_paths,
+        true,
     )?
+    let req_opt = load_cached_required_packs(archive_repo, stream_id, head) catch {
+        Error { .. } => .None
+    }
     let verified_packs: Set<str> = Set.new()
     let verified: Map<str, FileEntry> = Map.new()
     raw_map.for_each { k, fe =>
         let all_ok = for ch in fe.chunks {
             if !verified_packs.contains(ch.pack_id) {
-                let has = store_has_verified_pack(archive_repo, ch.pack_id) catch {
-                    Error { .. } => break false
+                let has = match req_opt {
+                    .Some(req_map) => {
+                        if req_map.lookup(ch.pack_id) is .Some(exp_sz) {
+                            if store_stat_pack_size(archive_repo, ch.pack_id) is .Some(act_sz) {
+                                act_sz == exp_sz && act_sz > 0u64
+                            } else {
+                                false
+                            }
+                        } else {
+                            store_has_verified_pack(archive_repo, ch.pack_id) catch {
+                                Error { .. } => break false
+                            }
+                        }
+                    }
+                    .None => {
+                        store_has_verified_pack(archive_repo, ch.pack_id) catch {
+                            Error { .. } => break false
+                        }
+                    }
                 }
                 if !has {
                     break false
@@ -669,6 +784,8 @@ pub fn run_evict(
         fail error(.InvalidConfig, "evict requires --spool and --status-file")
     }
     verify_repo_exists(options.spool_repo)?
+    let spool_repo_id = store_repo_id(options.spool_repo)?
+    let spool_packs_id = store_packs_identity(options.spool_repo)?
 
     let now_wall_ns = std.sys.Clock.wall().ns
     let status_txt = std.sys.Fs.read_text(options.status_file) catch {
@@ -676,13 +793,22 @@ pub fn run_evict(
         std.Malformed { .. } => fail error(.InvalidConfig, "eviction blocked: status file is not utf-8")
     }
     let health = verify_health_status_text(status_txt, options.stream_id, now_wall_ns, options.health_gate)?
+    if options.archive_source is .LocalDir { path } {
+        verify_repo_exists(path)?
+        if store_repo_id(path)? == spool_repo_id {
+            fail error(.InvalidConfig, "eviction blocked: archive repository shares REPO_ID with local spool")
+        }
+        if storage_identities_overlap(store_packs_identity(path)?, spool_packs_id) {
+            fail error(.InvalidConfig, "eviction blocked: archive repository shares storage identity with local spool")
+        }
+    }
 
     let candidates = collect_antigravity_candidates(
         options.roots.view_of(),
         options.media_idle_days,
         options.logs_idle_days,
         now_wall_ns,
-    )
+    )?
     let summary = EvictSummary {
         dry_run: !options.apply,
         confirmed_nas_seq: health.confirmed_nas_seq,
@@ -712,9 +838,23 @@ pub fn run_evict(
     }
 
     let archived_map: Map<str, FileEntry> = match options.archive_source {
-        .LocalDir { path } => verify_archive_entries_local(path, options.stream_id, health.confirmed_nas_seq, wanted_set)?
+        .LocalDir { path } => verify_archive_entries_local(
+            path,
+            options.stream_id,
+            health.confirmed_nas_seq,
+            wanted_set,
+            spool_repo_id,
+            spool_packs_id,
+        )?
         .Ssh { target } => {
-            let (_mh, m) = fetch_remote_entries_at_seq_ssh(target, options.stream_id, health.confirmed_nas_seq, wanted_list.view_of())?
+            let (_mh, m) = fetch_remote_entries_at_seq_ssh(
+                target,
+                options.stream_id,
+                health.confirmed_nas_seq,
+                wanted_list.view_of(),
+                spool_repo_id,
+                spool_packs_id,
+            )?
             m
         }
         .None => fail error(.InvalidConfig, "evict requires --archive-repo DIR or ssh://DEST/REPO")
