@@ -160,7 +160,7 @@ EOF
 
   checkPhase = ''
     runHook preCheck
-    blood test bitter_logs
+    blood test bitter_logs --timeout 90
     runHook postCheck
   '';
 

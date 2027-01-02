@@ -28,7 +28,7 @@ priv fn print_out_or_warn(s: str) needs { std.sys.Stdio } {
 }
 
 priv fn usage_text() -> str {
-    "bitter-logs (Blood v0.0.25) - composable lossless agent log archive primitives\n\nCommands:\n  init        --repo DIR\n  capture     --repo DIR --stream ID --root NAME=PATH [--root ...] [--pack-mb N] [--window-log N] [--min-free-mb N] [--max-spool-mb N] [--stream-to DIR|ssh://DEST/REPO] [--remote-bin BIN] [--ssh-port N] [--fallback-spool] [--prune-spool-manifests] [--max-chunk-index-rows N] [--no-sqlite-deltas] [--telemetry-jsonl FILE]\n              or: capture --config-pb FILE [--stream-to DIR|ssh://DEST/REPO] [--remote-bin BIN] [--ssh-port N] [--fallback-spool] [--prune-spool-manifests] [--max-chunk-index-rows N]\n  replicate   --from DIR --to DIR|ssh://DEST/REPO [--to ...] [--remote-bin BIN] [--ssh-port N] [--stream ID] [--prune-spool] [--prune-spool-manifests] [--min-targets N] [--repair] [--telemetry-jsonl FILE]\n  serve-stdio --repo DIR [--read-only]\n  read        --repo DIR --list\n  read        --repo DIR --stream ID [--seq N] --out DIR [--overwrite] [--allow-gaps] [--skip-sqlite-check] [--telemetry-jsonl FILE]\n  read        --repo DIR --stream ID [--seq N] --file RELPATH [--allow-gaps] [--skip-sqlite-check]\n  verify      --repo DIR [--stream ID] [--telemetry-jsonl FILE]\n  project     --repo DIR --out DIR [--stream ID]... [--human-label LABEL] [--timezone IANA] [--compress-tool-output] [--telemetry-jsonl FILE]\n  evict       --spool DIR --stream ID --archive DIR|ssh://DEST/REPO --status-file FILE --root NAME=PATH [--root ...] [--remote-bin BIN] [--ssh-port N] [--media-idle-days N] [--logs-idle-days N] [--min-streak-hours N] [--max-status-age-sec N] [--max-drill-age-sec N] [--max-nas-sync-age-sec N] [--dry-run | --apply] [--telemetry-jsonl FILE]\n"
+    "bitter-logs (Blood v0.0.25) - composable lossless agent log archive primitives\n\nCommands:\n  init        --repo DIR\n  capture     --repo DIR --stream ID --root NAME=PATH [--root ...] [--pack-mb N] [--window-log N] [--min-free-mb N] [--max-spool-mb N] [--stream-to DIR|ssh://DEST/REPO] [--remote-bin BIN] [--ssh-port N] [--fallback-spool] [--prune-spool-manifests] [--max-chunk-index-rows N] [--no-sqlite-deltas] [--telemetry-jsonl FILE]\n              or: capture --config-pb FILE [--stream-to DIR|ssh://DEST/REPO] [--remote-bin BIN] [--ssh-port N] [--fallback-spool] [--prune-spool-manifests] [--max-chunk-index-rows N]\n  replicate   --from DIR --to DIR|ssh://DEST/REPO [--to ...] [--remote-bin BIN] [--ssh-port N] [--stream ID] [--prune-spool] [--prune-spool-manifests] [--min-targets N] [--repair] [--telemetry-jsonl FILE]\n  serve-stdio --repo DIR [--read-only]\n  read        --repo DIR --list\n  read        --repo DIR --stream ID [--seq N] --out DIR [--overwrite] [--allow-gaps] [--skip-sqlite-check] [--telemetry-jsonl FILE]\n  read        --repo DIR --stream ID [--seq N] --file RELPATH [--allow-gaps] [--skip-sqlite-check]\n  verify      --repo DIR [--stream ID] [--telemetry-jsonl FILE]\n  project     --repo DIR --out DIR [--stream ID]... [--human-label LABEL] [--timezone IANA] [--compress-tool-output] [--status-out FILE] [--telemetry-jsonl FILE]\n  evict       --spool DIR --stream ID --archive DIR|ssh://DEST/REPO --status-file FILE --root NAME=PATH [--root ...] [--remote-bin BIN] [--ssh-port N] [--media-idle-days N] [--logs-idle-days N] [--min-streak-hours N] [--max-status-age-sec N] [--max-drill-age-sec N] [--max-nas-sync-age-sec N] [--dry-run | --apply] [--telemetry-jsonl FILE]\n"
 }
 
 priv fn cmd_init(args: [str]) -> u8 needs { bitter_logs.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
@@ -276,7 +276,7 @@ priv fn cmd_capture(args: [str]) -> u8 needs { bitter_logs.Native, std.sys.Fs, s
             return 1u8
         }
     }
-    print_out_or_warn("committed stream=${cfg.stream_id} seq=${commit.sequence} digest=${commit.committed_digest}\n")
+    print_out_or_warn("committed stream=${cfg.stream_id} seq=${commit.sequence} gaps=${commit.gaps_count} digest=${commit.committed_digest}\n")
     0u8
 }
 
@@ -594,6 +594,7 @@ priv fn cmd_project(args: [str]) -> u8 needs { bitter_logs.Native, std.sys.Fs, s
     let human_label = "human"
     let timezone = ""
     let compress_tool_output = false
+    let status_out = ""
     let telemetry_jsonl = ""
     let i: u64 = 1
     while i < args.len {
@@ -616,6 +617,9 @@ priv fn cmd_project(args: [str]) -> u8 needs { bitter_logs.Native, std.sys.Fs, s
         } else if a == "--compress-tool-output" {
             compress_tool_output = true
             i += 1
+        } else if a == "--status-out" && i + 1 < args.len {
+            status_out = args[i + 1].clone()
+            i += 2
         } else if a == "--telemetry-jsonl" && i + 1 < args.len {
             telemetry_jsonl = args[i + 1].clone()
             i += 2
@@ -636,6 +640,7 @@ priv fn cmd_project(args: [str]) -> u8 needs { bitter_logs.Native, std.sys.Fs, s
             human_label: human_label,
             timezone: timezone,
             compress_tool_output: compress_tool_output,
+            status_output_path: status_out,
         },
     ) catch {
         bitter_logs.Error { message, .. } => {

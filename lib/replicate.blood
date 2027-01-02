@@ -1942,10 +1942,32 @@ pub fn stream_sink_sync_pending_prefix(
                 record_confirmed_pruned_packs(src_repo, promoted.view_of())?
                 clear_staged_remote_packs(src_repo, promoted.view_of())?
             }
-            let _ = store_commit_manifest_unlocked(src_repo, pbytes.view_of(), false)?
+            let local_c = store_commit_manifest_unlocked(src_repo, pbytes.view_of(), false)?
+            let post_head = StreamHead {
+                writer_epoch: pbatch.writer_epoch,
+                sequence: local_c.sequence,
+                digest: local_c.committed_digest.clone(),
+            }
+            apply_committed_batch_to_latest_stats(src_repo, stream_id, local_head.sequence, local_head.digest, post_head, pbatch)
             let _rm = (try std.sys.Fs.remove(pending_path)).is_ok()
         } else if dst_seq <= local_head.sequence {
-            // Hub never committed it: clear marker and reuse staged packs on retry.
+            // If we crashed after local commit updated HEAD but before saving `latest_stats.tsv`
+            // and removing `.pending_stream_commit.pb`, repair `latest_stats.tsv` from `pbatch`.
+            if dst_seq == local_head.sequence
+                && pbatch.sequence == local_head.sequence
+                && pdigest == local_head.digest
+                && local_head.sequence > 0u64
+            {
+                apply_committed_batch_to_latest_stats(
+                    src_repo,
+                    stream_id,
+                    local_head.sequence - 1u64,
+                    pbatch.prev_batch_digest,
+                    local_head,
+                    pbatch,
+                )
+            }
+            // Hub never committed it (or already locally committed): clear marker.
             let _rm = (try std.sys.Fs.remove(pending_path)).is_ok()
         } else {
             fail error(.BrokenManifestChain, "remote stream ${stream_id} seq=${dst_seq} disagrees with pending local commit seq=${pbatch.sequence}")

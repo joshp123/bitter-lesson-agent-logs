@@ -1741,6 +1741,7 @@ pub struct ProjectOptions {
     pub human_label: str = "human"
     pub timezone: str = ""
     pub compress_tool_output: bool = false
+    pub status_output_path: str = ""
 }
 
 pub fn run_project(
@@ -1798,12 +1799,18 @@ pub fn run_project_with_options(
     make_private_dir_nofollow("${output_dir}/conversation")?
     make_private_dir_nofollow("${output_dir}/tool-output-and-context")?
 
-    let status_path = "${output_dir}/status.txt"
-    let status_exists = std.sys.Fs.exists(status_path) catch { std.sys.IoError { .. } => false }
-    if !status_exists {
-        let started_str = format_local_now()
-        let first_build = "bitter-lesson-agent-logs: first full build running since ${started_str}. Results are incomplete until it finishes.\n"
-        write_private_durable(status_path, std.bytes.of_str(first_build).view_of())?
+    let status_path = if options.status_output_path.is_empty() {
+        "${output_dir}/status.txt"
+    } else {
+        options.status_output_path.clone()
+    }
+    if options.status_output_path.is_empty() {
+        let status_exists = std.sys.Fs.exists(status_path) catch { std.sys.IoError { .. } => false }
+        if !status_exists {
+            let started_str = format_local_now()
+            let first_build = "bitter-lesson-agent-logs: first full build running since ${started_str}. Results are incomplete until it finishes.\n"
+            write_private_durable(status_path, std.bytes.of_str(first_build).view_of())?
+        }
     }
 
     let masker = create_secret_masker()?
@@ -2178,21 +2185,27 @@ pub fn run_project_with_options(
                     (.Ok(fh), .Ok(ffiles)) => {
                         let fcommitted_ns: i64 = 0i64
                         let fgaps: u64 = 0u64
-                        if !ffiles.is_empty() {
-                            let last_f = ffiles[ffiles.len() - 1u64]
-                            if (try std.sys.Fs.read(last_f.path)).ok() is .Some(fraw) {
-                                if (try decode_commit_batch(fraw.view_of())).ok() is .Some(fbatch) {
-                                    fcommitted_ns = fbatch.committed_at_unix_ns
-                                    fgaps = fbatch.gaps.len()
-                                    for g in fbatch.gaps {
-                                        let (mgp, _) = mask_secrets(masker, g.rel_path)
-                                        let gts = if g.observed_at_unix_ns > 0i64 {
-                                            format_epoch_ns_local(g.observed_at_unix_ns)
-                                        } else {
-                                            "unknown"
+                        if fh.sequence > 0u64 {
+                            // Match the exact committed HEAD sequence so a concurrent
+                            // writer publishing `seq > HEAD` cannot skew status or fail decode.
+                            for ff in ffiles {
+                                if ff.sequence == fh.sequence && ff.writer_epoch == fh.writer_epoch {
+                                    if (try std.sys.Fs.read(ff.path)).ok() is .Some(fraw) {
+                                        if (try decode_commit_batch(fraw.view_of())).ok() is .Some(fbatch) {
+                                            fcommitted_ns = fbatch.committed_at_unix_ns
+                                            fgaps = fbatch.gaps.len()
+                                            for g in fbatch.gaps {
+                                                let (mgp, _) = mask_secrets(masker, g.rel_path)
+                                                let gts = if g.observed_at_unix_ns > 0i64 {
+                                                    format_epoch_ns_local(g.observed_at_unix_ns)
+                                                } else {
+                                                    "unknown"
+                                                }
+                                                gap_status_lines.push("Active capture gap: ${full_sid}/${mgp}: ${g.reason} (observed ${gts})")
+                                            }
                                         }
-                                        gap_status_lines.push("Active capture gap: ${full_sid}/${mgp}: ${g.reason} (observed ${gts})")
                                     }
+                                    break
                                 }
                             }
                         }

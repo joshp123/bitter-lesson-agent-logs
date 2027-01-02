@@ -4882,6 +4882,330 @@ test "cold-audit regressions: lock-free concurrent read, interrupted spool prune
     }
 }
 
+priv fn make_test_incompressible(seed: u64, len: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(len)
+    let x = if seed == 0u64 { 0x9e3779b97f4a7c15u64 } else { seed }
+    for _i in 0u64..len {
+        x = (x ^ (x << 13u64))
+        x = (x ^ (x >> 7u64))
+        x = (x ^ (x << 17u64))
+        out.push((x & 0xffu64).to_u8())
+    }
+    out
+}
+
+test "online streaming checkpoints drain multi-batch compression with zero gaps and zero premature deletes" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-online-ckpt-")?
+        defer tmp.close_quiet()
+        let base = tmp.path()
+
+        let src = "${base}/src"
+        let spool = "${base}/spool"
+        let hub = "${base}/hub"
+        std.sys.Fs.make_dir_all("${src}/2027/01/02")?
+        init_repo(hub)?
+
+        // 1. Capture 10 initial .jsonl sessions with pruned spool manifests.
+        for i in 1u64..=10u64 {
+            std.sys.Fs.write_durable(
+                "${src}/2027/01/02/rollout-${i}.jsonl",
+                std.bytes.of_str("{\"session\":${i},\"msg\":\"plain-v1\"}\n").view_of(),
+                .Stable,
+            )?
+        }
+        let cfg = ArchiveConfig {
+            stream_id: "mac",
+            repo_dir: spool.clone(),
+            roots: [RootSpec { name: "codex-sessions", path: src.clone() }],
+            pack_policy: PackPolicy {
+                target_pack_bytes: 32_768u64,
+                max_spool_bytes: 96_000u64,
+            },
+            prune_spool_manifests: true,
+        }
+        let (c1, t1) = run_capture_streaming(cfg.clone(), .LocalDir { path: hub.clone() }, true)?
+        assert(c1.sequence == 1u64)
+        assert(c1.gaps_count == 0u64)
+        assert(t1.gaps_recorded == 0u64)
+        assert(store_list_pack_ids(spool)?.is_empty())
+
+        // 2. Compress/replace ALL 10 .jsonl files with incompressible .jsonl.zst (~640 KiB > 6x 96 KiB).
+        let expected_zst: Map<str, Vec<u8>> = Map.new()
+        for i in 1u64..=10u64 {
+            std.sys.Fs.remove("${src}/2027/01/02/rollout-${i}.jsonl")?
+            let zdata = make_test_incompressible(0x1000u64 + i * 0x9e377u64, 70_000u64)
+            std.sys.Fs.write_durable("${src}/2027/01/02/rollout-${i}.jsonl.zst", zdata.view_of(), .Stable)?
+            expected_zst.insert("codex-sessions/2027/01/02/rollout-${i}.jsonl.zst", zdata)
+        }
+
+        // Single online streaming capture MUST loop through durable checkpoints until complete
+        // with ZERO spool_cap_deferred gaps and ZERO local packs!
+        let (c2, t2) = run_capture_streaming(cfg.clone(), .LocalDir { path: hub.clone() }, true)?
+        assert(c2.sequence >= 4u64)
+        assert(c2.gaps_count == 0u64)
+        assert(t2.gaps_recorded == 0u64)
+        assert(store_list_pack_ids(spool)?.is_empty())
+        assert(list_stream_manifest_files(spool, "mac")?.is_empty())
+
+        // Verify EVERY manifest on hub:
+        // - ZERO gaps on every generation 1..=HEAD
+        // - ZERO deleted_paths on intermediate checkpoints 2..HEAD-1
+        // - EVERY session 1..=10 has either .jsonl or .jsonl.zst present at EVERY generation 1..=HEAD!
+        let hub_manifests = list_stream_manifests(hub, "mac")?
+        assert(hub_manifests.len() == c2.sequence)
+        let live_set: Set<str> = Set.new()
+        for m in hub_manifests {
+            assert(m.batch.gaps.is_empty())
+            if m.sequence > 1u64 && m.sequence < c2.sequence {
+                assert(m.batch.deleted_paths.is_empty())
+            }
+            if !m.batch.is_delta {
+                live_set = Set.new()
+            } else {
+                for dp in m.batch.deleted_paths {
+                    let _ = live_set.remove(dp)
+                }
+            }
+            for e in m.batch.entries {
+                let _ = live_set.insert(e.rel_path.clone())
+            }
+            for i in 1u64..=10u64 {
+                let plain = "codex-sessions/2027/01/02/rollout-${i}.jsonl"
+                let comp = "codex-sessions/2027/01/02/rollout-${i}.jsonl.zst"
+                assert(live_set.contains(plain) || live_set.contains(comp))
+            }
+        }
+        // Final HEAD has ALL 10 .jsonl.zst and ZERO old .jsonl!
+        for i in 1u64..=10u64 {
+            assert(!live_set.contains("codex-sessions/2027/01/02/rollout-${i}.jsonl"))
+            let comp = "codex-sessions/2027/01/02/rollout-${i}.jsonl.zst"
+            assert(live_set.contains(comp))
+            let (restored, _) = read_file_bytes(hub, "mac", .None, comp)?
+            let .Some(exp) = expected_zst.lookup(comp) else { assert(false); break }
+            assert(restored == exp)
+        }
+        let (_, _) = verify_repository(hub, "mac")?
+
+        // Next run MUST hit fast_delta zero-change no-op immediately!
+        let (c3, t3) = run_capture_streaming(cfg.clone(), .LocalDir { path: hub.clone() }, true)?
+        assert(c3.already_committed)
+        assert(c3.sequence == c2.sequence)
+        assert(t3.logical_bytes_read == 0u64)
+    }
+}
+
+test "offline spool-cap deferral holds deletes, unreadable subdirs preserve children, crash recovery preserves fast_delta, evicted markers clear after commit, and projector handles status-out and uncommitted companion seq" {
+    provide { std.sys.Host, Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bitter-logs-bug-classes-")?
+        defer tmp.close_quiet()
+        let base = tmp.path()
+
+        // 1. Offline spool-cap deferral during batch compression MUST hold deleted_paths until complete!
+        let off_src = "${base}/off-src"
+        let off_spool = "${base}/off-spool"
+        let off_hub = "${base}/off-hub"
+        std.sys.Fs.make_dir_all(off_src)?
+        init_repo(off_hub)?
+        for i in 1u64..=4u64 {
+            std.sys.Fs.write_durable("${off_src}/s${i}.jsonl", std.bytes.of_str("plain-${i}\n").view_of(), .Stable)?
+        }
+        let off_cfg = ArchiveConfig {
+            stream_id: "mac",
+            repo_dir: off_spool.clone(),
+            roots: [RootSpec { name: "r", path: off_src.clone() }],
+            pack_policy: PackPolicy { target_pack_bytes: 32_768u64, max_spool_bytes: 120_000u64 },
+            prune_spool_manifests: true,
+        }
+        let (oc1, _) = run_capture_streaming(off_cfg.clone(), .LocalDir { path: off_hub.clone() }, true)?
+        assert(oc1.sequence == 1u64)
+
+        let exp_off: Map<str, Vec<u8>> = Map.new()
+        for i in 1u64..=4u64 {
+            std.sys.Fs.remove("${off_src}/s${i}.jsonl")?
+            let z = make_test_incompressible(0x5000u64 + i * 0x12345u64, 70_000u64)
+            std.sys.Fs.write_durable("${off_src}/s${i}.jsonl.zst", z.view_of(), .Stable)?
+            exp_off.insert("r/s${i}.jsonl.zst", z)
+        }
+        // Offline capture hits local spool cap mid-batch: MUST record spool_cap_deferred AND emit ZERO deletes!
+        let (oc2, ot2) = run_capture(off_cfg.clone())?
+        assert(oc2.sequence == 2u64)
+        assert(oc2.gaps_count == 1u64)
+        assert(ot2.gaps_recorded == 1u64)
+        let off_ms = list_stream_manifests(off_spool, "mac")?
+        assert(off_ms.len() == 1u64)
+        assert(off_ms[0].batch.deleted_paths.is_empty())
+        assert(off_ms[0].batch.gaps.len() == 1u64)
+        assert(off_ms[0].batch.gaps[0].reason == "spool_cap_deferred")
+
+        // Reconnect online: syncs offline seq 2, prunes local spool packs, drains remaining .jsonl.zst
+        // across checkpoints, and cleanly removes the 4 old .jsonl ONLY on final complete commit!
+        let (oc3, ot3) = run_capture_streaming(off_cfg.clone(), .LocalDir { path: off_hub.clone() }, false)?
+        assert(oc3.sequence >= 3u64)
+        assert(oc3.gaps_count == 0u64)
+        assert(ot3.gaps_recorded == 0u64)
+        assert(store_list_pack_ids(off_spool)?.is_empty())
+        for i in 1u64..=4u64 {
+            let p = "r/s${i}.jsonl.zst"
+            let (got, _) = read_file_bytes(off_hub, "mac", .None, p)?
+            let .Some(exp) = exp_off.lookup(p) else { assert(false); break }
+            assert(got == exp)
+            assert((try read_file_bytes(off_hub, "mac", .None, "r/s${i}.jsonl")).is_err())
+        }
+        let (_, _) = verify_repository(off_hub, "mac")?
+
+        // 2. Pending-stream-commit crash recovery on a pruned spool preserves fast_delta in BOTH crash windows!
+        // Window A: hub committed seq N+1, Mac crashed before local commit.
+        std.sys.Fs.write_durable("${off_src}/extra.txt", std.bytes.of_str("after-crash-a\n").view_of(), .Stable)?
+        let pre_a_head = read_stream_head(off_spool, "mac")?
+        let pre_a_stats = std.sys.Fs.read_text("${stream_dir(off_spool, "mac")}/latest_stats.tsv")?
+        let (oc4, _) = run_capture_streaming(off_cfg.clone(), .LocalDir { path: off_hub.clone() }, false)?
+        assert(oc4.sequence == pre_a_head.sequence + 1u64)
+        // Reconstruct exact pre-local-commit state on spool using hub's committed manifest!
+        let hub_m_files = list_stream_manifest_files(off_hub, "mac")?
+        let last_hub_m = hub_m_files[hub_m_files.len() - 1u64]
+        let last_hub_bytes = std.sys.Fs.read(last_hub_m.path)?
+        let spool_sdir = stream_dir(off_spool, "mac")
+        std.sys.Fs.write_durable("${spool_sdir}/HEAD", std.bytes.of_str("${pre_a_head.writer_epoch}:${pre_a_head.sequence}:${pre_a_head.digest}\n").view_of(), .Stable)?
+        std.sys.Fs.write_durable("${spool_sdir}/.spool_manifest_floor", std.bytes.of_str("${pre_a_head.writer_epoch}:${pre_a_head.sequence}:${pre_a_head.digest}\n").view_of(), .Stable)?
+        std.sys.Fs.write_durable("${spool_sdir}/latest_stats.tsv", std.bytes.of_str(pre_a_stats).view_of(), .Stable)?
+        std.sys.Fs.write_durable("${spool_sdir}/.pending_stream_commit.pb", last_hub_bytes.view_of(), .Stable)?
+        // The 4x 70 KiB (>64 KiB) files MUST be skipped via fast_delta with 0 reads
+        // (only tiny <=64 KiB <5s-old `extra.txt` is re-hashed by the same-tick guard).
+        let (rec_a, rec_a_tel) = run_capture_streaming(off_cfg.clone(), .LocalDir { path: off_hub.clone() }, false)?
+        assert(rec_a.already_committed)
+        assert(rec_a.sequence == oc4.sequence)
+        assert(rec_a_tel.logical_bytes_read < 1024u64)
+        assert(!std.sys.Fs.exists("${spool_sdir}/.pending_stream_commit.pb")?)
+
+        // Window B: local HEAD already updated to seq N+1, crashed BEFORE saving latest_stats.tsv & deleting marker.
+        std.sys.Fs.write_durable("${spool_sdir}/latest_stats.tsv", std.bytes.of_str(pre_a_stats).view_of(), .Stable)?
+        std.sys.Fs.write_durable("${spool_sdir}/.pending_stream_commit.pb", last_hub_bytes.view_of(), .Stable)?
+        let (rec_b, rec_b_tel) = run_capture_streaming(off_cfg.clone(), .LocalDir { path: off_hub.clone() }, false)?
+        assert(rec_b.already_committed)
+        assert(rec_b.sequence == oc4.sequence)
+        assert(rec_b_tel.logical_bytes_read < 1024u64)
+        assert(!std.sys.Fs.exists("${spool_sdir}/.pending_stream_commit.pb")?)
+
+        // 3. Unreadable subdirectory (list_dir_failed) MUST NOT tombstone its archived children!
+        let sub_src = "${base}/sub-src"
+        let sub_repo = "${base}/sub-repo"
+        std.sys.Fs.make_dir_all("${sub_src}/locked")?
+        std.sys.Fs.write_durable("${sub_src}/locked/inside.txt", std.bytes.of_str("inside-secret-dir\n").view_of(), .Stable)?
+        std.sys.Fs.write_durable("${sub_src}/top.txt", std.bytes.of_str("top-v1\n").view_of(), .Stable)?
+        let sub_cfg = ArchiveConfig {
+            stream_id: "mac",
+            repo_dir: sub_repo.clone(),
+            roots: [RootSpec { name: "r", path: sub_src.clone() }],
+        }
+        let (sc1, _) = run_capture(sub_cfg.clone())?
+        assert(sc1.sequence == 1u64)
+        restore_mode("${sub_src}/locked", 0o000u32)?
+        defer { let _ = try restore_mode("${sub_src}/locked", 0o700u32) }
+        std.sys.Fs.write_durable("${sub_src}/top.txt", std.bytes.of_str("top-v2\n").view_of(), .Stable)?
+        let (sc2, st2) = run_capture(sub_cfg.clone())?
+        assert(sc2.sequence == 2u64)
+        assert(sc2.gaps_count == 1u64)
+        assert(st2.gaps_recorded == 1u64)
+        let (inside_bytes, _) = read_file_bytes_options(sub_repo, "mac", .None, "r/locked/inside.txt", true)?
+        assert(inside_bytes == std.bytes.of_str("inside-secret-dir\n"))
+        // Also verify !fast_delta (deleted latest_stats.tsv) does NOT tombstone children of unreadable subdir!
+        let _ = try std.sys.Fs.remove("${stream_dir(sub_repo, "mac")}/latest_stats.tsv")
+        std.sys.Fs.write_durable("${sub_src}/top.txt", std.bytes.of_str("top-v3\n").view_of(), .Stable)?
+        let (sc3, _) = run_capture(sub_cfg.clone())?
+        assert(sc3.sequence == 3u64)
+        assert(sc3.gaps_count == 1u64)
+        let (inside_bytes2, _) = read_file_bytes_options(sub_repo, "mac", .None, "r/locked/inside.txt", true)?
+        assert(inside_bytes2 == std.bytes.of_str("inside-secret-dir\n"))
+        restore_mode("${sub_src}/locked", 0o700u32)?
+        let (sc4, _) = run_capture(sub_cfg.clone())?
+        assert(sc4.sequence == 4u64)
+        assert(sc4.gaps_count == 0u64)
+
+        // 4. Reappeared evicted file keeps its evicted marker until its replacement ACTUALLY commits!
+        let ev_src = "${base}/ev-src"
+        let ev_repo = "${base}/ev-repo"
+        std.sys.Fs.make_dir_all(ev_src)?
+        let ev_file = "${ev_src}/reappear.txt"
+        std.sys.Fs.write_durable(ev_file, std.bytes.of_str("original-archived\n").view_of(), .Stable)?
+        let ev_cfg = ArchiveConfig {
+            stream_id: "mac",
+            repo_dir: ev_repo.clone(),
+            roots: [RootSpec { name: "r", path: ev_src.clone() }],
+        }
+        let (ec1, _) = run_capture(ev_cfg.clone())?
+        assert(ec1.sequence == 1u64)
+        let ev_map: Map<str, EvictedPathRecord> = Map.new()
+        ev_map.insert("r/reappear.txt", EvictedPathRecord { confirmed_archive_seq: 1u64, evicted_at_unix_ns: 1_000_000i64 })
+        save_evicted_paths(ev_repo, "mac", ev_map)?
+        std.sys.Fs.remove(ev_file)?
+        // Recreate as unreadable (0000) so capture fails on it: marker MUST stay intact!
+        std.sys.Fs.write_durable(ev_file, std.bytes.of_str("unreadable-new\n").view_of(), .Stable)?
+        restore_mode(ev_file, 0o000u32)?
+        defer { let _ = try restore_mode(ev_file, 0o600u32) }
+        let (ec2, _) = run_capture(ev_cfg.clone())?
+        assert(ec2.gaps_count == 1u64)
+        assert(load_evicted_paths(ev_repo, "mac")?.contains("r/reappear.txt"))
+        // Make readable -> replacement commits AND evicted marker is now cleared!
+        restore_mode(ev_file, 0o600u32)?
+        let (ec3, _) = run_capture(ev_cfg.clone())?
+        assert(ec3.gaps_count == 0u64)
+        assert(!load_evicted_paths(ev_repo, "mac")?.contains("r/reappear.txt"))
+        let (new_bytes, _) = read_file_bytes(ev_repo, "mac", .None, "r/reappear.txt")?
+        assert(new_bytes == std.bytes.of_str("unreadable-new\n"))
+
+        // 5. Projector `--status-out` leaves `<out>/status.txt` untouched and companion `-t3-full`
+        //    status reads exact committed HEAD instead of uncommitted `seq > HEAD` manifests!
+        let pr_src = "${base}/pr-src"
+        let pr_db_dir = "${base}/pr-db"
+        let pr_repo = "${base}/pr-repo"
+        let pr_out = "${base}/pr-out"
+        let pr_staged = "${base}/staged-status.txt"
+        std.sys.Fs.make_dir_all(pr_src)?
+        std.sys.Fs.make_dir_all(pr_db_dir)?
+        std.sys.Fs.write_durable("${pr_src}/chat.jsonl", std.bytes.of_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\n").view_of(), .Stable)?
+        sqlite_exec_sql("${pr_db_dir}/statev2.sqlite", "CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);")?
+        let (_, _) = run_capture(ArchiveConfig {
+            stream_id: "mac",
+            repo_dir: pr_repo.clone(),
+            roots: [RootSpec { name: "claude-code-projects", path: pr_src.clone() }],
+        })?
+        let (dc1, _) = run_capture(ArchiveConfig {
+            stream_id: "mac-t3-full",
+            repo_dir: pr_repo.clone(),
+            roots: [RootSpec { name: "statev2", path: "${pr_db_dir}/statev2.sqlite" }],
+        })?
+        assert(dc1.sequence == 1u64)
+        let db_head1 = std.sys.Fs.read_text("${stream_dir(pr_repo, "mac-t3-full")}/HEAD")?
+        // Create seq 2 with a gap (missing DB), then rewind HEAD back to seq 1 to simulate
+        // an in-flight uncommitted seq 2 manifest on disk during lock-free `project`!
+        let (dc2, _) = run_capture(ArchiveConfig {
+            stream_id: "mac-t3-full",
+            repo_dir: pr_repo.clone(),
+            roots: [RootSpec { name: "statev2", path: "${base}/missing-db.sqlite" }],
+        })?
+        assert(dc2.sequence == 2u64)
+        assert(dc2.gaps_count == 1u64)
+        std.sys.Fs.write_durable("${stream_dir(pr_repo, "mac-t3-full")}/HEAD", std.bytes.of_str(db_head1).view_of(), .Stable)?
+
+        let (_, _) = run_project_with_options(
+            pr_repo,
+            pr_out,
+            ProjectOptions {
+                stream_filters: ["mac"],
+                human_label: "user",
+                timezone: "UTC",
+                compress_tool_output: true,
+                status_output_path: pr_staged.clone(),
+            },
+        )?
+        assert(!std.sys.Fs.exists("${pr_out}/status.txt")?)
+        let staged_txt = std.sys.Fs.read_text(pr_staged)?
+        assert(staged_txt.contains("mac-t3-full:") && staged_txt.contains("(head seq=1, gaps=0)"))
+        assert(staged_txt.contains("Failed files: none."))
+    }
+}
+
 
 
 

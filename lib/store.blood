@@ -31,6 +31,7 @@ pub struct CommitResult {
     pub already_committed: bool
     pub committed_digest: str
     pub sequence: u64
+    pub gaps_count: u64 = 0u64
 }
 
 pub struct ManifestRecord {
